@@ -1401,3 +1401,20 @@ def test_meshsize_matches_cuda(meshsize):
     battrs = BinAttrs(s=EDGES['lin'])
     mattrs = MeshAttrs(*particles, battrs=battrs, meshsize=meshsize)
     count2(*particles, battrs=battrs, mattrs=mattrs, backend='compare')
+
+
+def test_mesh_without_positions_is_not_one_cell():
+    """
+    A periodic mesh given its boxsize only (no positions) used to see nparticles = 1, whose O(nparticles) cap
+    made it a single cell: correct counts, but the CPU loop over cells then runs on one thread (2e5 particles,
+    64 threads: 337 s instead of 0.05 s). Without positions there is no cap; same counts as with them.
+    """
+    pos, w = catalog(5, n=2000)
+    p = Particles(pos, w)
+    sedges = np.linspace(0.0, SMAX, 11)
+    battrs = BinAttrs(s=sedges)
+    mattrs = MeshAttrs(boxsize=BOX, battrs=battrs, periodic=True, backend='cpu')
+    assert np.all(mattrs.meshsize > 1)
+    got = count2(p, p, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
+    ref = count2(p, p, battrs=battrs, mattrs=MeshAttrs(p, p, boxsize=BOX, battrs=battrs, periodic=True), backend='cpu')['weight']
+    assert np.allclose(got, ref, rtol=1e-12)

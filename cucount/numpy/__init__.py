@@ -1001,7 +1001,9 @@ class MeshAttrs(object):
         boxsize : array-like of 3 floats, optional
             Box size along each axis. If None, determined from positions.
         meshsize : array-like of 3 floats, optional
-            Size of the mesh along each axis. If None, determined from battrs or sattrs.
+            Size of the mesh along each axis. If None, determined from battrs or sattrs, and capped by the
+            number of particles when positions are given (pass them: without, the mesh is not capped, which
+            can make it needlessly fine for a sparse catalog).
         refine : float, default=1.
             Refine mesh by this factor; > 1 to increase the resolution of the mesh used to speed-up pair counting;
             < 1 to decrease the resolution (only impact running time).
@@ -1018,7 +1020,10 @@ class MeshAttrs(object):
             Whether to use periodic boundary conditions.
         """
         positions = [p.positions if isinstance(p, Particles) else p for p in positions]
-        nparticles = sum(p.shape[0] for p in positions) // len(positions) if len(positions) else 1
+        # unknown without positions: then no O(nparticles) cap. Defaulting to 1 particle capped every
+        # such mesh (e.g. a periodic box given its boxsize only) to a single cell, which the CPU kernel
+        # walks on one thread -- correct counts, ~nthreads x (cells) slower: 37 h instead of seconds at 4e6.
+        nparticles = sum(p.shape[0] for p in positions) // len(positions) if len(positions) else None
 
         def _get_extent(*positions):
             """Return minimum physical extent (min, max) corresponding to input positions."""
@@ -1099,7 +1104,7 @@ class MeshAttrs(object):
                 theta_max = np.arccos(mesh_smax)
                 nside1 = cells_per_smax * (np.pi / theta_max)
                 fsky = boxsize.prod() / (4 * np.pi)
-                nside2 = np.minimum(self._np.sqrt(0.25 * nparticles / fsky), 2048)
+                nside2 = np.minimum(self._np.sqrt(0.25 * nparticles / fsky), 2048) if nparticles is not None else 2048
                 meshsize = np.maximum(np.minimum(nside1, nside2) * refine, 1).astype(int)
                 meshsize = [meshsize, 2 * meshsize]
             meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
@@ -1108,7 +1113,7 @@ class MeshAttrs(object):
             logger.debug("Mesh size is %d = %d x %d.", meshsize.prod(), meshsize[0], meshsize[1])
             logger.debug("Pixel resolution is %.4lf deg.", pixel_resolution)
         elif mesh_type == 'cartesian':
-            nside2 = (0.5 * nparticles)**(1. / 3.)
+            nside2 = (0.5 * nparticles)**(1. / 3.) if nparticles is not None else np.inf
             if meshsize is None:
                 nside1 = cells_per_smax * boxsize / mesh_smax
                 meshsize = np.maximum(np.minimum(nside1, nside2) * refine, 1).astype(int)
