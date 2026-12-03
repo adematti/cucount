@@ -232,7 +232,7 @@ __device__ inline void compute_pbar_all_lmax5(int ellmax, FLOAT mu, FLOAT P[MMAX
     P[4][0] =  ((FLOAT)0.125) * (((FLOAT)35.) * x4 - ((FLOAT)30.) * x2 + (FLOAT)3.);                                     \
     P[4][1] = -(FLOAT)0.55901699437494742410 * x * ((((FLOAT)7.) * x2) - (FLOAT)3.) * s;                                 \
     P[4][2] =  (FLOAT)0.39528470752104741743 * ((((FLOAT)7.) * x2) - (FLOAT)1.) * s2;                                    \
-    P[4][3] = -(FLOAT)0.93541434669348534640 * x * s3;                                                                     \
+    P[4][3] = -(FLOAT)1.47901994577490401064 * x * s3;                                                                     \
     P[4][4] =  (FLOAT)0.52291251658379721705 * s4;                                                                         \
     if (ellmax <= 4) return;                                                                                               \
                                                                                                                            \
@@ -240,11 +240,11 @@ __device__ inline void compute_pbar_all_lmax5(int ellmax, FLOAT mu, FLOAT P[MMAX
     FLOAT s5 = s4 * s;                                                                                                     \
                                                                                                                            \
     P[5][0] =  ((FLOAT)0.125) * (((FLOAT)63.) * x5 - ((FLOAT)70.) * x3 + ((FLOAT)15.) * x);                              \
-    P[5][1] = -(FLOAT)0.19882122822827110675 * ((((FLOAT)21.) * x4) - ((FLOAT)14.) * x2 + (FLOAT)1.) * s;               \
-    P[5][2] =  (FLOAT)0.48412291827592711065 * x * ((((FLOAT)3.) * x2) - (FLOAT)1.) * s2;                                \
-    P[5][3] = -(FLOAT)0.52291251658379721705 * ((((FLOAT)9.) * x2) - (FLOAT)1.) * s3;                                    \
-    P[5][4] =  (FLOAT)1.16926793336685668103 * x * s4;                                                                     \
-    P[5][5] = -(FLOAT)0.70156076002011400980 * s5;                                                                         \
+    P[5][1] = -(FLOAT)0.34232659844072882091 * ((((FLOAT)21.) * x4) - ((FLOAT)14.) * x2 + (FLOAT)1.) * s;               \
+    P[5][2] =  (FLOAT)1.81142209327367982171 * x * ((((FLOAT)3.) * x2) - (FLOAT)1.) * s2;                                \
+    P[5][3] = -(FLOAT)0.36975498644372600266 * ((((FLOAT)9.) * x2) - (FLOAT)1.) * s3;                                    \
+    P[5][4] =  (FLOAT)1.56873754975139165246 * x * s4;                                                                     \
+    P[5][5] = -(FLOAT)0.49607837082461073572 * s5;                                                                         \
 }
 
 #endif

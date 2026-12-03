@@ -726,7 +726,7 @@ CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
     P[4][0] =  ((Float)0.125) * (((Float)35.) * x4 - ((Float)30.) * x2 + (Float)3.);
     P[4][1] = -(Float)0.55901699437494742410 * x * ((((Float)7.) * x2) - (Float)3.) * s;
     P[4][2] =  (Float)0.39528470752104741743 * ((((Float)7.) * x2) - (Float)1.) * s2;
-    P[4][3] = -(Float)0.93541434669348534640 * x * s3;
+    P[4][3] = -(Float)1.47901994577490401064 * x * s3;
     P[4][4] =  (Float)0.52291251658379721705 * s4;
     if (ellmax <= 4) return;
 
@@ -734,11 +734,11 @@ CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
     Float s5 = s4 * s;
 
     P[5][0] =  ((Float)0.125) * (((Float)63.) * x5 - ((Float)70.) * x3 + ((Float)15.) * x);
-    P[5][1] = -(Float)0.19882122822827110675 * ((((Float)21.) * x4) - ((Float)14.) * x2 + (Float)1.) * s;
-    P[5][2] =  (Float)0.48412291827592711065 * x * ((((Float)3.) * x2) - (Float)1.) * s2;
-    P[5][3] = -(Float)0.52291251658379721705 * ((((Float)9.) * x2) - (Float)1.) * s3;
-    P[5][4] =  (Float)1.16926793336685668103 * x * s4;
-    P[5][5] = -(Float)0.70156076002011400980 * s5;
+    P[5][1] = -(Float)0.34232659844072882091 * ((((Float)21.) * x4) - ((Float)14.) * x2 + (Float)1.) * s;
+    P[5][2] =  (Float)1.81142209327367982171 * x * ((((Float)3.) * x2) - (Float)1.) * s2;
+    P[5][3] = -(Float)0.36975498644372600266 * ((((Float)9.) * x2) - (Float)1.) * s3;
+    P[5][4] =  (Float)1.56873754975139165246 * x * s4;
+    P[5][5] = -(Float)0.49607837082461073572 * s5;
 }
 }  // namespace pairmath
 }  // namespace cucount
