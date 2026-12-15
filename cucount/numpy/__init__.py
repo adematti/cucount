@@ -210,7 +210,7 @@ def _pinned_isa(tuning):
 
 
 def _count2(backend, cparticles, battrs, mattrs, wattrs=None, sattrs=None,
-            spattrs=None, tuning=None):
+            spattrs=None, symmetric=False, tuning=None):
     tuning = _check_tuning(backend, tuning)
     lib, nthreads = _lib_and_nthreads(backend, tuning)
     # Selections and splits go through too: the bindings lower them, and the
@@ -220,6 +220,7 @@ def _count2(backend, cparticles, battrs, mattrs, wattrs=None, sattrs=None,
     if backend == 'cpu':
         kwargs['scatter'] = str(tuning.get('scatter', 'scalar'))
         kwargs['float32'] = bool(tuning.get('float32', False))
+        kwargs['symmetric'] = symmetric
     with _pinned_isa(tuning):
         result, timings = lib.count2(*cparticles, mattrs._to_c(), battrs, **kwargs)
     _log_timings(backend, *timings)
@@ -884,6 +885,10 @@ def _mesh_reach(sattrs=None, battrs=None):
     is a distance for a cartesian mesh and cos(theta_max) for an angular one,
     matching what MeshAttrs.smax carries; it is None when nothing here bounds
     the leg, and the mesh then has to reach across the whole box.
+
+    An angle that may reach 180 degrees, such as that of a theta-cut
+    (theta_min, 180.), does not bound the leg. If the separation does, the mesh is
+    cartesian: an angular one would have every pair of the sky examined.
     """
     limits = {}
     for attrs in [sattrs, battrs]:
@@ -891,6 +896,8 @@ def _mesh_reach(sattrs=None, battrs=None):
         for name, lim in zip(attrs.varnames, attrs.max):
             if name in limits: limits[name] = min(limits[name], lim)
             else: limits[name] = lim
+    if limits.get('theta', 0.) >= 180. and ('s' in limits or ('rp' in limits and 'pi' in limits)):
+        limits.pop('theta')
 
     mesh_type, mesh_smax = None, None
     for name, lim in limits.items():
@@ -1081,22 +1088,18 @@ class MeshAttrs(object):
         # kernel wants the tighter fit, since each candidate costs a load and the per-cell
         # bookkeeping is amortised across a warp; the CPU kernel wants the opposite, its
         # inner loop being fast only while it can load full SIMD vectors.
-        # The cartesian CPU value is measured, on a 1000 box with smax = 100 and 32
-        # threads, timing the kernel against resolution with meshsize set explicitly so
-        # the O(nparticles) cap does not confound it (cpu/bench_mesh.py). Against c = 1, the
-        # mesh the kernel used to pick for itself:
-        #   n = 50k    c=2 0.53x   c=3 0.64x   c=6 1.07x
-        #   n = 200k   c=2 0.68x   c=3 0.67x   c=6 1.44x
-        #   n = 500k   c=2 0.63x   c=3 0.67x   c=6 0.84x
-        # 2 is the only value that wins at every size: 6 is good only once the cells are
-        # dense enough to fill a vector, and 1 leaves a factor of 1.5 on the table
-        # everywhere. The angular CPU value is untested and keeps the CUDA one.
+        # The cartesian CPU values are measured (cpu/bench_mesh.py, and the DR3 LRG
+        # catalogs at 0.4 < z < 0.6, 2e6 random points): 4 is best as long as a cell holds
+        # about 5 particles, averaged over the box, below which coarser cells win. It is kept
+        # an integer, as the window is a whole number of cells. The angular CPU value is
+        # untested and keeps the CUDA one.
         # 'compare' runs both on one mesh and so cannot suit either: anchor it on the
         # reference implementation, which costs the comparison nothing but timings.
         _backend = _resolve_backend(backend)
-        cells_per_smax = {'cartesian': {'cuda': 6., 'cpu': 2.},
-                          'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][
-                              'cuda' if _backend == 'compare' else _backend]
+        if _backend == 'compare': _backend = 'cuda'
+        # Without positions the particles per cell are unknown, hence the coarser CPU mesh
+        cells_per_smax = {'cartesian': {'cuda': 6., 'cpu': 4. if nparticles is not None else 2.},
+                          'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][_backend]
 
         # Now set up resolution meshsize
         if mesh_type == 'angular':
@@ -1113,10 +1116,16 @@ class MeshAttrs(object):
             logger.debug("Mesh size is %d = %d x %d.", meshsize.prod(), meshsize[0], meshsize[1])
             logger.debug("Pixel resolution is %.4lf deg.", pixel_resolution)
         elif mesh_type == 'cartesian':
-            nside2 = (0.5 * nparticles)**(1. / 3.) if nparticles is not None else np.inf
             if meshsize is None:
-                nside1 = cells_per_smax * boxsize / mesh_smax
-                meshsize = np.maximum(np.minimum(nside1, nside2) * refine, 1).astype(int)
+                if nparticles is not None and _backend == 'cpu':
+                    # About 5 particles per cell on average, or more
+                    max_cells_per_smax = (0.2 * nparticles / np.maximum(boxsize / mesh_smax, 1. / cells_per_smax).prod())**(1. / 3.)
+                    if max_cells_per_smax >= 0.5: max_cells_per_smax = np.round(max_cells_per_smax)
+                    cells_per_smax = min(cells_per_smax, max_cells_per_smax)
+                nside = cells_per_smax * boxsize / mesh_smax
+                if nparticles is not None and _backend == 'cuda':
+                    nside = np.minimum(nside, (0.5 * nparticles)**(1. / 3.))
+                meshsize = np.maximum(nside * refine, 1).astype(int)
             meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
             _check_meshsize(meshsize)
             cellsize = boxsize / meshsize
@@ -1401,6 +1410,8 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
     ----------
     *particles : Particles
         Exactly two Particles instances to correlate (positions, optional weights/spin/bitwise).
+        For an auto-correlation, pass the same instance twice: the CPU backend then visits each pair once,
+        for the same counts.
     battrs : BinAttrs
         Binning specification (edges/shape) for the pair counts.
     wattrs : WeightAttrs, optional
@@ -1470,7 +1481,7 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
         mode,
         lambda backend, tuning: _count2(backend, cparticles, battrs, mattrs,
                                         wattrs=wattrs, sattrs=sattrs,
-                                        spattrs=spattrs, tuning=tuning),
+                                        spattrs=spattrs, symmetric=particles[0] is particles[1], tuning=tuning),
         cuda_tuning, cpu_tuning)
 
 

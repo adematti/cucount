@@ -48,12 +48,18 @@ from cucountlib import cpu
 counts = cpu.count2(particles1, particles2, mattrs, battrs,
                          nthreads=16,           # CPU threads
                          float32=False,
-                         scatter='scalar')      # 'scalar' | 'binmajor'
+                         scatter='scalar',      # 'scalar' | 'binmajor'
+                         symmetric=False)       # True if particles1 and particles2 are the same
 # counts is {'weight': array} -- or the spin channels, named as CUDA names them
 ```
 
-Every ordered pair is visited, matching the CUDA backend: an autocorrelation
-counts each pair twice and includes self-pairs.
+Every ordered pair is counted, matching the CUDA backend: an autocorrelation
+counts each pair twice and includes self-pairs. With `symmetric=True`, which
+`cucount.numpy` and `cucount.jax` set when they are given the same `Particles`
+instance twice, the vectorised kernel visits the pairs of particles in different
+cells once and adds them at `mu` and `-mu`: same counts, in about half the time.
+It applies to `s` and `(s, mu)` binning with the midpoint, x, y or z line of
+sight and the plain `w1 * w2` weighting, and is ignored otherwise.
 
 `cpu.set_target('AVX2')` pins Highway to one ISA (`''` restores automatic
 selection); `available_targets()` and `current_target()` report what is
@@ -118,9 +124,10 @@ and `ell > MAX_POLE` indexed the Legendre cache out of bounds on both.
 
 Two paths sit behind that one entry point. The Highway kernel serves the
 shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a
-cartesian mesh, without splits. Everything else — `theta`, `rp`, `pi`, `k`
-axes in any combination, non-linear `mu` edges, the angular mesh, jackknife
-splits — goes to the scalar generic path in [src/generic.cpp](src/generic.cpp),
+cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
+`w1 * w2` weighting. Everything else — `theta`, `rp`, `pi`, `k` axes in any
+combination, non-linear `mu` edges, the angular mesh — goes to the scalar
+generic path in [src/generic.cpp](src/generic.cpp),
 one pair per iteration. The choice is made in the binding and is invisible
 from Python: same call, same result, only slower. `tuning={'isa': ...}`,
 `'scatter'` and `'float32'` are kernel knobs and have no effect on the
@@ -139,20 +146,22 @@ tightly -- at 6 cells per `smax`, 41% of the candidates examined lie within it,
 against 15% at 1 -- but leave fewer particles per cell for the inner loop to
 vectorise over. CUDA wants the tight fit; this kernel wants full SIMD vectors.
 
-The CPU default, 2 cells per `smax`, is measured with
-[bench_mesh.py](bench_mesh.py) on a 1000 box at `smax = 100` and 32 threads,
-against `c = 1` -- the mesh the kernel used to pick for itself before it read
-`MeshAttrs` at all:
+The CPU default is 4 cells per `smax`, or fewer such that a cell holds about
+5 particles or more, averaged over the box; an integer, since the window is a whole
+number of cells (2.4 cells per `smax` sweeps 3 each way). Kernel times in seconds on the DR3 LRG at
+0.4 < z < 0.6 (data and twice as many randoms; 32 cores, 64 threads), against
+the number `c` of cells per `smax`:
 
-| n | c = 2 | c = 3 | c = 6 |
-|---|---|---|---|
-| 50k | 0.53x | 0.64x | 1.07x |
-| 200k | 0.68x | 0.67x | 1.44x |
-| 500k | 0.63x | 0.67x | 0.84x |
+| random points | `smax` | c = 1 | c = 2 | c = 3 | c = 4 | c = 6 | default |
+|---|---|---|---|---|---|---|---|
+| 2.0e6 | 180 | | | 4.77 | 4.44 | 4.39 | 4 |
+| 3.9e5 | 180 | 0.36 | 0.24 | 0.23 | 0.25 | 0.33 | 4 |
+| 2.0e6 | 80 | 0.89 | 0.69 | 0.70 | 0.82 | 1.37 | 3 |
+| 2.0e6 | 30 | 0.18 | 0.32 | 0.75 | 1.36 | 3.53 | 1 |
 
-2 is the only value that wins at every size: 6 pays off only once cells are
-dense enough to fill a vector, and 1 leaves a factor of ~1.5 everywhere. The
-angular value is untested and keeps the CUDA one.
+Each particle is compared with the box that bounds the particles of a cell, and
+skips the cell if all of it is beyond `smax`, so finer cells save more than the
+window alone. The angular value is untested and keeps the CUDA one.
 
 ## Verify
 
@@ -200,8 +209,9 @@ Covered by the generic path, at one pair per iteration: every remaining
 binning variable (`theta`, `rp`, `pi`, `k`) in any combination and order the
 `BinAttrs` constructor accepts, including `(k, pole)` through the shared
 `get_bessel`; non-linear `mu` edges; the angular mesh, whose `(cos theta, phi)`
-candidate window is a port of `set_angular_bounds`; and jackknife splits,
-which add the leading `3 * nsplits` output axis. The mesh it walks is the
+candidate window is a port of `set_angular_bounds`; and the jackknife splits,
+which add the leading `3 * nsplits` output axis, of the requests that the
+kernel does not take with splits. The mesh it walks is the
 CUDA one — same cell index, same `meshsize` from `MeshAttrs`, and the same
 rule that a particle carrying a zero individual weight is dropped — so the
 two backends form exactly the same candidate pairs.

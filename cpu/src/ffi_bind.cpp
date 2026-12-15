@@ -211,25 +211,10 @@ py::tuple get_count3close_layout_py() {
 // Handlers
 // ---------------------------------------------------------------------------
 
-// Whether the vectorised kernel covers this request, on the same terms the
-// pybind binding uses. Kept here rather than shared because the FFI module
-// stages its attrs separately.
-bool count2_vectorized() {
-    if (mattrs2.type != MESH_CARTESIAN) return false;
-    if (spattrs2.nsplits) return false;
-    if (index_value2[0].size_split || index_value2[1].size_split) return false;
-    const bool ok1 = (battrs2.ndim == 1 && battrs2.var[0] == VAR_S);
-    const bool ok2 = (battrs2.ndim == 2 && battrs2.var[0] == VAR_S &&
-                      battrs2.var[1] == VAR_MU && battrs2.bin[1] == BIN_LIN);
-    const bool okp = (battrs2.ndim == 2 && battrs2.var[0] == VAR_S &&
-                      battrs2.var[1] == VAR_POLE);
-    return ok1 || ok2 || okp;
-}
-
 ffi::Error count2Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> values1,
                       ffi::Buffer<ffi::F64> positions2, ffi::Buffer<ffi::F64> values2,
                       ffi::ResultBuffer<ffi::F64> counts,
-                      ffi::ResultBuffer<ffi::F64> buffer) {
+                      ffi::ResultBuffer<ffi::F64> buffer, bool symmetric) {
     (void)buffer;  // device scratch on the CUDA side; unused here
 
     const Particles p1 = ffi_particles(positions1, values1, index_value2[0]);
@@ -242,7 +227,8 @@ ffi::Error count2Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> va
     std::memset(out, 0, csize * sizeof(double));
     if (layout.size == 0) return ffi::Error::Success();
 
-    if (!count2_vectorized()) {
+    if (!is_vectorized(index_value2[0], index_value2[1], battrs2, wattrs2, sattrs2,
+                       mattrs2, spattrs2)) {
         Count2Args g;
         g.p1 = p1;
         g.p2 = p2;
@@ -297,6 +283,7 @@ ffi::Error count2Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> va
     };
     extract(p1, w1, spin1, bw1, nw1);
     extract(p2, w2, spin2, bw2, nw2);
+    const std::vector<size_t> split1 = extract_splits(p1), split2 = extract_splits(p2);
 
     a.w1 = w1.empty() ? nullptr : w1.data();
     a.w2 = w2.empty() ? nullptr : w2.data();
@@ -371,6 +358,12 @@ ffi::Error count2Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> va
             return ffi::Error::Internal("cpu backend: line of sight not implemented");
         a.cfg.los = battrs2.los[1];
     }
+    if (spattrs2.nsplits) {
+        a.split1 = split1.data();
+        a.split2 = split2.data();
+        a.nsplits = spattrs2.nsplits;
+    }
+    a.symmetric = symmetric;
     a.cfg.periodic = mattrs2.periodic;
     a.nthreads = staged_nthreads;
     a.smax = mattrs2.smax;
@@ -394,6 +387,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::F64>>()
         .Ret<ffi::Buffer<ffi::F64>>()
         .Ret<ffi::Buffer<ffi::F64>>()
+        .Attr<bool>("symmetric")
 );
 
 ffi::Error count3Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> values1,

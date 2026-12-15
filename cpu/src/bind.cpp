@@ -96,22 +96,6 @@ void validate(const Particles& p1, const Particles& p2, const BinAttrs& battrs,
             "cpu backend: both catalogues must carry the same number of bitwise weights");
 }
 
-// Whether the vectorised Highway kernel covers this request. Anything outside
-// it is served by the scalar generic path, which is slower but complete; the
-// result is the same either way, and the tests check that on the overlap.
-bool vectorized(const Particles& p1, const Particles& p2, const BinAttrs& battrs,
-                const MeshAttrs& mattrs, const SplitAttrs& spattrs) {
-    if (mattrs.type != MESH_CARTESIAN) return false;
-    if (spattrs.nsplits) return false;
-    if (p1.index_value.size_split || p2.index_value.size_split) return false;
-    const bool ok1 = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
-    const bool ok2 = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                      battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
-    const bool okp = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                      battrs.var[1] == VAR_POLE);
-    return ok1 || ok2 || okp;
-}
-
 // Contiguous copies of the packed-value columns the kernel consumes; O(n)
 // doubles, trivial next to the pair loop.
 void extract_columns(const Particles& p, std::vector<double>& w,
@@ -173,7 +157,8 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
                      const SelectionAttrs_py sattrs_py,
                      const SplitAttrs_py spattrs_py,
                      const int nthreads, const bool float32,
-                     const std::string& scatter, const bool return_timings) {
+                     const std::string& scatter, const bool symmetric,
+                     const bool return_timings) {
     BinAttrs battrs = battrs_py.data();
     MeshAttrs mattrs = mattrs_py.data();
     WeightAttrs wattrs = wattrs_py.data();
@@ -201,10 +186,10 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
         return finish(counts_py, layout, timings, return_timings);
 
     // Anything the vectorised kernel does not cover -- theta / rp / pi / k
-    // axes, the angular mesh, jackknife splits -- goes to the scalar generic
-    // path, which walks the same mesh one pair at a time. float32 and the
-    // scatter strategy are kernel tuning and have no effect there.
-    if (!vectorized(p1, p2, battrs, mattrs, spattrs)) {
+    // axes, the angular mesh -- goes to the scalar generic path, which walks
+    // the same mesh one pair at a time. float32, the scatter strategy and
+    // symmetric are kernel tuning and have no effect there.
+    if (!is_vectorized(p1.index_value, p2.index_value, battrs, wattrs, sattrs, mattrs, spattrs)) {
         Count2Args g;
         g.p1 = p1;
         g.p2 = p2;
@@ -237,6 +222,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     std::vector<double> w1, w2, spin1, spin2, bw1, bw2, nw1, nw2;
     extract_columns(p1, w1, spin1, bw1, nw1);
     extract_columns(p2, w2, spin2, bw2, nw2);
+    const std::vector<size_t> split1 = extract_splits(p1), split2 = extract_splits(p2);
     a.w1 = w1.empty() ? nullptr : w1.data();
     a.w2 = w2.empty() ? nullptr : w2.data();
     if (!spin1.empty()) {
@@ -321,6 +307,12 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
 
     a.cfg.ndim = ok2 ? 2 : 1;
     a.cfg.los = (ok2 || okp) ? checked_los(battrs.los[1]) : LOS_Z;
+    if (spattrs.nsplits) {
+        a.split1 = split1.data();
+        a.split2 = split2.data();
+        a.nsplits = spattrs.nsplits;
+    }
+    a.symmetric = symmetric;
     a.cfg.periodic = mattrs.periodic;
     a.cfg.float32 = float32;
     a.cfg.scatter = parse_scatter(scatter);
@@ -531,11 +523,14 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           py::arg("nthreads") = 1,
           py::arg("float32") = false,
           py::arg("scatter") = "scalar",
+          py::arg("symmetric") = false,
           py::arg("return_timings") = false,
           "Pair counts on the CPU with the same signature and named-channel\n"
           "output as cucountlib.cucount.count2; nthreads means CPU threads.\n"
-          "Every ordered pair is visited, matching the CUDA backend, so an\n"
-          "autocorrelation counts each pair twice and includes self-pairs.");
+          "Every ordered pair is counted, matching the CUDA backend, so an\n"
+          "autocorrelation counts each pair twice and includes self-pairs.\n"
+          "symmetric declares such an autocorrelation (the same particles\n"
+          "twice), which then takes about half the time for the same counts.");
 
     m.def("count3", &count3_py,
           py::arg("particles1"), py::arg("particles2"), py::arg("particles3"),

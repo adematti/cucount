@@ -374,10 +374,9 @@ def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint'
     """Objects for a close-triplet count, plus the raw catalogues.
 
     ``angular_mesh`` puts a wide theta selection on the (1, 2) leg so
-    MeshAttrs builds an angular mesh for it. The CUDA count3close kernel walks
-    the close pair's mesh with the angular candidate window unconditionally,
-    so it needs that; this backend dispatches on the mesh's own type and is
-    happy either way. The selection is wide enough to remove nothing, so the
+    MeshAttrs builds an angular mesh for it (up to 180 degrees, it would not
+    bound the leg, and the mesh would be cartesian). Both backends dispatch on
+    the mesh's own type. The selection is wide enough to remove nothing, so the
     two setups must give the same answer.
     """
     cats = [sky_catalog(s, n) for s in seeds]
@@ -388,7 +387,7 @@ def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint'
         b12 = BinAttrs(s=E12, pole=(np.array(ells[0]), los))
         b13 = BinAttrs(s=E13, pole=(np.array(ells[1]), los))
     b23 = BinAttrs(s=e23) if e23 is not None else None
-    sattrs12 = SelectionAttrs(theta=(0., 180.)) if angular_mesh else None
+    sattrs12 = SelectionAttrs(theta=(0., 179.)) if angular_mesh else None
     kw = dict(battrs12=b12, battrs13=b13, battrs23=b23,
               mattrs1=MeshAttrs(*particles, battrs=b12, sattrs=sattrs12),
               mattrs2=MeshAttrs(*particles, battrs=b12, sattrs=sattrs12),

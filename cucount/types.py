@@ -103,6 +103,7 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
     autocorr = len(particles) == 1
     use_jax = _use_jax(particles[0])
     if use_jax:
+        import jax
         from cucount.jax import count2
     else:
         from cucount.numpy import count2
@@ -128,6 +129,14 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
 
     with_jackknife = bool(particles[0].index_value('split'))
 
+    def sum_per_split(weights, split, nsplits):
+        # Sum of the weights in each split, as a numpy array when the values are known (not traced)
+        if not use_jax:
+            return np.bincount(split, weights=weights, minlength=nsplits)
+        sums = jax.numpy.bincount(split, weights=weights, length=nsplits)
+        return sums if isinstance(sums, jax.core.Tracer) else np.asarray(sums)
+
+
     def _to_lsstypes(counts, norm, attrs=None):
         if input_norm is not None:
             norm = input_norm
@@ -135,35 +144,28 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
 
     result = {}
     for key, counts in raw_counts.items():
-        if with_jackknife:  # With jackknife
-            spattrs = kwargs['spattrs']
-            ii_counts, ij_counts, ji_counts = {}, {}, {}
-            for isplit in range(spattrs.nsplits):
-                masks_i = [particle.get('split')[0] == isplit for particle in particles]
-                masks_i += [masks_i[-1]] * (2 - len(masks_i))
-
-                # ii counts
-                norm, sum_weights1 = compute_norm2(*particles, wattrs=wattrs, masks=masks_i, return_sum_weights=True)
-                _counts = counts[isplit]
-                if autocorr:
-                    sum_weights2 = (weights2 * masks_i[0]).sum()
-                    # Correct auto-pairs
-                    _counts = _counts - sum_weights2 * zero
-                ii_counts[isplit] = _to_lsstypes(counts=_counts, norm=norm, attrs=dict(wsum=sum_weights1))
-
-                # ij counts
-                _counts = counts[spattrs.nsplits + isplit]
-                masks_ij = (masks_i[0], ~masks_i[1])
-                norm, sum_weights1 = compute_norm2(*particles, wattrs=wattrs, masks=masks_ij, return_sum_weights=True)
-                ij_counts[isplit] = _to_lsstypes(counts=_counts, norm=norm, attrs=dict(wsum=sum_weights1))
-
-                # ji counts
-                _counts = counts[spattrs.nsplits * 2 + isplit]
-                masks_ji = (~masks_i[0], masks_i[1])
-                norm, sum_weights1 = compute_norm2(*particles, wattrs=wattrs, masks=masks_ji, return_sum_weights=True)
-                ji_counts[isplit] = _to_lsstypes(counts=_counts, norm=norm, attrs=dict(wsum=sum_weights1))
-
-            result[key] = types.Count2Jackknife(ii_counts, ij_counts, ji_counts)
+        if with_jackknife:
+            nsplits = kwargs['spattrs'].nsplits
+            if use_jax and not isinstance(counts, jax.core.Tracer):
+                # One numpy array rather than hundreds of small operations on devices
+                counts = np.asarray(counts)
+            # Sums of weights in each split, of shape (nsplits,)
+            splits = [particle.get('split')[0] for particle in particles]
+            sum_weights1 = [sum_per_split(wattrs(particle), split, nsplits) for particle, split in zip(particles, splits)]
+            sum_weights1 += [sum_weights1[-1]] * (2 - len(sum_weights1))
+            if autocorr:
+                # Correct auto-pairs, which share their split
+                sum_weights2 = sum_per_split(weights2, splits[0], nsplits)
+                counts = counts - np.concatenate([sum_weights2, np.zeros(2 * nsplits)])[(Ellipsis,) + (None,) * zero.ndim] * zero
+            else:
+                sum_weights2 = 0.
+            # First particle in the split and second one in the others, then the reverse
+            sum_others1 = [sum_weights.sum() - sum_weights for sum_weights in sum_weights1]
+            sums = [(sum_weights1[0], sum_weights1[1]), (sum_weights1[0], sum_others1[1]), (sum_others1[0], sum_weights1[1])]
+            norms = [sums[0][0] * sums[0][1] - sum_weights2, sums[1][0] * sums[1][1], sums[2][0] * sums[2][1]]
+            result[key] = types.Count2Jackknife(*[{isplit: _to_lsstypes(counts=counts[icross * nsplits + isplit], norm=norms[icross][isplit],
+                                                                        attrs=dict(wsum=[sum_weights[isplit] for sum_weights in sums[icross]]))
+                                                   for isplit in range(nsplits)} for icross in range(3)])
 
         else:
             norm, sum_weights1 = compute_norm2(*particles, wattrs=wattrs, return_sum_weights=True)

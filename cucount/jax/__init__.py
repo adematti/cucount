@@ -274,7 +274,7 @@ symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)
 
 
 def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs, wattrs: WeightAttrs = None,
-                     sattrs: SelectionAttrs = None, spattrs: SplitAttrs = None, backend=None):
+                     sattrs: SelectionAttrs = None, spattrs: SplitAttrs = None, symmetric=False, backend=None):
     mode, ffi_module, suffix = _resolve_ffi_backend(backend)
     if mode == 'cpu':
         ffi_module.set_nthreads(get_cpu_nthreads())
@@ -299,7 +299,7 @@ def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs,
         call = jax.ffi.ffi_call('count2' + suffix, (res_type, buffer_type))
         args = sum(([p.positions, _stack_values(p.values, np=jnp)] for p in particles),
                    start=[])
-        counts = call(*args)[0]
+        counts = call(*args, symmetric=symmetric)[0]
         return {name: counts[iweight * size:(iweight + 1) * size].reshape(shape)
                 for iweight, name in enumerate(names)}
 
@@ -368,6 +368,8 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
     ----------
     *particles : Particles
         Exactly two Particles instances to correlate (positions, optional weights/spin/bitwise).
+        For an auto-correlation, pass the same instance twice: the CPU backend then visits each pair once,
+        for the same counts.
     battrs : BinAttrs
         Binning specification (edges/shape) for the pair counts.
     wattrs : WeightAttrs, optional
@@ -408,7 +410,7 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
     spattrs.check(*particles)
     count2 = _count2 = partial(
         _count2_no_shard, mattrs=mattrs, battrs=battrs, wattrs=wattrs, sattrs=sattrs,
-        spattrs=spattrs, backend=backend
+        spattrs=spattrs, symmetric=particles[0] is particles[1], backend=backend
     )
     if sharding_mesh.axis_names:
         count2 = shard_map(

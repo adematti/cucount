@@ -27,12 +27,15 @@ inline int wrap_index(int i, int n) {
 // side of the pair count carries spin (the projection frame uses both ends).
 // bw/nbit: this catalogue's interleaved bitwise (PIP) columns, or null;
 // nw: its negative-weight column, or null.
+// split: its jackknife labels, in [0, nsplits), or null.
 template <class Float>
 VectorMesh<Float> build_mesh(const double* pos, const double* w, size_t n,
                              const double boxsize[3], const double origin[3],
                              const int dims[3], const double* spin = nullptr,
                              bool with_spos = false, const double* bw = nullptr,
-                             size_t nbit = 0, const double* nw = nullptr) {
+                             size_t nbit = 0, const double* nw = nullptr,
+                             const size_t* split = nullptr, size_t nsplits = 0,
+                             int nthreads = 1) {
     VectorMesh<Float> m;
     for (int a = 0; a < 3; ++a) {
         m.dims[a] = dims[a];
@@ -42,9 +45,11 @@ VectorMesh<Float> build_mesh(const double* pos, const double* w, size_t n,
 
     const size_t nc = m.ncells();
     std::vector<size_t> cell_of(n);
-    m.start.assign(nc + 1, 0);
 
-    for (size_t i = 0; i < n; ++i) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long i = 0; i < static_cast<long>(n); ++i) {
         size_t idx = 0;
         for (int a = 0; a < 3; ++a) {
             const double rel = (pos[3 * i + a] - origin[a]) / boxsize[a];
@@ -52,10 +57,25 @@ VectorMesh<Float> build_mesh(const double* pos, const double* w, size_t n,
             idx = idx * m.dims[a] + wrap_index(ia, m.dims[a]);
         }
         cell_of[i] = idx;
-        ++m.start[idx + 1];
     }
 
-    for (size_t c = 0; c < nc; ++c) m.start[c + 1] += m.start[c];
+    std::vector<size_t> cell_start(nc + 1, 0);
+    for (size_t i = 0; i < n; ++i) ++cell_start[cell_of[i] + 1];
+    for (size_t c = 0; c < nc; ++c) cell_start[c + 1] += cell_start[c];
+
+    // Particles by cell, then by split, then in the input order.
+    std::vector<size_t> by_split(split ? n : 0), order(n);
+    if (split) {
+        std::vector<size_t> fill(nsplits + 1, 0);
+        for (size_t i = 0; i < n; ++i) ++fill[split[i] + 1];
+        for (size_t k = 0; k < nsplits; ++k) fill[k + 1] += fill[k];
+        for (size_t i = 0; i < n; ++i) by_split[fill[split[i]]++] = i;
+    }
+    std::vector<size_t> fill(cell_start.begin(), cell_start.end() - 1);
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = split ? by_split[k] : k;
+        order[fill[cell_of[i]]++] = i;
+    }
 
     m.x.resize(n);
     m.y.resize(n);
@@ -73,9 +93,11 @@ VectorMesh<Float> build_mesh(const double* pos, const double* w, size_t n,
     if (bw && nbit) m.bw.resize(n * nbit);
     if (nw) m.nw.resize(n);
 
-    std::vector<size_t> fill(m.start.begin(), m.start.end() - 1);
-    for (size_t i = 0; i < n; ++i) {
-        const size_t o = fill[cell_of[i]]++;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long o = 0; o < static_cast<long>(n); ++o) {
+        const size_t i = order[o];
         m.x[o] = static_cast<Float>(pos[3 * i + 0]);
         m.y[o] = static_cast<Float>(pos[3 * i + 1]);
         m.z[o] = static_cast<Float>(pos[3 * i + 2]);
@@ -99,6 +121,30 @@ VectorMesh<Float> build_mesh(const double* pos, const double* w, size_t n,
                 m.bw[o * nbit + ib] = bw[i * nbit + ib];
         }
         if (nw) m.nw[o] = static_cast<Float>(nw[i]);
+    }
+
+    // Runs of one split in one cell, with their bounding boxes.
+    m.start.assign(nc + 1, 0);
+    for (size_t c = 0; c < nc; ++c) {
+        for (size_t o = cell_start[c]; o < cell_start[c + 1];) {
+            typename VectorMesh<Float>::Run run;
+            run.begin = o;
+            run.split = split ? split[order[o]] : 0;
+            run.lo[0] = run.hi[0] = m.x[o];
+            run.lo[1] = run.hi[1] = m.y[o];
+            run.lo[2] = run.hi[2] = m.z[o];
+            for (; o < cell_start[c + 1]; ++o) {
+                if (split && split[order[o]] != run.split) break;
+                const Float position[3] = {m.x[o], m.y[o], m.z[o]};
+                for (int a = 0; a < 3; ++a) {
+                    run.lo[a] = std::min(run.lo[a], position[a]);
+                    run.hi[a] = std::max(run.hi[a], position[a]);
+                }
+            }
+            run.end = o;
+            m.runs.push_back(run);
+        }
+        m.start[c + 1] = m.runs.size();
     }
     return m;
 }

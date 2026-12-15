@@ -3,8 +3,8 @@
 // Count2Kernel is the vectorised Highway path, over the shapes worth
 // vectorising -- s, (s, mu) and (s, pole) binning on a cartesian mesh. Count2
 // is the scalar path serving everything else the CUDA backend accepts (theta
-// / rp / pi / k axes in any combination, the angular mesh, jackknife splits),
-// one pair at a time over the shared attrs structs.
+// / rp / pi / k axes in any combination, the angular mesh), one pair at a time
+// over the shared attrs structs. is_vectorized says which one a request takes.
 //
 // The two are deliberately separate translation units. Folding the generic
 // cases into the kernel would put runtime branches in its inner loop, which
@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 // BIN_TYPE, LOS_TYPE and the rest of the shared vocabulary. Both backends
@@ -104,7 +105,15 @@ struct VectorMesh {
     // whatever the working precision; and the optional negative-weight column.
     std::vector<double> bw;
     std::vector<Float> nw;
-    std::vector<size_t> start;  // ncells + 1 offsets into x/y/z/w
+    // Particles of one cell that share a jackknife split (all those of the cell
+    // without splits), contiguous in x/y/z/w, with the box that bounds them.
+    struct Run {
+        size_t begin, end;
+        size_t split;
+        Float lo[3], hi[3];
+    };
+    std::vector<Run> runs;
+    std::vector<size_t> start;  // ncells + 1 offsets into runs
     int dims[3] = {1, 1, 1};
     Float cell[3] = {0, 0, 0};
     Float origin[3] = {0, 0, 0};  // low corner of the box
@@ -182,6 +191,19 @@ struct Count2KernelArgs {
     int angular_bin = 0;
     bool angular_sep_is_edges = false;
 
+    // Optional jackknife split label of each particle, in [0, nsplits); given
+    // for both catalogs or for none, and for the plain w1 * w2 weighting only.
+    const size_t* split1 = nullptr;
+    const size_t* split2 = nullptr;
+    size_t nsplits = 0;
+
+    // Whether the pairs (i, j) and (j, i) are both in the request, i.e. the
+    // first catalog (summed over the devices) is the second one. Each pair of
+    // particles in different cells is then visited once and counted in both
+    // orders. The counts are the same; requests that take the scalar tail
+    // ignore it.
+    bool symmetric = false;
+
     double boxsize[3] = {0, 0, 0};
     double origin[3] = {0, 0, 0};
 
@@ -198,8 +220,9 @@ struct Count2KernelArgs {
     Config cfg;
     int nthreads = 1;
 
-    // nweights * nsbins * nmubins accumulators (channel-major, matching the
-    // CUDA layout; nweights = 1 + one per side with spin), always double: the
+    // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators
+    // (channel-major, matching the CUDA layout; nweights = 1 + one per side
+    // with spin), always double: the
     // point of float32 is twice the lanes through the geometry, not a narrower
     // accumulator.
     double* out = nullptr;
@@ -209,6 +232,45 @@ struct Count2KernelArgs {
 };
 
 void Count2Kernel(const Count2KernelArgs& args);
+
+// Jackknife split label of each particle, empty if it carries none. The labels
+// ride the packed double values as 64-bit integers.
+inline std::vector<size_t> extract_splits(const Particles& p) {
+    const IndexValue& iv = p.index_value;
+    std::vector<size_t> splits(iv.size_split ? p.size : 0);
+    for (size_t i = 0; i < splits.size(); i++) {
+        long split;
+        std::memcpy(&split, &p.values[i * iv.size + iv.start_split], sizeof(long));
+        splits[i] = static_cast<size_t>(split);
+    }
+    return splits;
+}
+
+// Whether the vectorised kernel covers a request. Anything outside it is served
+// by the scalar path, which is slower but complete; the result is the same.
+inline bool is_vectorized(const IndexValue& index_value1, const IndexValue& index_value2,
+                          const BinAttrs& battrs, const WeightAttrs& wattrs,
+                          const SelectionAttrs& sattrs, const MeshAttrs& mattrs,
+                          const SplitAttrs& spattrs) {
+    if (mattrs.type != MESH_CARTESIAN) return false;
+    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
+    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
+                          battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
+    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
+                             battrs.var[1] == VAR_POLE);
+    if (spattrs.nsplits || index_value1.size_split || index_value2.size_split) {
+        // Jackknife splits choose the histogram of a pair, which the kernel
+        // does for the w1 * w2 weighting, without selections or multipoles.
+        const bool with_splits = spattrs.mode == SPLIT_JACKKNIFE && spattrs.nsplits &&
+                                 index_value1.size_split && index_value2.size_split;
+        const bool plain = !(index_value1.size_spin || index_value2.size_spin ||
+                             (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) ||
+                             (index_value1.size_negative_weight && index_value2.size_negative_weight) ||
+                             wattrs.angular.size || sattrs.ndim);
+        return with_splits && plain && (with_s || with_mu);
+    }
+    return with_s || with_mu || with_poles;
+}
 
 
 // What the scalar entry point needs: the shared request bundle, plus what

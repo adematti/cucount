@@ -144,6 +144,49 @@ inline AxisRange axis_range(int i, int n, bool periodic, int delta) {
     return {i - delta, i + delta, true};
 }
 
+// Bounds on the squared separation between two boxes, or between a particle
+// and a box, along the three axes: no pair is closer than what this returns.
+// With periodic boundaries, the bound is on the nearest images: the distance
+// to the center of the box minus its half width, with a margin for rounding.
+template <class Float>
+static HWY_INLINE Float MinSquaredSeparation(const Float lo1[3], const Float hi1[3],
+                                             const Float lo2[3], const Float hi2[3],
+                                             bool periodic, const Float boxsize[3]) {
+    Float separation2 = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        Float gap;
+        if (periodic) {
+            const Float L = boxsize[axis];
+            Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
+            dcenter -= L * std::round(dcenter / L);
+            const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
+            gap = std::abs(dcenter) - half - Float(1e-6) * L;
+        } else {
+            gap = std::max(lo2[axis] - hi1[axis], lo1[axis] - hi2[axis]);
+        }
+        gap = std::max(gap, Float(0));
+        separation2 += gap * gap;
+    }
+    return separation2;
+}
+
+// Pairs in range, waiting to be added to the histograms. The geometry is
+// vectorised and the histograms are not: packing the pairs in between takes
+// the out-of-range lanes (more than half of them) out of the scalar loop, and
+// leaves the choice of the histograms out of the vector one.
+template <class Float, class Index>
+struct PairBuffer {
+    static constexpr size_t capacity = 2048;
+    HWY_ALIGN Index idx[capacity + HWY_MAX_LANES_D(hn::ScalableTag<Float>)];
+    HWY_ALIGN Float w[capacity + HWY_MAX_LANES_D(hn::ScalableTag<Float>)];
+    size_t size = 0;
+
+    void add_to(double* histogram) const {
+        for (size_t k = 0; k < size; ++k)
+            histogram[static_cast<size_t>(idx[k])] += static_cast<double>(w[k]);
+    }
+};
+
 // ScalarTail is compile-time: when false (plain w1 * w2 weighting) the whole
 // per-lane tail below is compiled OUT of the inner loop, keeping its codegen
 // identical to the pre-spin kernel -- carrying the dead branch cost the plain
@@ -169,6 +212,17 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
     const int ellmin = (Poles && a.nells) ? ells[0] : 0;
     const int ellmax = (Poles && a.nells) ? ells[a.nells - 1] : 0;
     const size_t nbins_total = nbins_geom * nells;
+
+    // The plain w1 * w2 weighting goes through the pair buffer, which serves
+    // the jackknife splits and the pairs counted in both orders.
+    constexpr bool Plain = (SC == ScatterKind::Scalar) && !ScalarTail;
+    // Swapping the two particles turns mu into -mu, exactly, for these lines of
+    // sight; the others point to one particle of the pair.
+    constexpr bool SwapFlipsMu = (LOS == LOS_X) || (LOS == LOS_Y) ||
+                                 (LOS == LOS_Z) || (LOS == LOS_MIDPOINT);
+    const bool symmetric = Plain && SwapFlipsMu && a.symmetric;
+    const size_t nsplits = Plain ? a.nsplits : 0;
+    const size_t nhistograms = nsplits ? 3 * nsplits : 1;
 
     // mu is needed for the mu axis and for the multipoles alike.
     constexpr bool NeedMu = (NDim == 2) || Poles;
@@ -230,6 +284,11 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
                          static_cast<Float>(boxsize[2])};
     const Float ibx[3] = {Float(1) / bx[0], Float(1) / bx[1], Float(1) / bx[2]};
 
+    // Pairs further apart than this are in no bin, or not selected; the margin
+    // is for the rounding of the separation in the kernel.
+    const double smax = sel_s ? std::min<double>(sb.hi, a.sel_s_max) : sb.hi;
+    const Float s2_max = static_cast<Float>(smax * smax * (1. + 1e-5));
+
     const int nx = m2.dims[0], ny = m2.dims[1], nz = m2.dims[2];
     const long ncells1 = static_cast<long>(m1.ncells());
 
@@ -240,11 +299,21 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
         std::max(1, static_cast<int>(std::ceil(a.smax / bx[1] * ny))),
         std::max(1, static_cast<int>(std::ceil(a.smax / bx[2] * nz)))};
 
+    const size_t local_size = nw * nhistograms * nbins_total;
+    std::vector<double*> locals(nthreads, nullptr);
+
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads)
 #endif
     {
-        std::vector<double> local(nw * nbins_total, 0.0);
+        std::vector<double> local(local_size, 0.0);
+#ifdef _OPENMP
+        locals[omp_get_thread_num()] = local.data();
+#else
+        locals[0] = local.data();
+#endif
+        using Index = hn::TFromD<decltype(di)>;
+        PairBuffer<Float, Index> forward, swapped;
         // Replicated per-lane histogram for the BinMajor strategy. A flat
         // buffer rather than an array of vectors, because sizeless SVE/RVV
         // vector types cannot be stored in a container; and allocated through
@@ -260,8 +329,7 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
 #pragma omp for schedule(dynamic, 1)
 #endif
         for (long c1 = 0; c1 < ncells1; ++c1) {
-            const size_t i0 = m1.start[c1], i1 = m1.start[c1 + 1];
-            if (i0 == i1) continue;
+            if (m1.start[c1] == m1.start[c1 + 1]) continue;
 
             const int iz = static_cast<int>(c1 % m1.dims[2]);
             const int iy = static_cast<int>((c1 / m1.dims[2]) % m1.dims[1]);
@@ -271,295 +339,354 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
             const AxisRange ry = axis_range(iy, ny, Periodic, dcell[1]);
             const AxisRange rz = axis_range(iz, nz, Periodic, dcell[2]);
 
-            for (int jx = rx.begin; jx <= rx.end; ++jx) {
-                const int wx = rx.wrap ? wrap_index(jx, nx) : jx;
-                for (int jy = ry.begin; jy <= ry.end; ++jy) {
-                    const int wy = ry.wrap ? wrap_index(jy, ny) : jy;
-                    for (int jz = rz.begin; jz <= rz.end; ++jz) {
-                        const int wz = rz.wrap ? wrap_index(jz, nz) : jz;
-                        const size_t c2 =
-                            (static_cast<size_t>(wx) * ny + wy) * nz + wz;
-                        const size_t j0 = m2.start[c2], j1 = m2.start[c2 + 1];
-                        if (j0 == j1) continue;
+            for (size_t irun1 = m1.start[c1]; irun1 < m1.start[c1 + 1]; ++irun1) {
+                const auto& run1 = m1.runs[irun1];
+                for (int jx = rx.begin; jx <= rx.end; ++jx) {
+                    const int wx = rx.wrap ? wrap_index(jx, nx) : jx;
+                    for (int jy = ry.begin; jy <= ry.end; ++jy) {
+                        const int wy = ry.wrap ? wrap_index(jy, ny) : jy;
+                        for (int jz = rz.begin; jz <= rz.end; ++jz) {
+                            const int wz = rz.wrap ? wrap_index(jz, nz) : jz;
+                            const size_t c2 =
+                                (static_cast<size_t>(wx) * ny + wy) * nz + wz;
+                            // Pairs of cells visited from one side only, and
+                            // counted in both orders; within a cell, each pair is
+                            // visited in both orders.
+                            if (symmetric && static_cast<long>(c2) < c1) continue;
+                            const bool swap = symmetric && static_cast<long>(c2) != c1;
 
-                        for (size_t i = i0; i < i1; ++i) {
-                            const auto x1 = hn::Set(d, m1.x[i]);
-                            const auto y1 = hn::Set(d, m1.y[i]);
-                            const auto z1 = hn::Set(d, m1.z[i]);
-                            const auto w1 = hn::Set(d, m1.w[i]);
+                            for (size_t irun2 = m2.start[c2]; irun2 < m2.start[c2 + 1]; ++irun2) {
+                                const auto& run2 = m2.runs[irun2];
+                                if (MinSquaredSeparation(run1.lo, run1.hi, run2.lo, run2.hi,
+                                                         Periodic, bx) > s2_max) continue;
+                                const size_t j0 = run2.begin, j1 = run2.end;
 
-
-                            // LOS_FIRSTPOINT: particle 1's unit-sphere
-                            // position is constant across the j vector.
-                            auto sx1 = hn::Zero(d), sy1 = hn::Zero(d),
-                                 sz1 = hn::Zero(d);
-                            if constexpr (LOS == LOS_FIRSTPOINT) {
-                                sx1 = hn::Set(d, m1.sx[i]);
-                                sy1 = hn::Set(d, m1.sy[i]);
-                                sz1 = hn::Set(d, m1.sz[i]);
-                            }
-
-                            Float r1v[3] = {0, 0, 0};
-                            Float e1v[2] = {0, 0};
-                            if constexpr (ScalarTail) {
-                                if (has_spin || has_angular || sel_theta) {
-                                    r1v[0] = m1.sx[i];
-                                    r1v[1] = m1.sy[i];
-                                    r1v[2] = m1.sz[i];
-                                }
-                                if (sp1) {
-                                    e1v[0] = m1.e1[i];
-                                    e1v[1] = m1.e2[i];
-                                }
-                            }
-
-                            for (size_t j = j0; j < j1; j += L) {
-                                const size_t n = std::min(L, j1 - j);
-                                const auto active = hn::FirstN(d, n);
-
-                                // LoadN: MaskedLoad may fault past the tail
-                                // on HWY_MEM_OPS_MIGHT_FAULT targets.
-                                const auto x2 = hn::LoadN(d, &m2.x[j], n);
-                                const auto y2 = hn::LoadN(d, &m2.y[j], n);
-                                const auto z2 = hn::LoadN(d, &m2.z[j], n);
-                                const auto w2 = hn::LoadN(d, &m2.w[j], n);
-                                auto dx = x2 - x1;
-                                auto dy = y2 - y1;
-                                auto dz = z2 - z1;
-
-                                if constexpr (Periodic) {
-                                    dx = WrapPeriodic(d, dx, hn::Set(d, bx[0]),
-                                                      hn::Set(d, ibx[0]));
-                                    dy = WrapPeriodic(d, dy, hn::Set(d, bx[1]),
-                                                      hn::Set(d, ibx[1]));
-                                    dz = WrapPeriodic(d, dz, hn::Set(d, bx[2]),
-                                                      hn::Set(d, ibx[2]));
-                                }
-
-                                const auto s2 = dx * dx + dy * dy + dz * dz;
-
-                                auto s = hn::Zero(d);
-                                if constexpr (SBin::needs_s || NeedMu)
-                                    s = hn::Sqrt(s2);
-
-                                const auto sres = SBin::Index(d, s, s2, sb);
-                                auto ok = hn::And(active, sres.ok);
-                                auto idx = sres.idx;
-
-                                // Declared unconditionally but written only
-                                // for poles; the compiler elides it entirely
-                                // otherwise. Hoisting `mu` itself out of this
-                                // block instead cost the 2D path 4-5%.
-                                HWY_ALIGN Float
-                                    mubuf[HWY_MAX_LANES_D(decltype(d))];
-                                if constexpr (NeedMu) {
-                                    hn::VFromD<decltype(d)> num;
-                                    hn::VFromD<decltype(d)> den;
-                                    if constexpr (LOS == LOS_Z) {
-                                        num = dz;
-                                        den = s;
-                                    } else if constexpr (LOS == LOS_X) {
-                                        num = dx;
-                                        den = s;
-                                    } else if constexpr (LOS == LOS_Y) {
-                                        num = dy;
-                                        den = s;
-                                    } else if constexpr (LOS == LOS_FIRSTPOINT) {
-                                        num = dx * sx1 + dy * sy1 + dz * sz1;
-                                        den = s;
-                                    } else if constexpr (LOS == LOS_ENDPOINT) {
-                                        const auto sx2 =
-                                            hn::LoadN(d, &m2.sx[j], n);
-                                        const auto sy2 =
-                                            hn::LoadN(d, &m2.sy[j], n);
-                                        const auto sz2 =
-                                            hn::LoadN(d, &m2.sz[j], n);
-                                        num = dx * sx2 + dy * sy2 + dz * sz2;
-                                        den = s;
-                                    } else {
-                                        // LOS_MIDPOINT: los = p1 + p2, so
-                                        // mu = (dr . los) / (|los| |dr|).
-                                        const auto lx = x2 + x1;
-                                        const auto ly = y2 + y1;
-                                        const auto lz = z2 + z1;
-                                        num = dx * lx + dy * ly + dz * lz;
-                                        den = s * hn::Sqrt(lx * lx + ly * ly +
-                                                           lz * lz);
-                                    }
-                                    // Coincident points (s2 == 0) take mu = 0,
-                                    // matching the CUDA kernel; a zero
-                                    // denominator with s > 0 stays out of range.
-                                    const auto safe = hn::Gt(den, hn::Zero(d));
-                                    auto mu = hn::IfThenElse(
-                                        safe, num / hn::IfThenElse(
-                                                        safe, den,
-                                                        hn::Set(d, Float(1))),
-                                        hn::Set(d, Float(-2)));
-                                    mu = hn::IfThenElse(hn::Eq(s2, hn::Zero(d)),
-                                                        hn::Zero(d), mu);
-
-                                    if constexpr (NDim == 2) {
-                                        const auto mres = MuIndex(d, mu, mb);
-                                        ok = hn::And(ok, mres.ok);
-                                        idx = idx * hn::Set(di, static_cast<
-                                                            hn::TFromD<decltype(di)>>(
-                                                            mb.nbins)) +
-                                              mres.idx;
-                                    }
-                                    if constexpr (Poles) hn::Store(mu, d, mubuf);
-                                }
-
-                                const auto wpair = w1 * w2;
-
-                                if constexpr (SC == ScatterKind::Scalar) {
-                                    // Invalid lanes are steered to bin 0 with
-                                    // zero weight, so the store loop needs no
-                                    // unpredictable branch.
-                                    HWY_ALIGN hn::TFromD<decltype(di)>
-                                        ibuf[HWY_MAX_LANES_D(decltype(di))];
-                                    HWY_ALIGN Float
-                                        wbuf[HWY_MAX_LANES_D(decltype(d))];
-                                    hn::Store(hn::IfThenElseZero(
-                                                  hn::RebindMask(di, ok), idx),
-                                              di, ibuf);
-                                    hn::Store(hn::IfThenElseZero(ok, wpair), d,
-                                              wbuf);
-                                    if constexpr (!ScalarTail) {
-                                        for (size_t k = 0; k < n; ++k) {
-                                            local[static_cast<size_t>(ibuf[k])] +=
-                                                static_cast<double>(wbuf[k]);
+                                // Adds the pairs of the two runs to their histograms:
+                                // that of the split they share, else those of (first
+                                // particle in split1) and (second particle in split2).
+                                const auto flush = [&]() HWY_ATTR {
+                                    const auto add = [&](const PairBuffer<Float, Index>& pairs,
+                                                         size_t split1, size_t split2) HWY_ATTR {
+                                        if (split1 == split2) {
+                                            pairs.add_to(&local[split1 * nbins_total]);
+                                        } else {
+                                            pairs.add_to(&local[(nsplits + split1) * nbins_total]);
+                                            pairs.add_to(&local[(2 * nsplits + split2) * nbins_total]);
                                         }
-                                    } else {
-                                        // Surviving lanes take the shared
-                                        // scalar per-pair weighting. Masked
-                                        // lanes must be skipped by MASK, not
-                                        // weight: a zero weight would still
-                                        // subtract the negative product, and
-                                        // a NaN projection poisons bin 0.
-                                        HWY_ALIGN Float
-                                            mbuf[HWY_MAX_LANES_D(decltype(d))];
-                                        hn::Store(hn::IfThenElseZero(
-                                                      ok, hn::Set(d, Float(1))),
-                                                  d, mbuf);
-                                        HWY_ALIGN Float
-                                            s2buf[HWY_MAX_LANES_D(decltype(d))];
-                                        if (sel_s) hn::Store(s2, d, s2buf);
-                                        for (size_t k = 0; k < n; ++k) {
-                                            if (mbuf[k] == Float(0)) continue;
-                                            const size_t jj = j + k;
-                                            if (sel_s) {
-                                                const double s2k =
-                                                    static_cast<double>(s2buf[k]);
-                                                if (s2k < sel_s2_min ||
-                                                    s2k > sel_s2_max) continue;
-                                            }
-                                            if (sel_theta) {
-                                                const double ct =
-                                                    double(r1v[0]) * m2.sx[jj] +
-                                                    double(r1v[1]) * m2.sy[jj] +
-                                                    double(r1v[2]) * m2.sz[jj];
-                                                if (ct < a.sel_ct_min ||
-                                                    ct > a.sel_ct_max) continue;
-                                            }
-                                            const size_t b =
-                                                static_cast<size_t>(ibuf[k]);
-                                            double w =
-                                                static_cast<double>(wbuf[k]);
-                                            if (has_bitwise) {
-                                                w *= pairmath::pair_bitwise_weight(
-                                                    &m1.bw[i * nbit],
-                                                    &m2.bw[jj * nbit],
-                                                    iv_bw, iv_bw, bitwise);
-                                            }
-                                            if (has_angular) {
-                                                const double ct[1] = {
-                                                    double(r1v[0]) * m2.sx[jj] +
-                                                    double(r1v[1]) * m2.sy[jj] +
-                                                    double(r1v[2]) * m2.sz[jj]};
-                                                w *= pairmath::lookup_angular_weight<1>(
-                                                    ct, angular);
-                                            }
-                                            if (has_negative) {
-                                                w -= static_cast<double>(m1.nw[i]) *
-                                                     static_cast<double>(m2.nw[jj]);
-                                            }
-                                            // Per-channel pair weights, in
-                                            // the CUDA add_weight2 order
-                                            // (cross*plus included).
-                                            double chan[3] = {w, 0., 0.};
-                                            size_t nchan = 1;
-                                            if (has_spin) {
-                                                const Float r2v[3] = {
-                                                    m2.sx[jj], m2.sy[jj],
-                                                    m2.sz[jj]};
-                                                Float splus1 = 0, scross1 = 0;
-                                                Float splus2 = 0, scross2 = 0;
-                                                if (sp1) {
-                                                    pairmath::compute_spin_projection_cartesian(
-                                                        r1v, r2v, e1v,
-                                                        a.spin_order1,
-                                                        &splus1, &scross1);
-                                                }
-                                                if (sp2) {
-                                                    const Float e2v[2] = {
-                                                        m2.e1[jj], m2.e2[jj]};
-                                                    pairmath::compute_spin_projection_cartesian(
-                                                        r1v, r2v, e2v,
-                                                        a.spin_order2,
-                                                        &splus2, &scross2);
-                                                }
-                                                if (sp1 && sp2) {
-                                                    chan[0] = w * splus1 * splus2;
-                                                    chan[1] = w * scross1 * splus2;
-                                                    chan[2] = w * scross1 * scross2;
-                                                    nchan = 3;
-                                                } else if (sp1) {
-                                                    chan[0] = w * splus1;
-                                                    chan[1] = w * scross1;
-                                                    nchan = 2;
-                                                } else {
-                                                    chan[0] = w * splus2;
-                                                    chan[1] = w * scross2;
-                                                    nchan = 2;
-                                                }
-                                            }
+                                    };
+                                    add(forward, run1.split, run2.split);
+                                    // Without mu, the swapped pairs are in the same bins.
+                                    if (swap) add((NDim == 2) ? swapped : forward, run2.split, run1.split);
+                                    forward.size = swapped.size = 0;
+                                };
 
-                                            if constexpr (!Poles) {
-                                                for (size_t c = 0; c < nchan; ++c)
-                                                    local[c * nbins_total + b] += chan[c];
+                                for (size_t i = run1.begin; i < run1.end; ++i) {
+                                    const Float position1[3] = {m1.x[i], m1.y[i], m1.z[i]};
+                                    if (MinSquaredSeparation(position1, position1, run2.lo, run2.hi,
+                                                             Periodic, bx) > s2_max) continue;
+                                    const auto x1 = hn::Set(d, m1.x[i]);
+                                    const auto y1 = hn::Set(d, m1.y[i]);
+                                    const auto z1 = hn::Set(d, m1.z[i]);
+                                    const auto w1 = hn::Set(d, m1.w[i]);
+
+
+                                    // LOS_FIRSTPOINT: particle 1's unit-sphere
+                                    // position is constant across the j vector.
+                                    auto sx1 = hn::Zero(d), sy1 = hn::Zero(d),
+                                         sz1 = hn::Zero(d);
+                                    if constexpr (LOS == LOS_FIRSTPOINT) {
+                                        sx1 = hn::Set(d, m1.sx[i]);
+                                        sy1 = hn::Set(d, m1.sy[i]);
+                                        sz1 = hn::Set(d, m1.sz[i]);
+                                    }
+
+                                    Float r1v[3] = {0, 0, 0};
+                                    Float e1v[2] = {0, 0};
+                                    if constexpr (ScalarTail) {
+                                        if (has_spin || has_angular || sel_theta) {
+                                            r1v[0] = m1.sx[i];
+                                            r1v[1] = m1.sy[i];
+                                            r1v[2] = m1.sz[i];
+                                        }
+                                        if (sp1) {
+                                            e1v[0] = m1.e1[i];
+                                            e1v[1] = m1.e2[i];
+                                        }
+                                    }
+
+                                    for (size_t j = j0; j < j1; j += L) {
+                                        const size_t n = std::min(L, j1 - j);
+                                        const auto active = hn::FirstN(d, n);
+
+                                        // LoadN: MaskedLoad may fault past the tail
+                                        // on HWY_MEM_OPS_MIGHT_FAULT targets.
+                                        const auto x2 = hn::LoadN(d, &m2.x[j], n);
+                                        const auto y2 = hn::LoadN(d, &m2.y[j], n);
+                                        const auto z2 = hn::LoadN(d, &m2.z[j], n);
+                                        const auto w2 = hn::LoadN(d, &m2.w[j], n);
+                                        auto dx = x2 - x1;
+                                        auto dy = y2 - y1;
+                                        auto dz = z2 - z1;
+
+                                        if constexpr (Periodic) {
+                                            dx = WrapPeriodic(d, dx, hn::Set(d, bx[0]),
+                                                              hn::Set(d, ibx[0]));
+                                            dy = WrapPeriodic(d, dy, hn::Set(d, bx[1]),
+                                                              hn::Set(d, ibx[1]));
+                                            dz = WrapPeriodic(d, dz, hn::Set(d, bx[2]),
+                                                              hn::Set(d, ibx[2]));
+                                        }
+
+                                        const auto s2 = dx * dx + dy * dy + dz * dz;
+
+                                        // Many vectors hold no pair in range, and the
+                                        // square roots and divisions below are the
+                                        // bulk of the work.
+                                        if constexpr (Plain) {
+                                            if (hn::AllFalse(d, hn::And(active,
+                                                    hn::Le(s2, hn::Set(d, s2_max))))) continue;
+                                        }
+
+                                        auto s = hn::Zero(d);
+                                        if constexpr (SBin::needs_s || NeedMu)
+                                            s = hn::Sqrt(s2);
+
+                                        const auto sres = SBin::Index(d, s, s2, sb);
+                                        auto ok = hn::And(active, sres.ok);
+                                        auto idx = sres.idx;
+                                        auto ok_swapped = ok;
+                                        auto idx_swapped = idx;
+
+                                        // Declared unconditionally but written only
+                                        // for poles; the compiler elides it entirely
+                                        // otherwise. Hoisting `mu` itself out of this
+                                        // block instead cost the 2D path 4-5%.
+                                        HWY_ALIGN Float
+                                            mubuf[HWY_MAX_LANES_D(decltype(d))];
+                                        if constexpr (NeedMu) {
+                                            hn::VFromD<decltype(d)> num;
+                                            hn::VFromD<decltype(d)> den;
+                                            if constexpr (LOS == LOS_Z) {
+                                                num = dz;
+                                                den = s;
+                                            } else if constexpr (LOS == LOS_X) {
+                                                num = dx;
+                                                den = s;
+                                            } else if constexpr (LOS == LOS_Y) {
+                                                num = dy;
+                                                den = s;
+                                            } else if constexpr (LOS == LOS_FIRSTPOINT) {
+                                                num = dx * sx1 + dy * sy1 + dz * sz1;
+                                                den = s;
+                                            } else if constexpr (LOS == LOS_ENDPOINT) {
+                                                const auto sx2 =
+                                                    hn::LoadN(d, &m2.sx[j], n);
+                                                const auto sy2 =
+                                                    hn::LoadN(d, &m2.sy[j], n);
+                                                const auto sz2 =
+                                                    hn::LoadN(d, &m2.sz[j], n);
+                                                num = dx * sx2 + dy * sy2 + dz * sz2;
+                                                den = s;
                                             } else {
-                                                // (2 ell + 1) P_ell(mu) into
-                                                // the nells bins that follow b.
-                                                const double muk = mubuf[k];
-                                                double leg[MAX_POLE + 1];
-                                                pairmath::set_legendre(
-                                                    leg, ellmin, ellmax,
-                                                    ellstep_legendre, muk,
-                                                    muk * muk);
-                                                for (size_t ill = 0; ill < nells; ++ill) {
-                                                    const int ell = ells[ill];
-                                                    const double f =
-                                                        (2 * ell + 1) * leg[ell];
-                                                    const size_t bl = b * nells + ill;
-                                                    for (size_t c = 0; c < nchan; ++c)
-                                                        local[c * nbins_total + bl] +=
-                                                            chan[c] * f;
+                                                // LOS_MIDPOINT: los = p1 + p2, so
+                                                // mu = (dr . los) / (|los| |dr|).
+                                                const auto lx = x2 + x1;
+                                                const auto ly = y2 + y1;
+                                                const auto lz = z2 + z1;
+                                                num = dx * lx + dy * ly + dz * lz;
+                                                den = s * hn::Sqrt(lx * lx + ly * ly +
+                                                                   lz * lz);
+                                            }
+                                            // Coincident points (s2 == 0) take mu = 0,
+                                            // matching the CUDA kernel; a zero
+                                            // denominator with s > 0 stays out of range.
+                                            const auto safe = hn::Gt(den, hn::Zero(d));
+                                            auto mu = hn::IfThenElse(
+                                                safe, num / hn::IfThenElse(
+                                                                safe, den,
+                                                                hn::Set(d, Float(1))),
+                                                hn::Set(d, Float(-2)));
+                                            mu = hn::IfThenElse(hn::Eq(s2, hn::Zero(d)),
+                                                                hn::Zero(d), mu);
+
+                                            if constexpr (NDim == 2) {
+                                                if constexpr (Plain && SwapFlipsMu) {
+                                                    if (swap) {
+                                                        const auto mres = MuIndex(d, hn::Neg(mu), mb);
+                                                        ok_swapped = hn::And(ok, mres.ok);
+                                                        idx_swapped = idx * hn::Set(di, static_cast<Index>(
+                                                                          mb.nbins)) + mres.idx;
+                                                    }
                                                 }
+                                                const auto mres = MuIndex(d, mu, mb);
+                                                ok = hn::And(ok, mres.ok);
+                                                idx = idx * hn::Set(di, static_cast<
+                                                                    hn::TFromD<decltype(di)>>(
+                                                                    mb.nbins)) +
+                                                      mres.idx;
+                                            }
+                                            if constexpr (Poles) hn::Store(mu, d, mubuf);
+                                        }
+
+                                        const auto wpair = w1 * w2;
+
+                                        if constexpr (Plain) {
+                                            const auto append = [&](PairBuffer<Float, Index>& pairs,
+                                                                    auto mask, auto index) HWY_ATTR {
+                                                hn::CompressStore(index, hn::RebindMask(di, mask), di,
+                                                                  pairs.idx + pairs.size);
+                                                pairs.size += hn::CompressStore(wpair, mask, d,
+                                                                                pairs.w + pairs.size);
+                                            };
+                                            append(forward, ok, idx);
+                                            if (NDim == 2 && swap) append(swapped, ok_swapped, idx_swapped);
+                                            if (std::max(forward.size, swapped.size) >=
+                                                PairBuffer<Float, Index>::capacity) flush();
+                                        } else if constexpr (SC == ScatterKind::Scalar) {
+                                            // Invalid lanes are steered to bin 0 with
+                                            // zero weight, so the store loop needs no
+                                            // unpredictable branch.
+                                            HWY_ALIGN hn::TFromD<decltype(di)>
+                                                ibuf[HWY_MAX_LANES_D(decltype(di))];
+                                            HWY_ALIGN Float
+                                                wbuf[HWY_MAX_LANES_D(decltype(d))];
+                                            hn::Store(hn::IfThenElseZero(
+                                                          hn::RebindMask(di, ok), idx),
+                                                      di, ibuf);
+                                            hn::Store(hn::IfThenElseZero(ok, wpair), d,
+                                                      wbuf);
+                                            // Surviving lanes take the shared
+                                            // scalar per-pair weighting. Masked
+                                            // lanes must be skipped by MASK, not
+                                            // weight: a zero weight would still
+                                            // subtract the negative product, and
+                                            // a NaN projection poisons bin 0.
+                                            HWY_ALIGN Float
+                                                mbuf[HWY_MAX_LANES_D(decltype(d))];
+                                            hn::Store(hn::IfThenElseZero(
+                                                          ok, hn::Set(d, Float(1))),
+                                                      d, mbuf);
+                                            HWY_ALIGN Float
+                                                s2buf[HWY_MAX_LANES_D(decltype(d))];
+                                            if (sel_s) hn::Store(s2, d, s2buf);
+                                            for (size_t k = 0; k < n; ++k) {
+                                                if (mbuf[k] == Float(0)) continue;
+                                                const size_t jj = j + k;
+                                                if (sel_s) {
+                                                    const double s2k =
+                                                        static_cast<double>(s2buf[k]);
+                                                    if (s2k < sel_s2_min ||
+                                                        s2k > sel_s2_max) continue;
+                                                }
+                                                if (sel_theta) {
+                                                    const double ct =
+                                                        double(r1v[0]) * m2.sx[jj] +
+                                                        double(r1v[1]) * m2.sy[jj] +
+                                                        double(r1v[2]) * m2.sz[jj];
+                                                    if (ct < a.sel_ct_min ||
+                                                        ct > a.sel_ct_max) continue;
+                                                }
+                                                const size_t b =
+                                                    static_cast<size_t>(ibuf[k]);
+                                                double w =
+                                                    static_cast<double>(wbuf[k]);
+                                                if (has_bitwise) {
+                                                    w *= pairmath::pair_bitwise_weight(
+                                                        &m1.bw[i * nbit],
+                                                        &m2.bw[jj * nbit],
+                                                        iv_bw, iv_bw, bitwise);
+                                                }
+                                                if (has_angular) {
+                                                    const double ct[1] = {
+                                                        double(r1v[0]) * m2.sx[jj] +
+                                                        double(r1v[1]) * m2.sy[jj] +
+                                                        double(r1v[2]) * m2.sz[jj]};
+                                                    w *= pairmath::lookup_angular_weight<1>(
+                                                        ct, angular);
+                                                }
+                                                if (has_negative) {
+                                                    w -= static_cast<double>(m1.nw[i]) *
+                                                         static_cast<double>(m2.nw[jj]);
+                                                }
+                                                // Per-channel pair weights, in
+                                                // the CUDA add_weight2 order
+                                                // (cross*plus included).
+                                                double chan[3] = {w, 0., 0.};
+                                                size_t nchan = 1;
+                                                if (has_spin) {
+                                                    const Float r2v[3] = {
+                                                        m2.sx[jj], m2.sy[jj],
+                                                        m2.sz[jj]};
+                                                    Float splus1 = 0, scross1 = 0;
+                                                    Float splus2 = 0, scross2 = 0;
+                                                    if (sp1) {
+                                                        pairmath::compute_spin_projection_cartesian(
+                                                            r1v, r2v, e1v,
+                                                            a.spin_order1,
+                                                            &splus1, &scross1);
+                                                    }
+                                                    if (sp2) {
+                                                        const Float e2v[2] = {
+                                                            m2.e1[jj], m2.e2[jj]};
+                                                        pairmath::compute_spin_projection_cartesian(
+                                                            r1v, r2v, e2v,
+                                                            a.spin_order2,
+                                                            &splus2, &scross2);
+                                                    }
+                                                    if (sp1 && sp2) {
+                                                        chan[0] = w * splus1 * splus2;
+                                                        chan[1] = w * scross1 * splus2;
+                                                        chan[2] = w * scross1 * scross2;
+                                                        nchan = 3;
+                                                    } else if (sp1) {
+                                                        chan[0] = w * splus1;
+                                                        chan[1] = w * scross1;
+                                                        nchan = 2;
+                                                    } else {
+                                                        chan[0] = w * splus2;
+                                                        chan[1] = w * scross2;
+                                                        nchan = 2;
+                                                    }
+                                                }
+
+                                                if constexpr (!Poles) {
+                                                    for (size_t c = 0; c < nchan; ++c)
+                                                        local[c * nbins_total + b] += chan[c];
+                                                } else {
+                                                    // (2 ell + 1) P_ell(mu) into
+                                                    // the nells bins that follow b.
+                                                    const double muk = mubuf[k];
+                                                    double leg[MAX_POLE + 1];
+                                                    pairmath::set_legendre(
+                                                        leg, ellmin, ellmax,
+                                                        ellstep_legendre, muk,
+                                                        muk * muk);
+                                                    for (size_t ill = 0; ill < nells; ++ill) {
+                                                        const int ell = ells[ill];
+                                                        const double f =
+                                                            (2 * ell + 1) * leg[ell];
+                                                        const size_t bl = b * nells + ill;
+                                                        for (size_t c = 0; c < nchan; ++c)
+                                                            local[c * nbins_total + bl] +=
+                                                                chan[c] * f;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            const auto wv = hn::IfThenElseZero(ok, wpair);
+                                            for (size_t b = 0; b < nbins_geom; ++b) {
+                                                const auto hit = hn::RebindMask(
+                                                    d, hn::Eq(idx, hn::Set(di, static_cast<
+                                                                  hn::TFromD<decltype(di)>>(
+                                                                  b))));
+                                                auto a = hn::Load(d, &acc[b * L]);
+                                                a = a + hn::IfThenElseZero(hit, wv);
+                                                hn::Store(a, d, &acc[b * L]);
                                             }
                                         }
                                     }
-                                } else {
-                                    const auto wv = hn::IfThenElseZero(ok, wpair);
-                                    for (size_t b = 0; b < nbins_geom; ++b) {
-                                        const auto hit = hn::RebindMask(
-                                            d, hn::Eq(idx, hn::Set(di, static_cast<
-                                                          hn::TFromD<decltype(di)>>(
-                                                          b))));
-                                        auto a = hn::Load(d, &acc[b * L]);
-                                        a = a + hn::IfThenElseZero(hit, wv);
-                                        hn::Store(a, d, &acc[b * L]);
-                                    }
                                 }
+                                if constexpr (Plain) flush();
                             }
                         }
                     }
@@ -578,10 +705,19 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
             }
         }
 
+        // Sum over the threads, each on its range of bins: with jackknife
+        // splits, the histograms are tens of MB per thread. The loop above
+        // ends with a barrier, so all of them are complete.
 #ifdef _OPENMP
-#pragma omp critical
+#pragma omp for schedule(static)
 #endif
-        for (size_t b = 0; b < nw * nbins_total; ++b) out[b] += local[b];
+        for (long block = 0; block < static_cast<long>((local_size + 4095) / 4096); ++block) {
+            const size_t end = std::min(local_size, static_cast<size_t>(block + 1) * 4096);
+            for (const double* other : locals) {
+                if (!other) continue;
+                for (size_t b = static_cast<size_t>(block) * 4096; b < end; ++b) out[b] += other[b];
+            }
+        }
     }
 }
 
@@ -609,7 +745,7 @@ static void DispatchScatter(const Count2KernelArgs& a, const VectorMesh<Float>& 
         if (tail) {
             Count2Impl<Float, NDim, false, SBin, LOS, Periodic,
                        ScatterKind::Scalar, true>(a, m1, m2, sb, mb);
-        } else if (a.cfg.scatter == ScatterKind::Scalar) {
+        } else if (a.cfg.scatter == ScatterKind::Scalar || a.nsplits) {
             Count2Impl<Float, NDim, false, SBin, LOS, Periodic,
                        ScatterKind::Scalar, false>(a, m1, m2, sb, mb);
         } else {
@@ -724,10 +860,10 @@ static void DispatchNDim(const Count2KernelArgs& a) {
                       a.cfg.los == LOS_ENDPOINT));
     const VectorMesh<Float> m1 = build_mesh<Float>(
         a.pos1, a.w1, a.n1, a.boxsize, a.origin, dims, a.spin1, with_spos,
-        a.bw1, a.nbitwise, a.nw1);
+        a.bw1, a.nbitwise, a.nw1, a.split1, a.nsplits, a.nthreads);
     const VectorMesh<Float> m2 = build_mesh<Float>(
         a.pos2, a.w2, a.n2, a.boxsize, a.origin, dims, a.spin2, with_spos,
-        a.bw2, a.nbitwise, a.nw2);
+        a.bw2, a.nbitwise, a.nw2, a.split2, a.nsplits, a.nthreads);
     const auto t1 = Clock::now();
 
     if (a.cfg.ndim == 1) {
