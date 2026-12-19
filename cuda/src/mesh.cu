@@ -73,7 +73,10 @@ __device__ size_t cartesian_to_cell_index(const MeshAttrs mattrs, const FLOAT* p
         index *= mattrs.meshsize[axis];
         FLOAT offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
         int index_axis = (int) floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
-        index += wrap_periodic_int(index_axis, (int) mattrs.meshsize[axis]);
+        // Wrapped on a periodic mesh, clamped to the edge cells otherwise (as CPU mesh.h).
+        if (mattrs.periodic) index_axis = wrap_periodic_int(index_axis, (int) mattrs.meshsize[axis]);
+        else index_axis = MIN(MAX(index_axis, 0), (int) mattrs.meshsize[axis] - 1);
+        index += index_axis;
     }
     return index;
 }

@@ -266,7 +266,10 @@ __device__ inline void set_cartesian_bounds(                                    
         FLOAT offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;          \
         int index = (int)floor(                                                    \
             (position[axis] - offset) * meshsize / mattrs.boxsize[axis]);          \
-        index = wrap_periodic_int(index, meshsize);                                \
+        /* clamped on a non-periodic mesh: wrapping puts the window of a */       \
+        /* particle outside this mesh's box on the far side (as CPU mesh.h) */    \
+        if (mattrs.periodic) index = wrap_periodic_int(index, meshsize);           \
+        else index = MIN(MAX(index, 0), meshsize - 1);                             \
         int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);      \
                                                                                    \
         bounds[2 * axis]     = index - delta;                                      \
