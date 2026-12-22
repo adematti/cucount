@@ -234,10 +234,13 @@ void add_weight3(double* counts, const double local_frame[3][3],
                 std::sqrt(static_cast<double>((2 * ell1 + 1) * (2 * ell2 + 1)));
 
             for (int m = 0; m <= mmax; m++) {
+                // The output slots of the cos and sin parts, -1 if not accumulated
+                const int icos = layout.output_index[iproj + static_cast<size_t>(m)];
+                const int isin = (m > 0) ? layout.output_index[iproj + static_cast<size_t>(mmax + m)] : -1;
+                if (icos < 0 && isin < 0) continue;
                 const double amp = weight * ell_norm * P1[ell1][m] * P2[ell2][m];
-                counts_bin[iproj + static_cast<size_t>(m)] += amp * cm[m];
-                if (m > 0)
-                    counts_bin[iproj + static_cast<size_t>(mmax + m)] += amp * sm[m];
+                if (icos >= 0) counts_bin[icos] += amp * cm[m];
+                if (isin >= 0) counts_bin[isin] += amp * sm[m];
             }
 
             iproj += static_cast<size_t>(2 * mmax + 1);
@@ -258,7 +261,7 @@ void Count3Close(const Count3Args& args) {
     const auto t1 = Clock::now();
 
     const Count3PoleLayout layout =
-        make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23);
+        make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23, args.attrs.ells);
     const size_t csize = layout.csize;
 
     const LOS_TYPE los = get_count3_los(args.attrs.battrs12, args.attrs.battrs13);
@@ -292,13 +295,37 @@ void Count3Close(const Count3Args& args) {
     auto leg12 = [&](size_t i1, size_t i2) { return make_leg(at.battrs12, true, at.mattrs2, m1.sposition(i1), m2.sposition(i2), m1.position(i1), m2.position(i2)); };
     auto leg13 = [&](size_t i1, size_t i3) { return make_leg(at.battrs13, true, at.mattrs3, m1.sposition(i1), m3.sposition(i3), m1.position(i1), m3.position(i3)); };
     auto leg23 = [&](size_t i2, size_t i3) { return make_leg(at.battrs23, has_third, at.mattrs3, m2.sposition(i2), m3.sposition(i3), m2.position(i2), m3.position(i3)); };
+    // Count3Attrs.nearer: the particle outside the close pair must be at least
+    // as near the first particle of the pair as the second.
+    auto is_nearer = [&](size_t i1, size_t i2, size_t i3) {
+        if (!at.nearer) return true;
+        const double* p1 = m1.position(i1);
+        const double* p2 = m2.position(i2);
+        const double* p3 = m3.position(i3);
+        double diff_first[NDIM], diff_second[NDIM];
+        if (args.close_pair == 12) {
+            difference(diff_first, p3, p1, at.mattrs3);
+            difference(diff_second, p3, p2, at.mattrs3);
+        }
+        else if (args.close_pair == 13) {
+            difference(diff_first, p2, p1, at.mattrs2);
+            difference(diff_second, p2, p3, at.mattrs3);
+        }
+        else {
+            difference(diff_first, p1, p2, at.mattrs2);
+            difference(diff_second, p1, p3, at.mattrs3);
+        }
+        return dot3(diff_first, diff_first) <= dot3(diff_second, diff_second);
+    };
     auto emit_legs = [&](double* local, const Leg& l12, const Leg& l13, const Leg& l23, size_t i1, size_t i2, size_t i3) {
         if (l23.bin < 0) return;
+        if (!is_nearer(i1, i2, i3)) return;
         const size_t ibin = ((static_cast<size_t>(l12.bin) * n13) + static_cast<size_t>(l13.bin)) * n23 + static_cast<size_t>(l23.bin);
         const double costheta[3] = {l12.costheta, l13.costheta, l23.costheta};
         local[ibin] += triplet_weight(m1.value(i1), m2.value(i2), m3.value(i3), m1.iv, m2.iv, m3.iv, costheta, at.wattrs);
     };
     auto emit = [&](double* local, const double local_frame[3][3], size_t i1, size_t i2, size_t i3) {
+        if (!is_nearer(i1, i2, i3)) return;
         add_weight3(local, local_frame, m1.sposition(i1), m2.sposition(i2), m3.sposition(i3),
                     m1.position(i1), m2.position(i2), m3.position(i3),
                     m1.value(i1), m2.value(i2), m3.value(i3), m1.iv, m2.iv, m3.iv,

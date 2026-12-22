@@ -11,6 +11,9 @@
 // count, where to write -- stays in its own signature, because those have
 // nothing in common.
 
+#include <array>
+#include <vector>
+
 #include "common.h"
 
 
@@ -43,6 +46,18 @@ struct Count3Attrs {
     SelectionAttrs veto12;
     SelectionAttrs veto13;
     SelectionAttrs veto23;
+
+    // count3close only: keep the triplets whose particle outside the close
+    // pair is at least as near the first particle of the pair as the second
+    // (s13 <= s23 for the close pair (1, 2)), so that each unordered triplet
+    // is counted once, from the nearer member of its close pair.
+    bool nearer = false;
+
+    // count3close only: the projections (ell1, ell2, m) to accumulate, among
+    // the products of the multipoles of the legs (1, 2) and (1, 3), in the
+    // order of the output; m < 0 stands for the imaginary part of |m|. If
+    // empty, all the projections are accumulated, in the order of the layout.
+    std::vector<std::array<int, 3>> ells;
 };
 
 #endif  // _CUCOUNT_ARGS_

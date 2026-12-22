@@ -368,7 +368,7 @@ void validate3(const BinAttrs& battrs12, const BinAttrs& battrs13,
         for (const BinAttrs* b : {&battrs12, &battrs13}) {
             if (b->max[1] > ELLMAX)
                 throw std::invalid_argument(
-                    "cpu backend: triplet multipoles are implemented up to ell = 5");
+                    "cpu backend: triplet multipoles are implemented up to ell = " + std::to_string(ELLMAX));
         }
     }
 }
@@ -444,10 +444,12 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2,
                           const SelectionAttrs_py veto12_py,
                           const SelectionAttrs_py veto13_py,
                           const SelectionAttrs_py veto23_py,
-                          py::tuple close_pair,
+                          py::tuple close_pair, const bool nearer, const std::vector<std::array<int, 3>>& ells,
                           const int nthreads, const bool return_timings) {
     Count3Args a;
     a.close_pair = 10 * close_pair[0].cast<int>() + close_pair[1].cast<int>();
+    a.attrs.nearer = nearer;
+    a.attrs.ells = ells;
     a.attrs.mattrs1 = mattrs1_py.data();
     a.attrs.mattrs2 = mattrs2_py.data();
     a.attrs.mattrs3 = mattrs3_py.data();
@@ -479,7 +481,7 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2,
                 "cpu backend: the (2, 3) triplet axis bins in s or theta only");
     }
 
-    Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, a.attrs.battrs23);
+    Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, a.attrs.battrs23, a.attrs.ells);
     const size_t csize = layout.nweights * layout.size;
     py::array_t<double> counts_py(csize);
     std::memset(counts_py.mutable_data(), 0, csize * sizeof(double));
@@ -559,6 +561,8 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           py::arg("veto13") = SelectionAttrs_py(),
           py::arg("veto23") = SelectionAttrs_py(),
           py::arg("close_pair") = py::make_tuple(1, 2),
+          py::arg("nearer") = false,
+          py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("nthreads") = 1,
           py::arg("return_timings") = false,
           "Close triplet counts on the CPU, with the same signature and output\n"

@@ -10,8 +10,8 @@
 #include "args.h"
 
 
-#define ELLMAX 5
-#define MMAX_SIZE 6
+#define ELLMAX 7
+#define MMAX_SIZE 8
 
 
 typedef enum {
@@ -245,6 +245,16 @@ __device__ inline void compute_pbar_all_lmax5(int ellmax, FLOAT mu, FLOAT P[MMAX
     P[5][3] = -(FLOAT)0.36975498644372600266 * ((((FLOAT)9.) * x2) - (FLOAT)1.) * s3;                                    \
     P[5][4] =  (FLOAT)1.56873754975139165246 * x * s4;                                                                     \
     P[5][5] = -(FLOAT)0.49607837082461073572 * s5;                                                                         \
+    if (ellmax <= 5) return;                                                                                               \
+                                                                                                                           \
+    for (int ell = 6; ell <= ellmax; ell++) {                                                                              \
+        for (int m = 0; m <= ell - 2; m++) {                                                                               \
+            P[ell][m] = (((FLOAT)(2 * ell - 1)) * x * P[ell - 1][m] - sqrt((FLOAT)((ell - 1) * (ell - 1) - m * m)) * P[ell - 2][m]) \
+                        / sqrt((FLOAT)(ell * ell - m * m));                                                                \
+        }                                                                                                                  \
+        P[ell][ell - 1] = sqrt((FLOAT)(2 * ell - 1)) * x * P[ell - 1][ell - 1];                                            \
+        P[ell][ell] = -sqrt((FLOAT)(2 * ell - 1) / (FLOAT)(2 * ell)) * s * P[ell - 1][ell - 1];                            \
+    }                                                                                                                      \
 }
 
 #endif

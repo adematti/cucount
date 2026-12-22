@@ -237,6 +237,8 @@ py::object count3close_py(
     const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto23_py = SelectionAttrs_py(),
     py::tuple close_pair = py::make_tuple(1, 2),
+    const bool nearer = false,
+    const std::vector<std::array<int, 3>>& ells = {},
     const int nthreads = 1,
     const bool return_timings = false)
 {
@@ -278,7 +280,8 @@ py::object count3close_py(
     Count3Layout layout = get_count3_layout(
         battrs12,
         battrs13,
-        battrs23);
+        battrs23,
+        ells);
 
     size_t csize = layout.nweights * layout.size;
 
@@ -311,7 +314,7 @@ py::object count3close_py(
              &wattrs, &sattrs12, &sattrs13, &sattrs23,
              &veto12, &veto13, &veto23,
              &battrs12, &battrs13, &battrs23,
-             has23, close_pair_value,
+             has23, close_pair_value, nearer, &ells,
              csize, &dev_results, &dev_timings]()
         {
             CUDA_CHECK(cudaSetDevice(dev));
@@ -394,7 +397,8 @@ py::object count3close_py(
                 battrs12, battrs13, has23 ? battrs23 : BinAttrs{},
                 wattrs,
                 sattrs12, sattrs13, sattrs23,
-                veto12, veto13, veto23};
+                veto12, veto13, veto23,
+                nearer, ells};
 
             count3close(
                 device_counts,
@@ -750,6 +754,8 @@ PYBIND11_MODULE(cuda, m) {
         py::arg("veto13") = SelectionAttrs_py(),
         py::arg("veto23") = SelectionAttrs_py(),
         py::arg("close_pair") = py::make_tuple(1, 2),
+        py::arg("nearer") = false,
+        py::arg("ells") = std::vector<std::array<int, 3>>{},
         py::arg("nthreads") = 1,
         py::arg("return_timings") = false);
 

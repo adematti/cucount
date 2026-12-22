@@ -54,6 +54,8 @@ static SelectionAttrs veto3_13;
 static SelectionAttrs veto3_23;
 static WeightAttrs wattrs3;
 static CLOSE_PAIR close_pair_3 = CLOSE_PAIR_12;
+static bool nearer_3 = false;
+static std::vector<std::array<int, 3>> ells_3;
 static IndexValue index_value3[3] = {0};
 
 // -----------------------------------------------------------------------------
@@ -156,7 +158,9 @@ void set_count3close_attrs_py(
     const SelectionAttrs_py veto12_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto23_py = SelectionAttrs_py(),
-    py::tuple close_pair = py::make_tuple(1, 2))
+    py::tuple close_pair = py::make_tuple(1, 2),
+    const bool nearer = false,
+    const std::vector<std::array<int, 3>>& ells = {})
 {
     owned3.clear();
 
@@ -185,6 +189,8 @@ void set_count3close_attrs_py(
     veto3_23 = veto23_py.data();
 
     close_pair_3 = parse_close_pair(close_pair);
+    nearer_3 = nearer;
+    ells_3 = ells;
 
     owned3.own(&battrs3_12);
     owned3.own(&battrs3_13);
@@ -219,7 +225,8 @@ void set_count3_attrs_py(
         veto12_py,
         veto13_py,
         SelectionAttrs_py(),
-        py::make_tuple(1, 2));
+        py::make_tuple(1, 2),
+        false);
 }
 
 // -----------------------------------------------------------------------------
@@ -275,7 +282,8 @@ py::tuple get_count3close_layout_py()
     Count3Layout layout = get_count3_layout(
         battrs3_12,
         battrs3_13,
-        battrs3_23);
+        battrs3_23,
+        ells_3);
 
     py::tuple shape(layout.shape.size());
     for (size_t i = 0; i < layout.shape.size(); ++i) {
@@ -438,7 +446,8 @@ ffi::Error count3closeImpl(
         battrs3_12, battrs3_13, battrs3_23,
         wattrs3,
         sattrs3_12, sattrs3_13, sattrs3_23,
-        veto3_12, veto3_13, veto3_23};
+        veto3_12, veto3_13, veto3_23,
+        nearer_3, ells_3};
 
     count3close(counts->typed_data(), mesh1, mesh2, mesh3,
                 attrs, close_pair_3, &membuffer, stream);
@@ -633,7 +642,9 @@ PYBIND11_MODULE(ffi_cuda, m) {
         py::arg("veto12") = SelectionAttrs_py(),
         py::arg("veto13") = SelectionAttrs_py(),
         py::arg("veto23") = SelectionAttrs_py(),
-        py::arg("close_pair") = py::make_tuple(1, 2));
+        py::arg("close_pair") = py::make_tuple(1, 2),
+        py::arg("nearer") = false,
+        py::arg("ells") = std::vector<std::array<int, 3>>{});
 
     m.def("set_count3close_index_value", &set_count3close_index_value_py,
         "Set count3close value indices",

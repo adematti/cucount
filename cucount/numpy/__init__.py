@@ -112,7 +112,7 @@ _TUNING_KEYS = {'cuda': CUDA_TUNING_KEYS, 'cpu': CPU_TUNING_KEYS}
 # `ellmax = MIN(ellmax, ELLMAX)`, i.e. it clamps silently: asking for higher
 # orders returns fewer poles than the binning describes, with no error. Keep in
 # sync with the header (raising it also needs MMAX_SIZE = ELLMAX + 1).
-KERNEL_ELLMAX = 5
+KERNEL_ELLMAX = 7
 
 
 def _check_tuning(backend, tuning):
@@ -241,16 +241,18 @@ def _count3(backend, cparticles, mattrs, battrs12, battrs13, wattrs=None,
 
 
 def _count3close(backend, cparticles, mattrs, battrs, wattrs=None, sattrs=None,
-                 vetos=None, close_pair=(1, 2), tuning=None):
+                 vetos=None, close_pair=(1, 2), nearer=False, ells=None, tuning=None):
     tuning = _check_tuning(backend, tuning)
     lib, nthreads = _lib_and_nthreads(backend, tuning)
     # battrs[2] is the one that really can be None: the (2, 3) axis is optional.
+    # nearer and ells are passed only when set, so that a build without them still runs the rest.
     result, timings = lib.count3close(
         *cparticles, *[m._to_c() for m in mattrs], battrs[0], battrs[1], battrs[2],
         wattrs=wattrs._to_c(),
         sattrs12=sattrs[0], sattrs13=sattrs[1], sattrs23=sattrs[2],
         veto12=vetos[0], veto13=vetos[1], veto23=vetos[2],
-        close_pair=close_pair, nthreads=nthreads, return_timings=True)
+        close_pair=close_pair, **({'nearer': True} if nearer else {}), **({'ells': ells} if ells is not None else {}),
+        nthreads=nthreads, return_timings=True)
     _log_timings(backend, *timings)
     return result
 
@@ -1496,8 +1498,11 @@ def _get_ells(battrs):
     return [int(ell) for ell in ells]
 
 
-def poles_to_ells(ells1, ells2, with_prefactor: bool=True):
-    """Return (factor, ell1, ell2, m) for the stored pole axis."""
+def poles_to_ells(ells1, ells2, with_prefactor: bool=True, ells=None):
+    """Return (factor, ell1, ell2, m) for the stored pole axis, that of the projections ``ells`` (ell1, ell2, m) of :func:`count3close` if given."""
+    if ells is not None:
+        ells = [(1 if m >= 0 else 1j, ell1, ell2, abs(m)) for ell1, ell2, m in ells]
+        return ells if with_prefactor else [ell[1:] for ell in ells]
     ells1, ells2 = _get_ells(ells1), _get_ells(ells2)
     ells = []
     for ell1 in ells1:
@@ -1512,10 +1517,10 @@ def poles_to_ells(ells1, ells2, with_prefactor: bool=True):
     return ells
 
 
-def symmetrize_poles(poles, ells1, ells2, axis=-1, np=np):
+def symmetrize_poles(poles, ells1, ells2, axis=-1, np=np, ells=None):
     """
     Symmetrize pole coefficients following Eq. 9 of https://arxiv.org/pdf/1709.10150
-    retaining only real-valued positive-m coefficients.
+    retaining only real-valued positive-m coefficients. The pole axis is that of the projections ``ells`` (ell1, ell2, m) of :func:`count3close`, if given.
 
     Returns
     -------
@@ -1525,7 +1530,7 @@ def symmetrize_poles(poles, ells1, ells2, axis=-1, np=np):
     ells : list
         Output labels ``(ell1, ell2, m)``.
     """
-    labels = poles_to_ells(ells1, ells2)
+    labels = poles_to_ells(ells1, ells2, ells=ells)
 
     keep = []
     factors = []
@@ -1571,6 +1576,8 @@ def count3close(*particles: Particles,
                 mattrs2: MeshAttrs = None,
                 mattrs3: MeshAttrs = None,
                 close_pair: tuple = (1, 2),
+                nearer: bool = False,
+                ells: list = None,
                 nthreads: int = 1,
                 backend: str = None,
                 tuning: dict = None):
@@ -1629,6 +1636,16 @@ def count3close(*particles: Particles,
         This only affects performance, not the final result.
         It is generally best to choose the pair with the tightest
         angular selection.
+    nearer : bool, optional
+        If ``True``, keep only the triplets whose particle outside ``close_pair`` is at least as near the first particle of
+        ``close_pair`` as the second (e.g. :math:`s_{13} \\leq s_{23}` for ``close_pair=(1, 2)``): each unordered triplet is then
+        counted once, from the nearer member of its close pair, which the close-pair search visits in both orders.
+        The result then depends on ``close_pair``.
+    ells : list of tuples, optional
+        Projections :math:`(\\ell_1, \\ell_2, m)` to compute, with :math:`\\ell_1` among the multipoles of ``battrs12``, :math:`\\ell_2` among those
+        of ``battrs13`` and :math:`|m| \\leq \\min(\\ell_1, \\ell_2)`: :math:`m \\geq 0` for the real part, :math:`m < 0` for the imaginary part of :math:`|m|`.
+        The projection axis of the output is then these, in this order. If ``None``, all the projections, the real parts then the imaginary parts
+        of each :math:`(\\ell_1, \\ell_2)` (:func:`poles_to_ells`).
     nthreads : int, optional
         Deprecated: number of GPUs (within the same node) to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
@@ -1719,7 +1736,7 @@ def count3close(*particles: Particles,
         mode,
         lambda backend, tuning: _count3close(backend, cparticles, mattrs, battrs,
                                              wattrs=wattrs, sattrs=sattrs, vetos=vetos,
-                                             close_pair=close_pair, tuning=tuning),
+                                             close_pair=close_pair, nearer=nearer, ells=ells, tuning=tuning),
         cuda_tuning, cpu_tuning)
 
 

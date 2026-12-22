@@ -201,7 +201,7 @@ def count2_analytic(battrs: BinAttrs, mattrs: MeshAttrs=None):
 
 
 
-def _count3_to_lsstypes(counts: np.ndarray, norm: np.ndarray, battrs12=None, battrs13=None, battrs23=None, attrs: dict=None, symmetrize_poles=symmetrize_poles):
+def _count3_to_lsstypes(counts: np.ndarray, norm: np.ndarray, battrs12=None, battrs13=None, battrs23=None, attrs: dict=None, symmetrize_poles=symmetrize_poles, ells=None):
     import lsstypes as types
     coords12, edges12, ells12 = _get_coords_edges(battrs12, suffix='1')
     coords13, edges13, ells13 = _get_coords_edges(battrs13, suffix='2')
@@ -214,7 +214,7 @@ def _count3_to_lsstypes(counts: np.ndarray, norm: np.ndarray, battrs12=None, bat
     names = list(coords)
     kw = dict(**coords, **edges, coords=names, attrs=attrs)
     if ells12 and ells13:
-        counts, ells = symmetrize_poles(counts, ells12, ells13)
+        counts, ells = symmetrize_poles(counts, ells12, ells13, ells=ells)
         # broadcast the (scalar) norm only AFTER symmetrisation: symmetrize_poles replaces the pole axis
         norm = norm * np.ones_like(counts)
         poles = [types.Count3Pole(counts=counts[..., ill], norm=norm[..., ill], **kw, ell=ell) for ill, ell in enumerate(ells)]
@@ -255,6 +255,7 @@ def count3close(*particles: Particles,
                 battrs23: BinAttrs=None,
                 wattrs: WeightAttrs=None,
                 norm=None,
+                ells=None,
                 **kwargs):
     """
     Perform close-triplet counts using the native cucount library, exporting to :mod:`lsstypes` format.
@@ -272,6 +273,9 @@ def count3close(*particles: Particles,
         Binning specification for pair (2, 3).
     wattrs : WeightAttrs, optional
         Weight attributes. If ``None``, a default :class:`WeightAttrs` is used.
+    ells : list of tuples, optional
+        Multipoles :math:`(\\ell_1, \\ell_2, m)`, :math:`m \\geq 0`, of the Slepian basis to compute, among the products of the multipoles of
+        ``battrs12`` and ``battrs13``. If ``None``, all of them.
     **kwargs
         Optional arguments forwarded to :func:`cucount.numpy.count3close` or :func:`cucount.jax.count3close`.
 
@@ -281,6 +285,8 @@ def count3close(*particles: Particles,
         Three-point counts in :mod:`lsstypes` format.
     """
     input_norm = norm
+    if ells is not None and any(m < 0 for ell1, ell2, m in ells):
+        raise ValueError('the lsstypes counts keep the real parts only: ells must have m >= 0')
 
     if wattrs is None:
         wattrs = WeightAttrs()
@@ -293,7 +299,7 @@ def count3close(*particles: Particles,
 
     raw_counts = count3close(*(particles + (particles[-1],) * (3 - len(particles))),
                             battrs12=battrs12, battrs23=battrs23, battrs13=battrs13,
-                            wattrs=wattrs, **kwargs)
+                            wattrs=wattrs, ells=ells, **kwargs)
 
     norm, sum_weights1 = compute_norm3(*particles, wattrs=wattrs, return_sum_weights=True)
     if input_norm is not None:
@@ -301,7 +307,7 @@ def count3close(*particles: Particles,
 
     result = {}
     for key, counts in raw_counts.items():
-        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles)
+        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles, ells=ells)
 
     return result
 

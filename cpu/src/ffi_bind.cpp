@@ -103,6 +103,8 @@ SelectionAttrs veto3_12, veto3_13, veto3_23;
 WeightAttrs wattrs3;
 IndexValue index_value3[3] = {};
 int close_pair3 = 12;
+bool nearer3 = false;
+std::vector<std::array<int, 3>> ells3;
 
 Particles ffi_particles(const ffi::Buffer<ffi::F64>& positions,
                         const ffi::Buffer<ffi::F64>& values,
@@ -203,7 +205,7 @@ py::tuple get_count3_layout_py() {
 }
 
 py::tuple get_count3close_layout_py() {
-    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, battrs3_23);
+    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, battrs3_23, ells3);
     return py::make_tuple(layout.names, shape_tuple(layout.shape));
 }
 
@@ -460,10 +462,12 @@ ffi::Error count3closeImpl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F6
     a.attrs.veto12 = veto3_12;
     a.attrs.veto13 = veto3_13;
     a.attrs.veto23 = veto3_23;
+    a.attrs.nearer = nearer3;
+    a.attrs.ells = ells3;
     a.nthreads = staged_nthreads;
     a.close_pair = close_pair3;
 
-    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, battrs3_23);
+    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, battrs3_23, ells3);
     a.out = counts->typed_data();
     std::memset(a.out, 0, layout.nweights * layout.size * sizeof(double));
     if (layout.size == 0) return ffi::Error::Success();
@@ -543,10 +547,12 @@ PYBIND11_MODULE(ffi_cpu, m) {
              const SelectionAttrs_py s12, const SelectionAttrs_py s13,
              const SelectionAttrs_py s23, const SelectionAttrs_py v12,
              const SelectionAttrs_py v13, const SelectionAttrs_py v23,
-             py::tuple close_pair) {
+             py::tuple close_pair, const bool nearer, const std::vector<std::array<int, 3>>& ells) {
               set_count3_attrs_py(m1, m2, m3, b12, b13, b23, w, s12, s13, s23,
                                   v12, v13, v23);
               close_pair3 = 10 * close_pair[0].cast<int>() + close_pair[1].cast<int>();
+              nearer3 = nearer;
+              ells3 = ells;
           },
           py::arg("mattrs1"), py::arg("mattrs2"), py::arg("mattrs3"),
           py::arg("battrs12"), py::arg("battrs13"),
@@ -558,7 +564,9 @@ PYBIND11_MODULE(ffi_cpu, m) {
           py::arg("veto12") = SelectionAttrs_py(),
           py::arg("veto13") = SelectionAttrs_py(),
           py::arg("veto23") = SelectionAttrs_py(),
-          py::arg("close_pair") = py::make_tuple(1, 2));
+          py::arg("close_pair") = py::make_tuple(1, 2),
+          py::arg("nearer") = false,
+          py::arg("ells") = std::vector<std::array<int, 3>>{});
     m.def("set_count3close_index_value", &set_count3_index_value_py,
           py::arg("iparticle"),
           py::arg("size_split") = 0, py::arg("size_spin") = 0,

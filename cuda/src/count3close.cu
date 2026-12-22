@@ -19,6 +19,23 @@ DEFINE_COMPUTE_SPHERICAL_HARMONICS
 // ============================================================================
 
 static __device__ __constant__ Count3PoleLayout device_layout;
+// Count3Attrs.nearer: the particle outside the close pair must be at least as
+// near the first particle of the pair as the second.
+static __device__ __constant__ int device_nearer;
+
+
+__device__ inline bool is_nearer(
+    const FLOAT *position_first,
+    const FLOAT *position_second,
+    const FLOAT *position_other,
+    const MeshAttrs &mattrs_first,
+    const MeshAttrs &mattrs_second)
+{
+    FLOAT diff_first[NDIM], diff_second[NDIM];
+    difference(diff_first, position_other, position_first, mattrs_first);
+    difference(diff_second, position_other, position_second, mattrs_second);
+    return dot(diff_first, diff_first) <= dot(diff_second, diff_second);
+}
 
 
 // ============================================================================
@@ -225,12 +242,13 @@ __device__ inline void add_weight3(
             FLOAT ell_norm = sqrt((FLOAT)((2 * ell1 + 1) * (2 * ell2 + 1)));
 
             for (int m = 0; m <= mmax; m++) {
+                // The output slots of the cos and sin parts, -1 if not accumulated
+                const int icos = device_layout.output_index[iproj + (size_t)m];
+                const int isin = (m > 0) ? device_layout.output_index[iproj + (size_t)(mmax + m)] : -1;
+                if (icos < 0 && isin < 0) continue;
                 FLOAT amp = triplet_weight * ell_norm * P1[ell1][m] * P2[ell2][m];
-                atomicAdd(&counts_bin[iproj + (size_t)m], amp * cm[m]);
-
-                if (m > 0) {
-                    atomicAdd(&counts_bin[iproj + (size_t)(mmax + m)], amp * sm[m]);
-                }
+                if (icos >= 0) atomicAdd(&counts_bin[icos], amp * cm[m]);
+                if (isin >= 0) atomicAdd(&counts_bin[isin], amp * sm[m]);
             }
 
             iproj += (size_t)(2 * mmax + 1);
@@ -323,6 +341,8 @@ struct Count3EmitOp {
                 position2, position3,
                 veto23,
                 mattrs3)) return;
+
+        if (device_nearer && !is_nearer(position1, position2, position3, mattrs3, mattrs3)) return;
 
         add_weight3(
             local_counts,
@@ -496,6 +516,8 @@ struct Count3EmitWithFixed3Op {
                 veto23,
                 mattrs3)) return;
 
+        if (device_nearer && !is_nearer(position1, position3, position2, mattrs2, mattrs3)) return;
+
         add_weight3(
             local_counts,
             local_frame,
@@ -661,6 +683,8 @@ struct Count3EmitWithFixed23Op {
                 position2, position3,
                 veto23,
                 mattrs3)) return;
+
+        if (device_nearer && !is_nearer(position2, position3, position1, mattrs2, mattrs3)) return;
 
         FLOAT local_frame[3][NDIM];
         build_los_frame(sposition1, get_count3_los(battrs12, battrs13), local_frame);
@@ -946,7 +970,7 @@ void count3close(
     }
 
     Count3PoleLayout layout = make_count3_pole_layout(
-        battrs12, battrs13, battrs23);
+        battrs12, battrs13, battrs23, attrs.ells);
     size_t csize = layout.csize;
 
     BinAttrs device_battrs12 = battrs12;
@@ -968,6 +992,8 @@ void count3close(
 
     CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
     CUDA_CHECK(cudaMemcpyToSymbol(device_layout, &layout, sizeof(Count3PoleLayout)));
+    const int nearer = attrs.nearer ? 1 : 0;
+    CUDA_CHECK(cudaMemcpyToSymbol(device_nearer, &nearer, sizeof(int)));
 
     // Four instantiations: each leg's mesh is cartesian or angular.
     if (close_mattrs->type == MESH_ANGULAR) {

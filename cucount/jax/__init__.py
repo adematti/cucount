@@ -440,6 +440,8 @@ def _count3close_no_shard(
     veto13: SelectionAttrs = None,
     veto23: SelectionAttrs = None,
     close_pair: tuple[int, int] = (1, 2),
+    nearer: bool = False,
+    ells: list = None,
     backend=None,
 ):
     assert len(particles) == 3
@@ -462,6 +464,9 @@ def _count3close_no_shard(
         veto13=veto13,
         veto23=veto23,
         close_pair=close_pair,
+        # nearer and ells are passed only when set, so that a build without them still runs the rest
+        **({'nearer': True} if nearer else {}),
+        **({'ells': ells} if ells is not None else {}),
     )
 
     for i, p in enumerate(particles):
@@ -536,6 +541,8 @@ def count3close(
     veto13: SelectionAttrs = None,
     veto23: SelectionAttrs = None,
     close_pair: tuple[int, int] = (1, 2),
+    nearer: bool = False,
+    ells: list = None,
     mattrs1: MeshAttrs = None,
     mattrs2: MeshAttrs = None,
     mattrs3: MeshAttrs = None,
@@ -625,6 +632,8 @@ def count3close(
         veto13=veto13,
         veto23=veto23,
         close_pair=close_pair,
+        nearer=nearer,
+        ells=ells,
         backend=backend,
     )
 

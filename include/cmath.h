@@ -539,10 +539,10 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 // Same values the CUDA count3close.h fixes; redefining them there with the
 // same tokens is well-formed, so either header may be included first.
 #ifndef ELLMAX
-#define ELLMAX 5
+#define ELLMAX 7
 #endif
 #ifndef MMAX_SIZE
-#define MMAX_SIZE 6
+#define MMAX_SIZE 8
 #endif
 
 
@@ -679,9 +679,9 @@ CUCOUNT_HOST_DEVICE inline void compute_trig_up_to_m(int mmax, Float c1, Float s
 }
 
 
-// Normalized associated Legendre functions Pbar_ell^m(mu) as closed forms up
-// to ell = 5, which is ELLMAX; the binding rejects anything higher rather
-// than letting it clamp silently.
+// Normalized associated Legendre functions Pbar_ell^m(mu), as closed forms up
+// to ell = 5 and by recursion up to ELLMAX = 7; the binding rejects anything
+// higher rather than letting it clamp silently.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
                                                        Float P[MMAX_SIZE][MMAX_SIZE]) {
@@ -739,6 +739,17 @@ CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
     P[5][3] = -(Float)0.36975498644372600266 * ((((Float)9.) * x2) - (Float)1.) * s3;
     P[5][4] =  (Float)1.56873754975139165246 * x * s4;
     P[5][5] = -(Float)0.49607837082461073572 * s5;
+    if (ellmax <= 5) return;
+
+    // ell > 5 by the recursions of the normalized functions, from the closed forms above
+    for (int ell = 6; ell <= ellmax; ell++) {
+        for (int m = 0; m <= ell - 2; m++) {
+            P[ell][m] = (((Float)(2 * ell - 1)) * x * P[ell - 1][m] - sqrt((Float)((ell - 1) * (ell - 1) - m * m)) * P[ell - 2][m])
+                        / sqrt((Float)(ell * ell - m * m));
+        }
+        P[ell][ell - 1] = sqrt((Float)(2 * ell - 1)) * x * P[ell - 1][ell - 1];
+        P[ell][ell] = -sqrt((Float)(2 * ell - 1) / (Float)(2 * ell)) * s * P[ell - 1][ell - 1];
+    }
 }
 }  // namespace pairmath
 }  // namespace cucount
