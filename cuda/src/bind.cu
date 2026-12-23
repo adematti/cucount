@@ -485,6 +485,8 @@ py::object count3_py(
     const SelectionAttrs_py sattrs13_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto12_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
+    const std::vector<std::array<int, 3>>& ells = {},
+    const bool symmetric = false,
     const int nthreads = 1,
     const bool return_timings = false)
 {
@@ -515,7 +517,8 @@ py::object count3_py(
     Count3Layout layout = get_count3_layout(
         battrs12,
         battrs13,
-        battrs23);
+        battrs23,
+        ells);
 
     size_t csize = layout.nweights * layout.size;
 
@@ -547,7 +550,7 @@ py::object count3_py(
              &mattrs1, &mattrs2, &mattrs3,
              &wattrs, &sattrs12, &sattrs13,
              &veto12, &veto13,
-             &battrs12, &battrs13,
+             &battrs12, &battrs13, &ells, symmetric,
              csize, &dev_results, &dev_timings]()
         {
             CUDA_CHECK(cudaSetDevice(dev));
@@ -626,12 +629,14 @@ py::object count3_py(
                 stream));
 
             // count3 has no (2, 3) axis, so those members stay default.
-            const Count3Attrs attrs{
+            Count3Attrs attrs{
                 MeshAttrs{}, mattrs2, mattrs3,
                 battrs12, battrs13, BinAttrs{},
                 wattrs,
                 sattrs12, sattrs13, SelectionAttrs{},
                 veto12, veto13, SelectionAttrs{}};
+            attrs.ells = ells;
+            attrs.symmetric = symmetric;
 
             count3(
                 device_counts,
@@ -774,6 +779,8 @@ PYBIND11_MODULE(cuda, m) {
         py::arg("sattrs13") = SelectionAttrs_py(),
         py::arg("veto12") = SelectionAttrs_py(),
         py::arg("veto13") = SelectionAttrs_py(),
+        py::arg("ells") = std::vector<std::array<int, 3>>{},
+        py::arg("symmetric") = false,
         py::arg("nthreads") = 1,
         py::arg("return_timings") = false);
 }

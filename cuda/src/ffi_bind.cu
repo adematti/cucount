@@ -56,6 +56,7 @@ static WeightAttrs wattrs3;
 static CLOSE_PAIR close_pair_3 = CLOSE_PAIR_12;
 static bool nearer_3 = false;
 static std::vector<std::array<int, 3>> ells_3;
+static bool symmetric_3 = false;
 static IndexValue index_value3[3] = {0};
 
 // -----------------------------------------------------------------------------
@@ -209,7 +210,9 @@ void set_count3_attrs_py(
     const SelectionAttrs_py sattrs12_py = SelectionAttrs_py(),
     const SelectionAttrs_py sattrs13_py = SelectionAttrs_py(),
     const SelectionAttrs_py veto12_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto13_py = SelectionAttrs_py())
+    const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
+    const std::vector<std::array<int, 3>>& ells = {},
+    const bool symmetric = false)
 {
     set_count3close_attrs_py(
         mattrs1_py,
@@ -227,6 +230,8 @@ void set_count3_attrs_py(
         SelectionAttrs_py(),
         py::make_tuple(1, 2),
         false);
+    ells_3 = ells;
+    symmetric_3 = symmetric;
 }
 
 // -----------------------------------------------------------------------------
@@ -300,7 +305,8 @@ py::tuple get_count3_layout_py()
     Count3Layout layout = get_count3_layout(
         battrs3_12,
         battrs3_13,
-        battrs23);
+        battrs23,
+        ells_3);
 
     py::tuple shape(layout.shape.size());
     for (size_t i = 0; i < layout.shape.size(); ++i) {
@@ -308,6 +314,31 @@ py::tuple get_count3_layout_py()
     }
 
     return py::make_tuple(layout.names, shape);
+}
+
+
+// The attrs of the last set_count3_attrs; count3 has no (2, 3) axis, so those
+// members stay default.
+static Count3Attrs staged_count3_attrs()
+{
+    Count3Attrs attrs{
+        MeshAttrs{}, mattrs3_2, mattrs3_3,
+        battrs3_12, battrs3_13, BinAttrs{},
+        wattrs3,
+        sattrs3_12, sattrs3_13, SelectionAttrs{},
+        veto3_12, veto3_13, SelectionAttrs{}};
+    attrs.ells = ells_3;
+    attrs.symmetric = symmetric_3;
+    return attrs;
+}
+
+
+// The scratch count3 needs (in float64 values) for nparticles1 particles 1,
+// with the attrs of the last set_count3_attrs.
+size_t get_count3_scratch_size_py(size_t nparticles1)
+{
+    const size_t nbytes = count3_scratch_size(staged_count3_attrs(), nparticles1);
+    return (nbytes + sizeof(FLOAT) - 1) / sizeof(FLOAT);
 }
 
 
@@ -528,13 +559,7 @@ ffi::Error count3Impl(
     set_mesh(plist, mlist, mattrs3_3, &membuffer, stream);
     mesh3 = mlist[0];
 
-    // count3 has no (2, 3) axis, so those members stay default.
-    const Count3Attrs attrs{
-        MeshAttrs{}, mattrs3_2, mattrs3_3,
-        battrs3_12, battrs3_13, BinAttrs{},
-        wattrs3,
-        sattrs3_12, sattrs3_13, SelectionAttrs{},
-        veto3_12, veto3_13, SelectionAttrs{}};
+    const Count3Attrs attrs = staged_count3_attrs();
 
     count3(
         counts->typed_data(),
@@ -673,7 +698,9 @@ PYBIND11_MODULE(ffi_cuda, m) {
         py::arg("sattrs12") = SelectionAttrs_py(),
         py::arg("sattrs13") = SelectionAttrs_py(),
         py::arg("veto12") = SelectionAttrs_py(),
-        py::arg("veto13") = SelectionAttrs_py());
+        py::arg("veto13") = SelectionAttrs_py(),
+        py::arg("ells") = std::vector<std::array<int, 3>>{},
+        py::arg("symmetric") = false);
 
     m.def("set_count3_index_value", &set_count3close_index_value_py,
         "Set count3 value indices",
@@ -689,6 +716,12 @@ PYBIND11_MODULE(ffi_cuda, m) {
         &get_count3_layout_py,
         "Return (names, shape) for count3 outputs."
     );
+
+    m.def(
+        "get_count3_scratch_size",
+        &get_count3_scratch_size_py,
+        "Return the count3 scratch size (float64 values) for nparticles1 particles 1.",
+        py::arg("nparticles1"));
 
     m.def("count3", []() { return EncapsulateFfiCall(count3ffi); });
 

@@ -53,11 +53,16 @@ struct Count3Attrs {
     // is counted once, from the nearer member of its close pair.
     bool nearer = false;
 
-    // count3close only: the projections (ell1, ell2, m) to accumulate, among
-    // the products of the multipoles of the legs (1, 2) and (1, 3), in the
-    // order of the output; m < 0 stands for the imaginary part of |m|. If
-    // empty, all the projections are accumulated, in the order of the layout.
+    // The projections (ell1, ell2, m) to accumulate, among the products of the
+    // multipoles of the legs (1, 2) and (1, 3), in the order of the output;
+    // m < 0 stands for the imaginary part of |m|. If empty, all the
+    // projections are accumulated, in the order of the layout.
     std::vector<std::array<int, 3>> ells;
+
+    // count3 only: catalogues 2 and 3 are the same particles. With the same
+    // binning, selection, veto and mesh on both legs, the histograms of the
+    // leg (1, 3) then serve the leg (1, 2) too (count3_same_legs).
+    bool symmetric = false;
 };
 
 #endif  // _CUCOUNT_ARGS_

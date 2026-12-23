@@ -105,6 +105,7 @@ IndexValue index_value3[3] = {};
 int close_pair3 = 12;
 bool nearer3 = false;
 std::vector<std::array<int, 3>> ells3;
+bool symmetric3 = false;
 
 Particles ffi_particles(const ffi::Buffer<ffi::F64>& positions,
                         const ffi::Buffer<ffi::F64>& values,
@@ -200,7 +201,7 @@ py::tuple get_count2_layout_py() {
 
 py::tuple get_count3_layout_py() {
     BinAttrs none{};
-    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, none);
+    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, none, ells3);
     return py::make_tuple(layout.names, shape_tuple(layout.shape));
 }
 
@@ -413,10 +414,12 @@ ffi::Error count3Impl(ffi::Buffer<ffi::F64> positions1, ffi::Buffer<ffi::F64> va
     a.attrs.sattrs13 = sattrs3_13;
     a.attrs.veto12 = veto3_12;
     a.attrs.veto13 = veto3_13;
+    a.attrs.ells = ells3;
+    a.attrs.symmetric = symmetric3;
     a.nthreads = staged_nthreads;
 
     BinAttrs none{};
-    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, none);
+    Count3Layout layout = get_count3_layout(battrs3_12, battrs3_13, none, ells3);
     a.out = counts->typed_data();
     std::memset(a.out, 0, layout.nweights * layout.size * sizeof(double));
     if (layout.size == 0) return ffi::Error::Success();
@@ -583,9 +586,12 @@ PYBIND11_MODULE(ffi_cpu, m) {
           [](MeshAttrs_py m1, MeshAttrs_py m2, MeshAttrs_py m3, BinAttrs_py b12,
              BinAttrs_py b13, WeightAttrs_py w, const SelectionAttrs_py s12,
              const SelectionAttrs_py s13, const SelectionAttrs_py v12,
-             const SelectionAttrs_py v13) {
+             const SelectionAttrs_py v13, const std::vector<std::array<int, 3>>& ells,
+             const bool symmetric) {
               set_count3_attrs_py(m1, m2, m3, b12, b13, py::none(), w, s12, s13,
                                   SelectionAttrs_py(), v12, v13, SelectionAttrs_py());
+              ells3 = ells;
+              symmetric3 = symmetric;
           },
           py::arg("mattrs1"), py::arg("mattrs2"), py::arg("mattrs3"),
           py::arg("battrs12"), py::arg("battrs13"),
@@ -593,7 +599,9 @@ PYBIND11_MODULE(ffi_cpu, m) {
           py::arg("sattrs12") = SelectionAttrs_py(),
           py::arg("sattrs13") = SelectionAttrs_py(),
           py::arg("veto12") = SelectionAttrs_py(),
-          py::arg("veto13") = SelectionAttrs_py());
+          py::arg("veto13") = SelectionAttrs_py(),
+          py::arg("ells") = std::vector<std::array<int, 3>>{},
+          py::arg("symmetric") = false);
     m.def("set_count3_index_value", &set_count3_index_value_py,
           py::arg("iparticle"),
           py::arg("size_split") = 0, py::arg("size_spin") = 0,

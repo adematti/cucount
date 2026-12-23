@@ -25,7 +25,7 @@ try:
     from cucountlib import ffi_cpu as ffi_cpulib
 except ImportError:
     ffi_cpulib = None
-from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _make_list_weights, _format_positions, _format_values, _stack_values, count2_analytic, setup_logging, _setup_cucount_logging, _get_ells
+from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _make_list_weights, _format_positions, _format_values, _stack_values, count2_analytic, setup_logging, _setup_cucount_logging
 from cucount import numpy
 
 
@@ -503,10 +503,10 @@ def _count3close_no_shard(
     if wattrs.bitwise is not None and wattrs.bitwise.p_correction_nbits is not None:
         bufsize += wattrs.bitwise.p_correction_nbits.size
 
-    bufsize += sum(s + 1 for s in battrs12.shape)
-    bufsize += sum(s + 1 for s in battrs13.shape)
-    if battrs23 is not None:
-        bufsize += sum(s + 1 for s in battrs23.shape)
+    for battrs in [battrs12, battrs13, battrs23]:
+        if battrs is None: continue
+        # The edges are copied to the device, and for a theta leg their cosines too
+        bufsize += (1 + ('theta' in battrs.varnames)) * sum(s + 1 for s in battrs.shape)
 
     bufsize += nblocks * len(names) * size
 
@@ -670,6 +670,8 @@ def _count3_no_shard(
     sattrs13: SelectionAttrs = None,
     veto12: SelectionAttrs = None,
     veto13: SelectionAttrs = None,
+    ells: list = None,
+    symmetric: bool = False,
     backend=None,
 ):
     assert len(particles) == 3
@@ -688,6 +690,9 @@ def _count3_no_shard(
         sattrs13=sattrs13,
         veto12=veto12,
         veto13=veto13,
+        # ells and symmetric are passed only when set, so that a build without them still runs the rest
+        **({'ells': ells} if ells is not None else {}),
+        **({'symmetric': True} if symmetric else {}),
     )
 
     for i, p in enumerate(particles):
@@ -700,9 +705,6 @@ def _count3_no_shard(
     size = int(np.prod(shape, dtype=int))
 
     res_type = jax.ShapeDtypeStruct((len(names) * size,), dtype)
-
-    nblocks = MAX_NBLOCKS
-    nthreads_per_block = MAX_NTHREADS_PER_BLOCK
 
     meshsize1 = int(np.prod(mattrs1.meshsize))
     meshsize2 = int(np.prod(mattrs2.meshsize))
@@ -731,15 +733,9 @@ def _count3_no_shard(
     bufsize += sum(s + 1 for s in battrs12.shape)
     bufsize += sum(s + 1 for s in battrs13.shape)
 
-    # Buffer for the 12 and 12 histograms
-    nthreads = nblocks * nthreads_per_block
-    nells2, nells3 = [max(sum(2 * ell + 1 for ell in _get_ells(battrs)), 1) for battrs in [battrs12, battrs13]]
-    hsize2 = battrs12.shape[0] * (1 + nells2)
-    hsize3 = battrs13.shape[0] * (1 + nells3)
-
-    bufsize += nthreads * hsize2
-    bufsize += nthreads * hsize3
-    bufsize += nblocks * len(names) * size
+    # The CUDA count3 takes the list of primaries, the histograms of a batch of them and their products from the buffer
+    if mode != "cpu":
+        bufsize += ffi_module.get_count3_scratch_size(particles[0].positions.shape[0])
 
     # The scratch buffer is device memory the CUDA handler carves its
     # allocations out of; the CPU handler allocates its own and ignores it.
@@ -771,6 +767,7 @@ def count3(
     mattrs1: MeshAttrs = None,
     mattrs2: MeshAttrs = None,
     mattrs3: MeshAttrs = None,
+    ells: list = None,
     backend=None,
     sharding_mesh=None,
     shard_particle: int = 1,
@@ -803,6 +800,10 @@ def count3(
     using the LOS of the primary particle as the local z-axis, following the
     same convention as :func:`count3close`.
 
+    When ``D2`` and ``D3`` are the same ``Particles`` object, unsharded or
+    with ``shard_particle=1``, and both legs share their binning, selection,
+    veto and mesh, ``D2`` is binned once and serves both legs.
+
     Parameters
     ----------
     particles : Particles
@@ -825,6 +826,9 @@ def count3(
         Mesh construction attributes for each catalog. If not provided,
         reasonable defaults are inferred from the corresponding binning and
         selection attributes.
+    ells : list of tuples, optional
+        Projections :math:`(\\ell_1, \\ell_2, m)` to compute, as in :func:`cucount.numpy.count3`.
+        If ``None``, all the projections.
     sharding_mesh : optional
         JAX sharding mesh used for distributed execution.
     shard_particle : int, default=1
@@ -878,6 +882,9 @@ def count3(
         sattrs13=sattrs13,
         veto12=veto12,
         veto13=veto13,
+        ells=ells,
+        # A shard of D2 or D3 is no longer the other catalog.
+        symmetric=particles[1] is particles[2] and (not sharding_mesh.axis_names or shard_particle == 1),
         backend=backend,
     )
 

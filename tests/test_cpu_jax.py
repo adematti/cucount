@@ -200,6 +200,36 @@ def test_count3_ffi_matches_numpy(ells):
     close(got, want)
 
 
+@pytest.mark.parametrize('same_catalogue', [False, True])
+def test_count3_ffi_projection_list_matches_numpy(same_catalogue):
+    """A list of projections, and the same catalogue on both legs, staged through the FFI.
+
+    The oracle passes catalogue 3 as an object of its own, so that it takes the general path.
+    """
+    cats = [sky_catalog(s, n=80) for s in (17, 18, 19)]
+    if same_catalogue:
+        cats[2] = cats[1]
+    b12 = BinAttrs(s=np.linspace(10., 400., 5), pole=(np.arange(3), 'firstpoint'))
+    projections = [(2, 2, -1), (0, 0, 0), (2, 0, 0), (1, 1, 1)]
+
+    nparticles = [Particles(*c) for c in cats]
+    mkw = dict(mattrs1=MeshAttrs(*nparticles, battrs=b12),
+               mattrs2=MeshAttrs(*nparticles, battrs=b12),
+               mattrs3=MeshAttrs(*nparticles, battrs=b12))
+    want = count3(*nparticles, battrs12=b12, battrs13=b12, ells=projections, backend='cpu', **mkw)['weight']
+
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        if same_catalogue:
+            jparticles[2] = jparticles[1]
+        jkw = dict(mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
+                   mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
+                   mattrs3=cj.MeshAttrs(*jparticles, battrs=b12))
+        got = cj.count3(*jparticles, battrs12=b12, battrs13=b12, ells=projections, backend="cpu",
+                        **jkw)["weight"]
+    close(got, want)
+
+
 @pytest.mark.parametrize('third', [False, True])
 def test_count3close_ffi_matches_numpy(third):
     cats = [sky_catalog(s, n=40) for s in (14, 15, 16)]
@@ -351,8 +381,12 @@ def test_count2_sharded_over_cpu_devices(battrs_kind):
 
 
 @pytest.mark.skipif(NDEVICES < 2, reason='needs at least 2 jax CPU devices')
-def test_count3_sharded_over_cpu_devices():
+@pytest.mark.parametrize('same_catalogue', [False, True])
+def test_count3_sharded_over_cpu_devices(same_catalogue):
+    """Catalogue 1 sharded; with same_catalogue, catalogue 2 is catalogue 3 too, replicated, binned once."""
     cats = [sky_catalog(s, n=80) for s in (20, 21, 22)]
+    if same_catalogue:
+        cats[2] = cats[1]
     e12 = np.linspace(10., 400., 5)
     b12, b13 = BinAttrs(s=e12), BinAttrs(s=e12)
 
@@ -368,6 +402,8 @@ def test_count3_sharded_over_cpu_devices():
         jparticles = [cj.Particles(place(mesh, pos, shard=(i == 0)),
                                    place(mesh, w, shard=(i == 0)), sharding_mesh=mesh)
                       for i, (pos, w) in enumerate(cats)]
+        if same_catalogue:
+            jparticles[2] = jparticles[1]
         got = cj.count3(*jparticles, battrs12=b12, battrs13=b13, backend='cpu',
                         mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
                         mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),

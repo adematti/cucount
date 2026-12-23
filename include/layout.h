@@ -201,7 +201,7 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
     const bool poles = (battrs12.ndim > 1 && battrs13.ndim > 1 && battrs23.ndim == 0
                         && battrs12.var[1] == VAR_POLE && battrs13.var[1] == VAR_POLE);
     if (!ells.empty() && !poles)
-        throw std::invalid_argument("count3close: ells needs the multipoles of the legs (1, 2) and (1, 3), and no (2, 3) axis");
+        throw std::invalid_argument("ells needs the multipoles of the legs (1, 2) and (1, 3), and no (2, 3) axis");
 
     if (battrs12.ndim == 0 || battrs13.ndim == 0) return layout;
 
@@ -250,10 +250,10 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
             }
             const int mmax = std::min(ell1, ell2);
             if (start < 0 || std::abs(m) > mmax)
-                throw std::invalid_argument("count3close: the projection " + name + " is not among the multipoles of the legs (1, 2) and (1, 3)");
+                throw std::invalid_argument("the projection " + name + " is not among the multipoles of the legs (1, 2) and (1, 3)");
             const size_t iproj = static_cast<size_t>(start) + static_cast<size_t>(m >= 0 ? m : mmax - m);
             if (layout.output_index[iproj] >= 0)
-                throw std::invalid_argument("count3close: the projection " + name + " is given twice");
+                throw std::invalid_argument("the projection " + name + " is given twice");
             layout.output_index[iproj] = static_cast<int>(iell);
         }
         if (!ells.empty()) layout.nprojs = ells.size();

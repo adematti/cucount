@@ -1,17 +1,23 @@
-"""Correctness of the factorized triplet counts on the CPU backend.
+"""Correctness of the triplet counts, count3 and count3close, on both backends.
 
-The oracle is a direct triple sum over (i1, i2, i3). That is deliberately not
-the shape the backend computes: count3 histograms each leg separately and
-contracts the two projections over m, so summing the triplets explicitly
-checks the factorization and the angle-addition identity behind it, not just
-the port. The CUDA backend is used as a second oracle where it is built.
+The oracle is a direct sum over every triplet (i1, i2, i3). That is
+deliberately not the shape the backends compute: count3 histograms each leg
+separately, multiplies the histograms of batches of primaries and contracts the
+products over m, and count3close lists close partners and pairs them with a
+sweep of the third catalogue, so summing the triplets explicitly checks the
+factorization, the batching and the angle-addition identity behind them, not
+just the port. Every oracle test runs on the CPU backend, and on the CUDA one
+where it is built and a GPU is visible; a few more compare the two backends
+directly on inputs too large for the oracle.
 """
 
 import numpy as np
 import pytest
+from scipy.special import factorial, lpmv
+
 import cucount.numpy
-from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs,
-                           cpu_available, cpulib, count3)
+from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs, WeightAttrs,
+                           cpu_available, cpulib, count3, count3close)
 
 pytestmark = pytest.mark.skipif(
     not cpu_available(), reason='CPU backend not built (-DCUCOUNT_BUILD_CPU=ON)')
@@ -28,45 +34,49 @@ def _cuda_available():
 # Built is not enough: on a node without a GPU the CUDA kernels exit the process.
 CUDA = _cuda_available() and cucount.numpy.cudalib.device_count() > 0
 needs_cuda = pytest.mark.skipif(not CUDA, reason='CUDA extension not built, or no GPU visible')
+BACKENDS = ['cpu', pytest.param('cuda', marks=needs_cuda)]
 
 E12 = np.linspace(10., 400., 5)
 E13 = np.linspace(10., 400., 5)
+E23 = np.linspace(10., 600., 4)
+# Multipoles of the legs (1, 2) and (1, 3): equal, asymmetric, evenly spaced with gaps, up to the kernel's ELLMAX = 7.
+# A list not evenly spaced is filled to every ell between its ends (fill_ells in include/layout.h) while the frontend labels the
+# projections of the list itself: the counts come out with more projections than the labels.
+POLES = [([0, 2], [0, 2]), ([0], [0]), ([1, 2], [0, 3]), (list(range(6)), list(range(6))), (list(range(8)), list(range(8))),
+         ([0, 2, 4, 6], [1, 3, 5, 7]),
+         pytest.param(([0, 4, 5], [0, 4, 5]), marks=pytest.mark.xfail(strict=True, reason='a list of multipoles not evenly spaced is not supported'))]
+LEGS = ([0, 1, 2], [0, 1, 2])
+# The isotropic projections (ell, ell, m) up to ell = 5, those of the 3PCF of the pipeline.
+ISOTROPIC5 = [(ell, ell, m) for ell in range(6) for m in range(ell + 1)]
 
 
 def sky_catalog(seed, n, rmin=1800., rmax=2200.):
     rng = np.random.default_rng(seed)
-    ct = rng.uniform(-1., 1., n)
+    costheta = rng.uniform(-1., 1., n)
     phi = rng.uniform(0., 2 * np.pi, n)
-    st = np.sqrt(1. - ct**2)
-    r = rng.uniform(rmin, rmax, n)
-    pos = np.column_stack([r * st * np.cos(phi), r * st * np.sin(phi), r * ct])
-    return pos, rng.uniform(0.5, 1.5, n)
+    sintheta = np.sqrt(1. - costheta**2)
+    distance = rng.uniform(rmin, rmax, n)
+    positions = np.column_stack([distance * sintheta * np.cos(phi), distance * sintheta * np.sin(phi), distance * costheta])
+    return positions, rng.uniform(0.5, 1.5, n)
+
+
+def ball_catalog(seed, n, radius=60., center=(2000., 0., 0.)):
+    """Particles uniform in a ball: every pair is close, every cell is crowded."""
+    rng = np.random.default_rng(seed)
+    direction = rng.normal(size=(n, 3))
+    direction /= np.linalg.norm(direction, axis=-1, keepdims=True)
+    positions = np.asarray(center) + radius * rng.uniform(0., 1., n)[:, None]**(1. / 3.) * direction
+    return positions, rng.uniform(0.5, 1.5, n)
+
+
+def box_catalog(seed, n, boxsize, offset=(0., 0., 0.)):
+    rng = np.random.default_rng(seed)
+    return np.asarray(offset) + rng.uniform(0., boxsize, (n, 3)), rng.uniform(0.5, 1.5, n)
 
 
 def pbar(ell, m, x):
-    """Normalized associated Legendre Pbar_ell^m, the closed forms up to ell = 5."""
-    x = np.asarray(x, dtype=float)
-    x2 = x * x
-    s2 = np.maximum(0., 1. - x2)
-    s = np.sqrt(s2)
-    table = {
-        (0, 0): lambda: np.ones_like(x),
-        (1, 0): lambda: x,
-        (1, 1): lambda: -0.70710678118654752440 * s,
-        (2, 0): lambda: 0.5 * (3. * x2 - 1.),
-        (2, 1): lambda: -1.22474487139158904910 * x * s,
-        (2, 2): lambda: 0.61237243569579452455 * s2,
-        (3, 0): lambda: 0.5 * (5. * x2 * x - 3. * x),
-        (3, 1): lambda: -0.43301270189221932338 * (5. * x2 - 1.) * s,
-        (3, 2): lambda: 1.36930639376291527536 * x * s2,
-        (3, 3): lambda: -0.55901699437494742410 * s2 * s,
-        (4, 0): lambda: 0.125 * (35. * x2 * x2 - 30. * x2 + 3.),
-        (4, 1): lambda: -0.55901699437494742410 * x * (7. * x2 - 3.) * s,
-        (4, 2): lambda: 0.39528470752104741743 * (7. * x2 - 1.) * s2,
-        (4, 3): lambda: -1.47901994577490401064 * x * s2 * s,
-        (4, 4): lambda: 0.52291251658379721705 * s2 * s2,
-    }
-    return table[(ell, m)]()
+    """Normalized associated Legendre function sqrt((ell - m)! / (ell + m)!) P_ell^m(x), Condon-Shortley phase."""
+    return np.sqrt(factorial(ell - m) / factorial(ell + m)) * lpmv(m, ell, x)
 
 
 def build_los_frame(r1hat, los='firstpoint'):
@@ -86,12 +96,26 @@ def build_los_frame(r1hat, los='firstpoint'):
     return np.array([ez, ex, ey])
 
 
-def leg_geometry(pos1, frame, pos2):
+def separation(positions1, positions2, boxsize=None):
+    """The separation vectors positions2 - positions1, nearest image in a periodic box."""
+    diff = positions2 - positions1
+    if boxsize is not None:
+        diff = (diff + boxsize / 2.) % boxsize - boxsize / 2.
+    return diff
+
+
+def angle(positions1, positions2):
+    """The angle (degrees) between the directions of positions1 and positions2."""
+    unit1 = positions1 / np.linalg.norm(positions1, axis=-1, keepdims=True)
+    unit2 = positions2 / np.linalg.norm(positions2, axis=-1, keepdims=True)
+    return np.degrees(np.arccos(np.clip(np.sum(unit1 * unit2, axis=-1), -1., 1.)))
+
+
+def leg_geometry(position1, frame, positions2, boxsize=None):
     """(r, mu, phi) of every secondary seen from a primary in its frame."""
-    diff = pos2 - pos1
+    diff = separation(position1, positions2, boxsize=boxsize)
     r = np.linalg.norm(diff, axis=-1)
-    rhat = np.where(r[:, None] > 0., diff / np.where(r[:, None] > 0., r[:, None], 1.),
-                    frame[0][None, :])
+    rhat = np.where(r[:, None] > 0., diff / np.where(r[:, None] > 0., r[:, None], 1.), frame[0][None, :])
     mu = np.clip(rhat @ frame[0], -1., 1.)
     x = rhat @ frame[1]
     y = rhat @ frame[2]
@@ -101,9 +125,9 @@ def leg_geometry(pos1, frame, pos2):
     return r, mu, np.arctan2(sphi, cphi)
 
 
-def _bin_index(v, edges):
-    idx = np.searchsorted(edges, v, side='right') - 1
-    return idx, (v >= edges[0]) & (v < edges[-1])
+def bin_index(values, edges):
+    index = np.searchsorted(edges, values, side='right') - 1
+    return index, (values >= edges[0]) & (values < edges[-1])
 
 
 def proj_slots(ells1, ells2):
@@ -120,125 +144,251 @@ def proj_slots(ells1, ells2):
     return out, iproj
 
 
-def triplet_reference(cats, e12, e13, ells=None, los='firstpoint'):
-    """Direct sum over every (i1, i2, i3), with no factorization."""
-    (pos1, w1), (pos2, w2), (pos3, w3) = cats
-    nb12, nb13 = len(e12) - 1, len(e13) - 1
+def projection_columns(ells1, ells2, projections):
+    """The slots of proj_slots that a list of projections (ell1, ell2, m) selects, in its order, m < 0 for the sin parts."""
+    slots, _ = proj_slots(ells1, ells2)
+    index = {(ell1, ell2, m, imag): slot for ell1, ell2, m, imag, slot in slots}
+    return [index[(ell1, ell2, abs(m), m < 0)] for ell1, ell2, m in projections]
 
+
+def keep_all(distance):
+    return np.ones(np.shape(distance), dtype=bool)
+
+
+def triplet_reference(cats, e12, e13, ells=None, los='firstpoint', var='s', boxsize=None,
+                      keep12=keep_all, keep13=keep_all):
+    """Direct sum over every (i1, i2, i3), with no factorization.
+
+    ``var`` bins both legs in 's' or 'theta' (degrees); ``keep12`` and ``keep13``
+    select the pairs by their separation.
+    """
+    (positions1, weights1), (positions2, weights2), (positions3, weights3) = cats
+    nbin12, nbin13 = len(e12) - 1, len(e13) - 1
     if ells is None:
-        out = np.zeros((nb12, nb13))
+        out = np.zeros((nbin12, nbin13))
     else:
         slots, nprojs = proj_slots(*ells)
-        out = np.zeros((nb12, nb13, nprojs))
+        out = np.zeros((nbin12, nbin13, nprojs))
+    r1hat = positions1 / np.linalg.norm(positions1, axis=-1, keepdims=True)
 
-    r1hat = pos1 / np.linalg.norm(pos1, axis=-1, keepdims=True)
-
-    for i1 in range(len(pos1)):
+    for i1 in range(len(positions1)):
+        if weights1[i1] == 0.: continue
         frame = build_los_frame(r1hat[i1], los)
-        r2, mu2, phi2 = leg_geometry(pos1[i1], frame, pos2)
-        r3, mu3, phi3 = leg_geometry(pos1[i1], frame, pos3)
-        b2, ok2 = _bin_index(r2, e12)
-        b3, ok3 = _bin_index(r3, e13)
+        r2, mu2, phi2 = leg_geometry(positions1[i1], frame, positions2, boxsize=boxsize)
+        r3, mu3, phi3 = leg_geometry(positions1[i1], frame, positions3, boxsize=boxsize)
+        value2 = r2 if var == 's' else angle(positions1[i1], positions2)
+        value3 = r3 if var == 's' else angle(positions1[i1], positions3)
+        bin2, ok2 = bin_index(value2, e12)
+        bin3, ok3 = bin_index(value3, e13)
+        ok2 &= keep12(r2)
+        ok3 &= keep13(r3)
 
         # Every (i2, i3) combination, weighted; no per-leg histogram.
-        ww = w1[i1] * w2[:, None] * w3[None, :]
+        weights = weights1[i1] * weights2[:, None] * weights3[None, :]
         pair_ok = ok2[:, None] & ok3[None, :]
-        flat = np.where(pair_ok, b2[:, None] * nb13 + b3[None, :], 0)
+        flat = np.where(pair_ok, bin2[:, None] * nbin13 + bin3[None, :], 0)[pair_ok]
 
         if ells is None:
-            out += np.bincount(flat[pair_ok], weights=ww[pair_ok],
-                               minlength=nb12 * nb13).reshape(nb12, nb13)
+            out += np.bincount(flat, weights=weights[pair_ok], minlength=nbin12 * nbin13).reshape(nbin12, nbin13)
             continue
 
         dphi = phi2[:, None] - phi3[None, :]
         for ell1, ell2, m, imag, slot in slots:
             norm = np.sqrt((2 * ell1 + 1) * (2 * ell2 + 1))
-            ang = np.sin(m * dphi) if imag else np.cos(m * dphi)
-            term = (ww * pbar(ell1, m, mu2)[:, None] * pbar(ell2, m, mu3)[None, :]
-                    * ang * norm)
-            out[..., slot] += np.bincount(
-                flat[pair_ok], weights=term[pair_ok],
-                minlength=nb12 * nb13).reshape(nb12, nb13)
+            phase = np.sin(m * dphi) if imag else np.cos(m * dphi)
+            term = weights * pbar(ell1, m, mu2)[:, None] * pbar(ell2, m, mu3)[None, :] * phase * norm
+            out[..., slot] += np.bincount(flat, weights=term[pair_ok], minlength=nbin12 * nbin13).reshape(nbin12, nbin13)
     return out
 
 
-def _setup(n=60, seeds=(1, 2, 3), ells=None, los='firstpoint'):
-    cats = [sky_catalog(s, n) for s in seeds]
-    particles = [Particles(*c) for c in cats]
+def assert_matches(got, want, rtol=1e-9):
+    got = np.asarray(got)
+    assert got.shape == want.shape
+    scale = np.abs(want).max()
+    assert scale > 0, 'the reference must not be empty'
+    assert np.allclose(got, want, rtol=rtol, atol=1e-12 * scale)
+
+
+def _setup(n=60, seeds=(1, 2, 3), ells=None, los='firstpoint', cats=None, e12=E12, e13=E13, same_catalogue=False):
+    """With same_catalogue, catalogue 2 is catalogue 3 too, the same Particles object."""
+    if cats is None:
+        cats = [sky_catalog(seed, n) for seed in seeds]
+    particles = [Particles(*cat) for cat in cats]
+    if same_catalogue:
+        cats = [cats[0], cats[1], cats[1]]
+        particles[2] = particles[1]
     if ells is None:
-        b12, b13 = BinAttrs(s=E12), BinAttrs(s=E13)
+        battrs12, battrs13 = BinAttrs(s=e12), BinAttrs(s=e13)
     else:
-        b12 = BinAttrs(s=E12, pole=(np.array(ells[0]), los))
-        b13 = BinAttrs(s=E13, pole=(np.array(ells[1]), los))
+        battrs12 = BinAttrs(s=e12, pole=(np.array(ells[0]), los))
+        battrs13 = BinAttrs(s=e13, pole=(np.array(ells[1]), los))
     # One box for every leg, so the candidate window cannot clip a valid pair
     # and make the all-pairs reference disagree for a reason that is not a bug.
-    kw = dict(battrs12=b12, battrs13=b13,
-              mattrs1=MeshAttrs(*particles, battrs=b12),
-              mattrs2=MeshAttrs(*particles, battrs=b12),
-              mattrs3=MeshAttrs(*particles, battrs=b13))
+    kw = dict(battrs12=battrs12, battrs13=battrs13,
+              mattrs1=MeshAttrs(*particles, battrs=battrs12),
+              mattrs2=MeshAttrs(*particles, battrs=battrs12),
+              mattrs3=MeshAttrs(*particles, battrs=battrs13))
     return particles, kw, cats
 
 
-def test_plain_matches_triplet_sum():
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_plain_matches_triplet_sum(backend):
     particles, kw, cats = _setup()
-    got = count3(*particles, backend='cpu', **kw)['weight']
-    want = triplet_reference(cats, E12, E13)
-    assert np.any(want), 'the reference must not be empty'
-    assert got.shape == want.shape
-    assert np.allclose(got, want, rtol=1e-9, atol=0)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13))
 
 
-@pytest.mark.parametrize('ells', [([0, 2], [0, 2]), ([0], [0]), ([1, 2], [0, 3])])
-def test_poles_match_triplet_sum(ells):
-    """The m-contraction must reproduce the explicit cos(m dphi) sum."""
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('ells', POLES)
+def test_poles_match_triplet_sum(ells, backend):
+    """The m-contraction must reproduce the explicit cos(m dphi) sum, whatever the multipoles of the legs."""
     particles, kw, cats = _setup(ells=ells)
-    got = count3(*particles, backend='cpu', **kw)['weight']
-    want = triplet_reference(cats, E12, E13, ells=ells)
-    assert got.shape == want.shape
-    scale = np.abs(want).max()
-    assert scale > 0, 'the reference must not be empty'
-    assert np.allclose(got, want, rtol=1e-9, atol=1e-12 * scale)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13, ells=ells))
 
 
-@pytest.mark.parametrize('los', ['z', 'x', 'firstpoint'])
-def test_pole_los_matches_triplet_sum(los):
-    ells = ([0, 2], [0, 2])
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('los', ['x', 'y', 'z', 'firstpoint'])
+def test_pole_los_matches_triplet_sum(los, backend):
+    ells = ([0, 1, 2], [0, 2])
     particles, kw, cats = _setup(ells=ells, los=los)
-    got = count3(*particles, backend='cpu', **kw)['weight']
-    want = triplet_reference(cats, E12, E13, ells=ells, los=los)
-    scale = np.abs(want).max()
-    assert scale > 0, 'the reference must not be empty'
-    assert np.allclose(got, want, rtol=1e-9, atol=1e-12 * scale)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13, ells=ells, los=los))
 
 
-def test_selection_removes_triplets():
-    """An s selection on one leg must change the answer, and match the oracle."""
-    particles, kw, cats = _setup()
-    full = count3(*particles, backend='cpu', **kw)['weight']
-    sattrs12 = SelectionAttrs(s=(10., 200.))
-    cut = count3(*particles, backend='cpu', sattrs12=sattrs12, **kw)['weight']
-    assert not np.allclose(full, cut), 'the selection removed nothing'
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_theta_legs_match_triplet_sum(backend):
+    """Both legs binned in angle, on angular meshes."""
+    edges = np.linspace(1., 25., 5)
+    cats = [sky_catalog(seed, 120) for seed in (4, 5, 6)]
+    particles = [Particles(*cat) for cat in cats]
+    battrs12, battrs13 = BinAttrs(theta=edges), BinAttrs(theta=edges)
+    kw = dict(battrs12=battrs12, battrs13=battrs13,
+              mattrs1=MeshAttrs(*particles, battrs=battrs12),
+              mattrs2=MeshAttrs(*particles, battrs=battrs12),
+              mattrs3=MeshAttrs(*particles, battrs=battrs13))
+    assert kw['mattrs2'].type == 'angular'
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, edges, edges, var='theta'))
 
-    (pos1, w1), (pos2, w2), (pos3, w3) = cats
-    keep = [(pos1, w1), (pos2, w2), (pos3, w3)]
-    # The oracle applies the same cut by zeroing out-of-range (1, 2) pairs.
-    nb12, nb13 = len(E12) - 1, len(E13) - 1
-    want = np.zeros((nb12, nb13))
-    r1hat = pos1 / np.linalg.norm(pos1, axis=-1, keepdims=True)
-    for i1 in range(len(pos1)):
-        frame = build_los_frame(r1hat[i1])
-        r2, _, _ = leg_geometry(pos1[i1], frame, pos2)
-        r3, _, _ = leg_geometry(pos1[i1], frame, pos3)
-        b2, ok2 = _bin_index(r2, E12)
-        b3, ok3 = _bin_index(r3, E13)
-        ok2 = ok2 & (r2 >= 10.) & (r2 <= 200.)
-        ww = w1[i1] * w2[:, None] * w3[None, :]
-        pair_ok = ok2[:, None] & ok3[None, :]
-        flat = np.where(pair_ok, b2[:, None] * nb13 + b3[None, :], 0)
-        want.ravel()[:] += np.bincount(flat[pair_ok], weights=ww[pair_ok],
-                                       minlength=nb12 * nb13)
-    assert np.allclose(cut, want, rtol=1e-9, atol=0)
-    del keep
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_selection_and_veto_match_triplet_sum(backend):
+    """An s selection on one leg and a veto on the other must change the answer, and match the oracle."""
+    ells = ([0, 2], [0, 2])
+    particles, kw, cats = _setup(n=200, ells=ells)
+    full = count3(*particles, backend=backend, **kw)['weight']
+    got = count3(*particles, backend=backend, sattrs12=SelectionAttrs(s=(10., 200.)),
+                 veto13=SelectionAttrs(s=(0., 150.)), **kw)['weight']
+    assert not np.allclose(full, got), 'the selection removed nothing'
+    want = triplet_reference(cats, E12, E13, ells=ells, keep12=lambda distance: (distance >= 10.) & (distance <= 200.),
+                             keep13=lambda distance: ~((distance >= 0.) & (distance <= 150.)))
+    assert_matches(got, want)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('angular_legs', [(True, False), (False, True), (True, True)])
+def test_mesh_types_do_not_change_the_result(angular_legs, backend):
+    """Each of the four mesh-type combinations of the legs (1, 2) and (1, 3), against the oracle.
+
+    A theta selection wide enough to remove nothing makes MeshAttrs build an angular mesh for its leg.
+    """
+    ells = ([0, 2], [0, 2])
+    particles, kw, cats = _setup(ells=ells)
+    wide = SelectionAttrs(theta=(0., 179.))
+    for leg, imesh, angular in [('12', 2, angular_legs[0]), ('13', 3, angular_legs[1])]:
+        if not angular: continue
+        kw[f'sattrs{leg}'] = wide
+        kw[f'mattrs{imesh:d}'] = MeshAttrs(*particles, battrs=kw[f'battrs{leg}'], sattrs=wide)
+    assert [kw[name].type for name in ['mattrs2', 'mattrs3']] == [('angular' if angular else 'cartesian') for angular in angular_legs]
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13, ells=ells))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_zero_and_negative_weights_match_triplet_sum(backend):
+    """Primaries of zero weight are skipped, negative weights keep their sign.
+
+    Catalogue 1 is larger than a block of the CUDA kernels that list the primaries, so the zeros fall in several blocks.
+    """
+    rng = np.random.default_rng(42)
+    cats = [sky_catalog(seed, n) for seed, n in [(7, 700), (8, 60), (9, 60)]]
+    for cat in cats:
+        cat[1][rng.uniform(size=cat[1].size) < 0.3] *= -1.
+    cats[0][1][rng.uniform(size=cats[0][1].size) < 0.5] = 0.
+    ells = ([0, 1, 2], [0, 2])
+    particles, kw, cats = _setup(ells=ells, cats=cats)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13, ells=ells))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_periodic_box_matches_triplet_sum(backend):
+    """Separations to the nearest image in a periodic box, along a fixed line of sight."""
+    boxsize = 400.
+    edges = np.linspace(5., 120., 5)
+    cats = [box_catalog(seed, 150, boxsize) for seed in (21, 22, 23)]
+    particles = [Particles(*cat) for cat in cats]
+    ells = ([0, 1, 2], [0, 2])
+    battrs12 = BinAttrs(s=edges, pole=(np.array(ells[0]), 'z'))
+    battrs13 = BinAttrs(s=edges, pole=(np.array(ells[1]), 'z'))
+    mattrs = MeshAttrs(*particles, boxsize=boxsize, boxcenter=boxsize / 2., battrs=battrs12, periodic=True)
+    got = count3(*particles, battrs12=battrs12, battrs13=battrs13, mattrs1=mattrs, mattrs2=mattrs, mattrs3=mattrs,
+                 backend=backend)['weight']
+    assert_matches(got, triplet_reference(cats, edges, edges, ells=ells, los='z', boxsize=boxsize))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('same_catalogue', [False, True])
+def test_split_products_match_triplet_sum(same_catalogue, backend):
+    """Enough primaries that the CUDA products are split along the batch (count3_gemm_nparts > 1).
+
+    With the same catalogue on both legs, the split products leave out the tiles below their diagonal.
+    """
+    cats = [sky_catalog(10, 1500), sky_catalog(11, 60), sky_catalog(12, 60)]
+    ells = ([0, 1, 2], [0, 1, 2])
+    particles, kw, cats = _setup(ells=ells, cats=cats, same_catalogue=same_catalogue)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, E13, ells=ells))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_several_batches_add_up(backend):
+    """More nonzero primaries than a batch holds (65536): the counts are linear in catalogue 1.
+
+    The two halves of catalogue 1 each fit in one batch; the whole of it takes two.
+    """
+    rng = np.random.default_rng(3)
+    nprimaries = 100000
+    cat1 = box_catalog(31, nprimaries, 300., offset=(2000., 0., 0.))
+    cat1[1][rng.uniform(size=nprimaries) < 0.2] = 0.
+    assert np.sum(cat1[1] != 0.) > 65536
+    cats = [cat1, box_catalog(32, 100, 300., offset=(2000., 0., 0.)), box_catalog(33, 100, 300., offset=(2000., 0., 0.))]
+    edges = np.linspace(5., 100., 5)
+    ells = ([0, 1, 2], [0, 2])
+    particles, kw, cats = _setup(ells=ells, cats=cats, e12=edges, e13=edges)
+    whole = count3(*particles, backend=backend, **kw)['weight']
+    half = nprimaries // 2
+    halves = [count3(Particles(cat1[0][sl], cat1[1][sl]), *particles[1:], backend=backend, **kw)['weight']
+              for sl in [slice(0, half), slice(half, None)]]
+    assert_matches(whole, halves[0] + halves[1], rtol=1e-11)
+
+
+@needs_cuda
+@pytest.mark.parametrize('case', ['separate', 'same', 'same-isotropic'])
+def test_many_bins_match_cpu(case):
+    """The binning of the pipeline's 3PCF, 160 bins of 1 Mpc/h and ell <= 5: products of many tiles, not split.
+
+    With the same catalogue on both legs, every product is symmetric; with the isotropic projections, there is one per block.
+    """
+    cats = [box_catalog(seed, 1500, 200., offset=(2000., 0., 0.)) for seed in (41, 42, 43)]
+    ells = (list(range(6)), list(range(6)))
+    edges = np.linspace(0., 160., 161)
+    projections = ISOTROPIC5 if case == 'same-isotropic' else None
+    particles, kw, _ = _setup(ells=ells, cats=cats, e12=edges, e13=edges, same_catalogue=case != 'separate')
+    cpu = count3(*particles, backend='cpu', ells=projections, **kw)['weight']
+    cuda = count3(*particles, backend='cuda', ells=projections, **kw)['weight']
+    assert_matches(cuda, cpu)
 
 
 def test_thread_count_invariance():
@@ -248,23 +398,23 @@ def test_thread_count_invariance():
     assert np.allclose(one, many, rtol=1e-12, atol=0)
 
 
-UNSUPPORTED3 = ['rp binning', 'pole on one leg', 'ell above 5']
+UNSUPPORTED3 = ['rp binning', 'pole on one leg', 'ell above 7']
 
 
 def _unsupported3(feature):
-    particles = [Particles(*sky_catalog(s, 60)) for s in (1, 2, 3)]
-    b12, b13 = BinAttrs(s=E12), BinAttrs(s=E13)
+    particles = [Particles(*sky_catalog(seed, 60)) for seed in (1, 2, 3)]
+    battrs12, battrs13 = BinAttrs(s=E12), BinAttrs(s=E13)
     if feature == 'rp binning':
-        b12 = BinAttrs(rp=(E12, 'z'))
+        battrs12 = BinAttrs(rp=(E12, 'z'))
         match = 'rp'
     elif feature == 'pole on one leg':
-        b12 = BinAttrs(s=E12, pole=(np.array([0, 2]), 'firstpoint'))
+        battrs12 = BinAttrs(s=E12, pole=(np.array([0, 2]), 'firstpoint'))
         match = 'multipole axis on one'
     else:
-        b12 = BinAttrs(s=E12, pole=(np.array([0, 6]), 'firstpoint'))
-        b13 = BinAttrs(s=E13, pole=(np.array([0, 6]), 'firstpoint'))
+        battrs12 = BinAttrs(s=E12, pole=(np.array([0, 8]), 'firstpoint'))
+        battrs13 = BinAttrs(s=E13, pole=(np.array([0, 8]), 'firstpoint'))
         match = 'ell'
-    return particles, dict(battrs12=b12, battrs13=b13), match
+    return particles, dict(battrs12=battrs12, battrs13=battrs13), match
 
 
 @pytest.mark.parametrize('feature', UNSUPPORTED3)
@@ -289,88 +439,176 @@ def test_matches_cuda_with_selection():
 
 
 # ---------------------------------------------------------------------------
+# count3 of a list of projections, and of the same catalogue on both legs,
+# which count3 bins once, its products symmetric.
+# ---------------------------------------------------------------------------
+
+# Lists of projections of the legs: one of real and imaginary parts of several blocks, among them (2, 0, 0) without (0, 2, 0);
+# the isotropic one; every projection in reverse order, so that every block is needed; and one of legs of different multipoles.
+PROJECTION_LISTS = {
+    'mixed': (LEGS, [(2, 2, -2), (0, 0, 0), (1, 1, 1), (1, 1, -1), (2, 0, 0), (2, 1, 1)]),
+    'isotropic': (LEGS, [(ell, ell, m) for ell in range(3) for m in range(ell + 1)]),
+    'reversed': (LEGS, [(ell1, ell2, -m if imag else m) for ell1, ell2, m, imag, slot in proj_slots(*LEGS)[0]][::-1]),
+    'asymmetric': (([1, 2], [0, 3]), [(2, 3, 2), (1, 0, 0), (2, 3, -1), (1, 3, 1)]),
+}
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('name', list(PROJECTION_LISTS))
+def test_projection_list_matches_triplet_sum(name, backend):
+    """ells=[(ell1, ell2, m)]: the listed projections only, in their order, m < 0 for the sin parts."""
+    legs, projections = PROJECTION_LISTS[name]
+    particles, kw, cats = _setup(ells=legs)
+    got = count3(*particles, backend=backend, ells=projections, **kw)['weight']
+    want = triplet_reference(cats, E12, E13, ells=legs)[..., projection_columns(*legs, projections)]
+    assert_matches(got, want)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('nbins', [4, 64])
+@pytest.mark.parametrize('case', ['plain', 'poles', 'mixed', 'isotropic'])
+def test_same_catalogue_on_both_legs_matches_triplet_sum(case, nbins, backend):
+    """Catalogue 2 passed as catalogue 3 too, negative weights included; at 64 bins the CUDA products span several tiles.
+
+    The same catalogue as two Particles objects takes the general path, and must give the same counts.
+    """
+    rng = np.random.default_rng(5)
+    cats = [sky_catalog(seed, 80) for seed in (61, 62, 63)]
+    for cat in cats:
+        cat[1][rng.uniform(size=cat[1].size) < 0.3] *= -1.
+    edges = np.linspace(10., 400., nbins + 1)
+    legs = None if case == 'plain' else LEGS
+    projections = PROJECTION_LISTS[case][1] if case in PROJECTION_LISTS else None
+    particles, kw, cats = _setup(ells=legs, cats=cats, e12=edges, e13=edges, same_catalogue=True)
+    got = count3(*particles, backend=backend, ells=projections, **kw)['weight']
+    want = triplet_reference(cats, edges, edges, ells=legs)
+    if projections is not None:
+        want = want[..., projection_columns(*legs, projections)]
+    assert_matches(got, want)
+    separate = count3(*particles[:2], Particles(*cats[2]), backend=backend, ells=projections, **kw)['weight']
+    assert_matches(got, separate, rtol=1e-12)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('projections', [None, ISOTROPIC5])
+def test_same_catalogue_many_bins_matches_separate_catalogues(projections, backend):
+    """160 bins and ell <= 5: products wide enough that the CPU leaves out its blocks below their diagonal too."""
+    cats = [box_catalog(seed, 600, 200., offset=(2000., 0., 0.)) for seed in (44, 45, 46)]
+    ells = (list(range(6)), list(range(6)))
+    edges = np.linspace(0., 160., 161)
+    particles, kw, cats = _setup(ells=ells, cats=cats, e12=edges, e13=edges, same_catalogue=True)
+    got = count3(*particles, backend=backend, ells=projections, **kw)['weight']
+    separate = count3(*particles[:2], Particles(*cats[2]), backend=backend, ells=projections, **kw)['weight']
+    assert_matches(got, separate, rtol=1e-12)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('difference', ['edges', 'multipoles', 'selection'])
+def test_same_catalogue_with_different_legs_matches_triplet_sum(difference, backend):
+    """Catalogue 2 passed as catalogue 3 too, but legs that differ: each leg is binned on its own."""
+    e13 = np.linspace(10., 300., 4) if difference == 'edges' else E13
+    legs = ([0, 1, 2], [0, 2]) if difference == 'multipoles' else LEGS
+    particles, kw, cats = _setup(ells=legs, e13=e13, same_catalogue=True)
+    selection, keep13 = {}, keep_all
+    if difference == 'selection':
+        selection = dict(sattrs13=SelectionAttrs(s=(10., 200.)))
+        keep13 = lambda distance: (distance >= 10.) & (distance <= 200.)
+    got = count3(*particles, backend=backend, **selection, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, E12, e13, ells=legs, keep13=keep13))
+
+
+@pytest.mark.parametrize('projections, match', [([(3, 0, 0)], 'not among'), ([(1, 1, 2)], 'not among'),
+                                                ([(1, 1, 1), (0, 0, 0), (1, 1, 1)], 'given twice')])
+def test_invalid_projection_lists_are_declined(projections, match):
+    particles, kw, _ = _setup(ells=LEGS)
+    with pytest.raises(ValueError, match=match):
+        count3(*particles, backend='cpu', ells=projections, **kw)
+
+
+def test_projection_list_needs_multipoles():
+    particles, kw, _ = _setup()
+    with pytest.raises(ValueError, match='needs the multipoles'):
+        count3(*particles, backend='cpu', ells=[(0, 0, 0)], **kw)
+
+
+def test_lsstypes_projection_list():
+    """cucount.types.count3 with ells keeps the listed poles of the full counts."""
+    pytest.importorskip('lsstypes')
+    from cucount.types import count3 as types_count3
+    projections = [(2, 2, 1), (0, 0, 0), (2, 0, 0)]
+    particles, kw, _ = _setup(ells=LEGS)
+    full = types_count3(*particles, backend='cpu', **kw)['weight']
+    listed = types_count3(*particles, backend='cpu', ells=projections, **kw)['weight']
+    for projection in projections:
+        assert np.allclose(listed.get(ells=projection).value(), full.get(ells=projection).value(), rtol=1e-12, atol=0)
+
+
+# ---------------------------------------------------------------------------
 # Close triplet counts: every (1, 2, 3) triplet formed and binned, with an
 # optional (2, 3) axis and the 3-dimensional angular upweight. The oracle is
 # again the direct triple sum.
 # ---------------------------------------------------------------------------
 
-from cucount.numpy import WeightAttrs, count3close  # noqa: E402
 
-E23 = np.linspace(10., 600., 4)
+def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='s', angular=None,
+                    keep12=keep_all, keep13=keep_all, keep23=keep_all, nearer=None):
+    """Direct sum over every (i1, i2, i3), with no search structure at all.
 
-
-def _costhetas(pos1, pos2, pos3, i1, i2, i3):
-    """cos(theta) of the three legs, as add_weight3 orders them."""
-    def unit(p):
-        return p / np.linalg.norm(p, axis=-1, keepdims=True)
-    u1, u2, u3 = unit(pos1)[i1], unit(pos2)[i2], unit(pos3)[i3]
-    return np.array([u1 @ u2, u1 @ u3, u2 @ u3])
-
-
-def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint',
-                    angular=None):
-    """Direct sum over every (i1, i2, i3), with no search structure at all."""
-    (pos1, w1), (pos2, w2), (pos3, w3) = cats
-    nb12, nb13 = len(e12) - 1, len(e13) - 1
-    nb23 = len(e23) - 1 if e23 is not None else 0
-
-    shape = [nb12, nb13] + ([nb23] if e23 is not None else [])
+    ``var`` bins every leg in 's' or 'theta' (degrees); ``keep12``, ``keep13`` and ``keep23`` select the pairs
+    by their separation; ``nearer`` is the close pair of :func:`count3close`'s ``nearer`` rule, if any.
+    """
+    (positions1, weights1), (positions2, weights2), (positions3, weights3) = cats
+    nbin12, nbin13 = len(e12) - 1, len(e13) - 1
+    nbin23 = len(e23) - 1 if e23 is not None else 1
     if ells is not None and e23 is None:
         slots, nprojs = proj_slots(*ells)
-        out = np.zeros(shape + [nprojs])
+        out = np.zeros((nbin12, nbin13, nprojs))
     else:
         slots = None
-        out = np.zeros(shape)
+        out = np.zeros((nbin12, nbin13) + ((nbin23,) if e23 is not None else ()))
 
-    r1hat = pos1 / np.linalg.norm(pos1, axis=-1, keepdims=True)
+    # The (2, 3) legs, which do not depend on particle 1.
+    distance23 = np.linalg.norm(positions3[None, :] - positions2[:, None], axis=-1)
+    angle23 = angle(positions2[:, None], positions3[None, :])
+    ok23 = keep23(distance23)
+    bin23 = np.zeros(distance23.shape, dtype='i8')
+    if e23 is not None:
+        bin23, binned23 = bin_index(distance23 if var == 's' else angle23, e23)
+        ok23 &= binned23
+    r1hat = positions1 / np.linalg.norm(positions1, axis=-1, keepdims=True)
 
-    for i1 in range(len(pos1)):
+    for i1 in range(len(positions1)):
         frame = build_los_frame(r1hat[i1], los)
-        r2, mu2, phi2 = leg_geometry(pos1[i1], frame, pos2)
-        r3, mu3, phi3 = leg_geometry(pos1[i1], frame, pos3)
-        b2, ok2 = _bin_index(r2, e12)
-        b3, ok3 = _bin_index(r3, e13)
-
-        for i2 in range(len(pos2)):
-            if not ok2[i2]:
-                continue
-            for i3 in range(len(pos3)):
-                if not ok3[i3]:
-                    continue
-                w = w1[i1] * w2[i2] * w3[i3]
-
-                if angular is not None:
-                    ct = _costhetas(pos1, pos2, pos3, i1, i2, i3)
-                    deg = np.degrees(np.arccos(np.clip(ct, -1., 1.)))
-                    w *= angular(tuple(deg))
-
-                if e23 is not None:
-                    r23 = np.linalg.norm(pos3[i3] - pos2[i2])
-                    ib23, ok23 = _bin_index(np.array([r23]), e23)
-                    if not ok23[0]:
-                        continue
-                    out[b2[i2], b3[i3], ib23[0]] += w
-                    continue
-
-                if slots is None:
-                    out[b2[i2], b3[i3]] += w
-                    continue
-
-                dphi = phi2[i2] - phi3[i3]
-                for ell1, ell2, m, imag, slot in slots:
-                    norm = np.sqrt((2 * ell1 + 1) * (2 * ell2 + 1))
-                    # exp(+i m dphi), dphi = phi12 - phi13: the phase of
-                    # Y_{ell1 m}(rhat12) conj(Y_{ell2 m}(rhat13)), which is
-                    # what count3's m-contraction produces and what
-                    # add_weight3 now matches.
-                    ang = np.sin(m * dphi) if imag else np.cos(m * dphi)
-                    out[b2[i2], b3[i3], slot] += (
-                        w * norm * pbar(ell1, m, mu2[i2]) * pbar(ell2, m, mu3[i3]) * ang)
+        r2, mu2, phi2 = leg_geometry(positions1[i1], frame, positions2)
+        r3, mu3, phi3 = leg_geometry(positions1[i1], frame, positions3)
+        angle12, angle13 = angle(positions1[i1], positions2), angle(positions1[i1], positions3)
+        bin2, ok2 = bin_index(r2 if var == 's' else angle12, e12)
+        bin3, ok3 = bin_index(r3 if var == 's' else angle13, e13)
+        ok = (ok2 & keep12(r2))[:, None] & (ok3 & keep13(r3))[None, :] & ok23
+        if nearer == (1, 2): ok &= r3[None, :] <= distance23
+        elif nearer == (1, 3): ok &= r2[:, None] <= distance23
+        elif nearer == (2, 3): ok &= r2[:, None] <= r3[None, :]
+        weights = weights1[i1] * weights2[:, None] * weights3[None, :]
+        if angular is not None:
+            weights = weights * angular((np.broadcast_to(angle12[:, None], ok.shape), np.broadcast_to(angle13[None, :], ok.shape), angle23))
+        flat = (bin2[:, None] * nbin13 + bin3[None, :]) * nbin23 + bin23
+        flat = flat[ok]
+        if slots is None:
+            out += np.bincount(flat, weights=weights[ok], minlength=out.size).reshape(out.shape)
+            continue
+        # exp(+i m dphi), dphi = phi12 - phi13: the phase of Y_{ell1 m}(rhat12) conj(Y_{ell2 m}(rhat13)),
+        # which is what count3's m-contraction produces.
+        dphi = phi2[:, None] - phi3[None, :]
+        for ell1, ell2, m, imag, slot in slots:
+            norm = np.sqrt((2 * ell1 + 1) * (2 * ell2 + 1))
+            phase = np.sin(m * dphi) if imag else np.cos(m * dphi)
+            term = weights * norm * pbar(ell1, m, mu2)[:, None] * pbar(ell2, m, mu3)[None, :] * phase
+            out[..., slot] += np.bincount(flat, weights=term[ok], minlength=nbin12 * nbin13).reshape(nbin12, nbin13)
     return out
 
 
-def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint',
-                 angular_mesh=False):
+def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint', angular_mesh=False, cats=None,
+                 e12=E12, e13=E13, var='s', meshsize=None):
     """Objects for a close-triplet count, plus the raw catalogues.
 
     ``angular_mesh`` puts a wide theta selection on the (1, 2) leg so
@@ -379,69 +617,135 @@ def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint'
     the mesh's own type. The selection is wide enough to remove nothing, so the
     two setups must give the same answer.
     """
-    cats = [sky_catalog(s, n) for s in seeds]
-    particles = [Particles(*c) for c in cats]
+    if cats is None:
+        cats = [sky_catalog(seed, n) for seed in seeds]
+    particles = [Particles(*cat) for cat in cats]
     if ells is None:
-        b12, b13 = BinAttrs(s=E12), BinAttrs(s=E13)
+        battrs12, battrs13 = BinAttrs(**{var: e12}), BinAttrs(**{var: e13})
     else:
-        b12 = BinAttrs(s=E12, pole=(np.array(ells[0]), los))
-        b13 = BinAttrs(s=E13, pole=(np.array(ells[1]), los))
-    b23 = BinAttrs(s=e23) if e23 is not None else None
+        battrs12 = BinAttrs(**{var: e12}, pole=(np.array(ells[0]), los))
+        battrs13 = BinAttrs(**{var: e13}, pole=(np.array(ells[1]), los))
+    battrs23 = BinAttrs(**{var: e23}) if e23 is not None else None
     sattrs12 = SelectionAttrs(theta=(0., 179.)) if angular_mesh else None
-    kw = dict(battrs12=b12, battrs13=b13, battrs23=b23,
-              mattrs1=MeshAttrs(*particles, battrs=b12, sattrs=sattrs12),
-              mattrs2=MeshAttrs(*particles, battrs=b12, sattrs=sattrs12),
-              mattrs3=MeshAttrs(*particles, battrs=b13))
+    mesh_kw = {} if meshsize is None else dict(meshsize=meshsize)
+    kw = dict(battrs12=battrs12, battrs13=battrs13, battrs23=battrs23,
+              mattrs1=MeshAttrs(*particles, battrs=battrs12, sattrs=sattrs12, **mesh_kw),
+              mattrs2=MeshAttrs(*particles, battrs=battrs12, sattrs=sattrs12, **mesh_kw),
+              mattrs3=MeshAttrs(*particles, battrs=battrs13, **mesh_kw))
     if sattrs12 is not None:
         kw['sattrs12'] = sattrs12
     return particles, kw, cats
 
 
-def test_close_plain_matches_triplet_sum():
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_close_plain_matches_triplet_sum(backend):
     particles, kw, cats = _close_setup()
-    got = count3close(*particles, backend='cpu', **kw)['weight']
-    want = close_reference(cats, E12, E13)
-    assert np.any(want), 'the reference must not be empty'
-    assert got.shape == want.shape
-    assert np.allclose(got, want, rtol=1e-9, atol=0)
+    got = count3close(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, close_reference(cats, E12, E13))
 
 
-def test_close_with_third_axis_matches_triplet_sum():
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_close_with_third_axis_matches_triplet_sum(backend):
     """A (2, 3) axis switches off the projection and adds a third bin axis."""
     particles, kw, cats = _close_setup(e23=E23)
-    got = count3close(*particles, backend='cpu', **kw)['weight']
-    want = close_reference(cats, E12, E13, e23=E23)
-    assert np.any(want), 'the reference must not be empty'
-    assert got.shape == want.shape
-    assert np.allclose(got, want, rtol=1e-9, atol=0)
+    got = count3close(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, close_reference(cats, E12, E13, e23=E23))
 
 
-@pytest.mark.parametrize('ells', [([0, 2], [0, 2]), ([1], [1])])
-def test_close_poles_match_triplet_sum(ells):
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('ells', POLES)
+def test_close_poles_match_triplet_sum(ells, backend):
     particles, kw, cats = _close_setup(ells=ells)
-    got = count3close(*particles, backend='cpu', **kw)['weight']
-    want = close_reference(cats, E12, E13, ells=ells)
-    assert got.shape == want.shape
-    scale = np.abs(want).max()
-    assert scale > 0, 'the reference must not be empty'
-    assert np.allclose(got, want, rtol=1e-8, atol=1e-11 * scale)
+    got = count3close(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, close_reference(cats, E12, E13, ells=ells), rtol=1e-8)
 
 
-def test_close_3d_angular_weights_match_triplet_sum():
-    """The 3-dimensional angular table, indexed by the triangle's three angles."""
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('third', [False, True])
+def test_close_theta_legs_match_triplet_sum(third, backend):
+    """Every leg binned in angle, looked up from cos(theta) against the cosines of the edges."""
+    edges = np.linspace(1., 25., 5)
+    particles, kw, cats = _close_setup(n=80, seeds=(14, 15, 16), e12=edges, e13=edges,
+                                       e23=np.linspace(0.5, 40., 4) if third else None, var='theta')
+    got = count3close(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, close_reference(cats, edges, edges, e23=np.linspace(0.5, 40., 4) if third else None, var='theta'))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('tabulation', ['sep', 'edges'])
+def test_close_3d_angular_weights_match_triplet_sum(tabulation, backend):
+    """The 3-dimensional angular table, indexed by the triangle's three angles, interpolated or binned."""
     particles, kw, cats = _close_setup()
-    sep = np.linspace(0., 180., 7)
     rng = np.random.default_rng(7)
-    table = rng.uniform(0.5, 1.5, (sep.size, sep.size, sep.size))
-    wattrs = WeightAttrs(angular=dict(sep=[sep, sep, sep], weight=table))
-
-    got = count3close(*particles, backend='cpu', wattrs=wattrs, **kw)['weight']
-    plain = count3close(*particles, backend='cpu', **kw)['weight']
+    if tabulation == 'sep':
+        sep = np.linspace(0., 180., 7)
+        table = rng.uniform(0.5, 1.5, (sep.size,) * 3)
+        wattrs = WeightAttrs(angular=dict(sep=[sep] * 3, weight=table))
+    else:
+        edges = np.linspace(0., 180., 8)
+        table = rng.uniform(0.5, 1.5, (edges.size - 1,) * 3)
+        wattrs = WeightAttrs(angular=dict(edges=[edges] * 3, weight=table))
+    got = count3close(*particles, backend=backend, wattrs=wattrs, **kw)['weight']
+    plain = count3close(*particles, backend=backend, **kw)['weight']
     assert not np.allclose(got, plain), 'the angular table changed nothing'
+    assert_matches(got, close_reference(cats, E12, E13, angular=wattrs.angular))
 
-    want = close_reference(cats, E12, E13, angular=wattrs.angular)
-    assert np.any(want), 'the reference must not be empty'
-    assert np.allclose(got, want, rtol=1e-9, atol=0)
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('mesh', ['default', 'coarse', 'fine', 'angular'])
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_crowded_matches_triplet_sum(close_pair, mesh, backend):
+    """Every pair close: more close partners per centre than the CUDA list holds (32), taken in several passes.
+
+    The coarse mesh puts more than 32 particles in a cell, the fine one more than 32 cells in a window.
+    """
+    ells = ([0, 1, 2], [0, 2])
+    cats = [ball_catalog(seed, 90) for seed in (17, 18, 19)]
+    meshsize = {'coarse': np.full(3, 2), 'fine': np.full(3, 64)}.get(mesh, None)
+    particles, kw, cats = _close_setup(ells=ells, cats=cats, angular_mesh=(mesh == 'angular'), meshsize=meshsize)
+    got = count3close(*particles, backend=backend, close_pair=close_pair, **kw)['weight']
+    assert_matches(got, close_reference(cats, E12, E13, ells=ells), rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_nearer_matches_triplet_sum(close_pair, backend):
+    """nearer keeps the triplets whose third particle is at least as near the first particle of the close pair as the second."""
+    ells = ([0, 2], [0, 2])
+    cats = [ball_catalog(seed, 60, radius=150.) for seed in (24, 25, 26)]
+    particles, kw, cats = _close_setup(ells=ells, cats=cats)
+    got = count3close(*particles, backend=backend, close_pair=close_pair, nearer=True, **kw)['weight']
+    full = count3close(*particles, backend=backend, close_pair=close_pair, **kw)['weight']
+    assert not np.allclose(got, full), 'the nearer rule removed nothing'
+    assert_matches(got, close_reference(cats, E12, E13, ells=ells, nearer=close_pair), rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_close_projection_list_matches_triplet_sum(backend):
+    """ells=[(ell1, ell2, m)]: the listed projections only, in their order, m < 0 for the sin parts."""
+    legs = ([0, 1, 2], [0, 1, 2])
+    projections = [(2, 2, -2), (0, 0, 0), (1, 1, 1), (1, 1, -1), (2, 0, 0), (2, 1, 1)]
+    particles, kw, cats = _close_setup(ells=legs)
+    got = count3close(*particles, backend=backend, ells=projections, **kw)['weight']
+    want = close_reference(cats, E12, E13, ells=legs)[..., projection_columns(*legs, projections)]
+    assert_matches(got, want, rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_close_selections_and_vetoes_match_triplet_sum(backend):
+    """A selection and a veto on every leg."""
+    particles, kw, cats = _close_setup(n=60, e23=E23)
+    selections = dict(sattrs12=SelectionAttrs(s=(10., 350.)), sattrs13=SelectionAttrs(s=(20., 400.)), sattrs23=SelectionAttrs(s=(0., 500.)),
+                      veto12=SelectionAttrs(s=(100., 150.)), veto13=SelectionAttrs(s=(0., 60.)), veto23=SelectionAttrs(s=(200., 250.)))
+    got = count3close(*particles, backend=backend, **selections, **kw)['weight']
+
+    def keep(selection, veto):
+        return lambda distance: (distance >= selection[0]) & (distance <= selection[1]) & ~((distance >= veto[0]) & (distance <= veto[1]))
+
+    want = close_reference(cats, E12, E13, e23=E23, keep12=keep((10., 350.), (100., 150.)), keep13=keep((20., 400.), (0., 60.)),
+                           keep23=keep((0., 500.), (200., 250.)))
+    assert not np.allclose(got, close_reference(cats, E12, E13, e23=E23)), 'the selections removed nothing'
+    assert_matches(got, want)
 
 
 def test_close_thread_count_invariance():
@@ -479,8 +783,8 @@ def test_close_pair_choice_does_not_change_the_result_on_default_meshes(close_pa
     finer than the shortfall, or the swept cells cover the missing window by
     accident. At n = 35 both fail and the reverted code still passes.
     """
-    cats = [sky_catalog(s, 4000) for s in (11, 12, 13)]
-    particles = [Particles(*c) for c in cats]
+    cats = [sky_catalog(seed, 4000) for seed in (11, 12, 13)]
+    particles = [Particles(*cat) for cat in cats]
     kw = dict(battrs12=BinAttrs(s=E12), battrs13=BinAttrs(s=E13), battrs23=None)
     kw[f'sattrs{close_pair[0]:d}{close_pair[1]:d}'] = SelectionAttrs(s=(0., E12[len(E12) // 2]))
     ref = count3close(*particles, backend='cpu', close_pair=(1, 2), **kw)['weight']
@@ -499,17 +803,17 @@ def test_close_default_meshes_match_triplet_sum(close_pair):
     window on the far side of the box and lost 0.1-0.2% of the triplets. The
     test above compared two strategies that lost the same ones, and passed.
     """
-    cats = [sky_catalog(s, 4000) for s in (11, 12, 13)]
-    particles = [Particles(*c) for c in cats]
+    cats = [sky_catalog(seed, 4000) for seed in (11, 12, 13)]
+    particles = [Particles(*cat) for cat in cats]
     smax23 = E12[len(E12) // 2]
     kw = dict(battrs12=BinAttrs(s=E12), battrs13=BinAttrs(s=E12), sattrs23=SelectionAttrs(s=(0., smax23)))
     got = count3close(*particles, backend='cpu', close_pair=close_pair, **kw)['weight']
-    (p1, w1), (p2, w2), (p3, w3) = cats
-    i2, i3 = np.nonzero(np.linalg.norm(p2[:, None] - p3[None], axis=-1) <= smax23)
-    d12 = np.linalg.norm(p1[:, None] - p2[None, i2], axis=-1)
-    d13 = np.linalg.norm(p1[:, None] - p3[None, i3], axis=-1)
-    ok = (d12 >= E12[0]) & (d12 < E12[-1]) & (d13 >= E12[0]) & (d13 < E12[-1])
-    want = np.sum(ok * (w1[:, None] * (w2[i2] * w3[i3])[None]))
+    (positions1, weights1), (positions2, weights2), (positions3, weights3) = cats
+    i2, i3 = np.nonzero(np.linalg.norm(positions2[:, None] - positions3[None], axis=-1) <= smax23)
+    distance12 = np.linalg.norm(positions1[:, None] - positions2[None, i2], axis=-1)
+    distance13 = np.linalg.norm(positions1[:, None] - positions3[None, i3], axis=-1)
+    ok = (distance12 >= E12[0]) & (distance12 < E12[-1]) & (distance13 >= E12[0]) & (distance13 < E12[-1])
+    want = np.sum(ok * (weights1[:, None] * (weights2[i2] * weights3[i3])[None]))
     assert want > 0
     assert np.isclose(np.sum(got), want, rtol=1e-12, atol=0)
 
@@ -528,8 +832,7 @@ def test_close_declines_a_mesh_too_narrow_for_the_leg_it_walks():
     walked = 'mattrs1' if getattr(cpulib, 'count3close_strategies', False) else 'mattrs2'
     kw[walked] = MeshAttrs(*particles, battrs=None, sattrs=narrow)
     with pytest.raises(ValueError, match='too narrow'):
-        count3close(*particles, backend='cpu', close_pair=(2, 3),
-                    sattrs23=narrow, **kw)
+        count3close(*particles, backend='cpu', close_pair=(2, 3), sattrs23=narrow, **kw)
 
 
 def test_close_mesh_type_does_not_change_the_result():
@@ -538,10 +841,10 @@ def test_close_mesh_type_does_not_change_the_result():
     _, angular, _ = _close_setup(angular_mesh=True)
     assert cartesian['mattrs2'].type == 'cartesian'
     assert angular['mattrs2'].type == 'angular'
-    a = count3close(*particles, backend='cpu', **cartesian)['weight']
-    b = count3close(*particles, backend='cpu', **angular)['weight']
-    assert np.any(a), 'the comparison must not be between two empty results'
-    assert np.allclose(a, b, rtol=1e-9, atol=0)
+    got_cartesian = count3close(*particles, backend='cpu', **cartesian)['weight']
+    got_angular = count3close(*particles, backend='cpu', **angular)['weight']
+    assert np.any(got_cartesian), 'the comparison must not be between two empty results'
+    assert np.allclose(got_cartesian, got_angular, rtol=1e-9, atol=0)
 
 
 @needs_cuda
@@ -559,15 +862,12 @@ def test_close_matches_cuda(case, angular_mesh):
     if case == 'third-axis':
         particles, kw, _ = _close_setup(n=60, e23=E23, angular_mesh=angular_mesh)
     elif case == 'poles':
-        particles, kw, _ = _close_setup(n=60, ells=([0, 2], [0, 2]),
-                                        angular_mesh=angular_mesh)
+        particles, kw, _ = _close_setup(n=60, ells=([0, 2], [0, 2]), angular_mesh=angular_mesh)
     elif case == 'angular3d':
         particles, kw, _ = _close_setup(n=60, angular_mesh=angular_mesh)
         sep = np.linspace(0., 180., 7)
         rng = np.random.default_rng(7)
-        kwargs['wattrs'] = WeightAttrs(
-            angular=dict(sep=[sep, sep, sep],
-                         weight=rng.uniform(0.5, 1.5, (sep.size,) * 3)))
+        kwargs['wattrs'] = WeightAttrs(angular=dict(sep=[sep, sep, sep], weight=rng.uniform(0.5, 1.5, (sep.size,) * 3)))
     else:
         particles, kw, _ = _close_setup(n=60, angular_mesh=angular_mesh)
     count3close(*particles, backend='compare', **kw, **kwargs)
@@ -581,7 +881,8 @@ def test_close_pair_choice_matches_cuda(close_pair):
     count3close(*particles, backend='compare', close_pair=close_pair, **kw)
 
 
-def test_count3_and_count3close_agree_on_every_coefficient():
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_count3_and_count3close_agree_on_every_coefficient(backend):
     """count3 is the factorized form of count3close, so the two must agree.
 
     The imaginary coefficients used to come out exactly negated: add_weight3
@@ -592,19 +893,14 @@ def test_count3_and_count3close_agree_on_every_coefficient():
     so this test checks the two entry points really are interchangeable now,
     and the imaginary assertion is the one that regresses.
     """
-    ells = ([0, 2], [0, 2])
+    ells = ([0, 1, 2, 3], [0, 2, 3])
     particles, kw, _ = _close_setup(n=40, ells=ells)
-    factorized = count3(*particles, backend='cpu',
-                        **{k: v for k, v in kw.items() if k != 'battrs23'})['weight']
-    close = count3close(*particles, backend='cpu', **kw)['weight']
+    factorized = count3(*particles, backend=backend, **{name: value for name, value in kw.items() if name != 'battrs23'})['weight']
+    close = count3close(*particles, backend=backend, **kw)['weight']
 
     slots, _ = proj_slots(*ells)
     checked_imag = 0
     for ell1, ell2, m, imag, slot in slots:
-        a, b = factorized[..., slot], close[..., slot]
-        scale = max(np.abs(a).max(), 1e-300)
-        assert np.allclose(a, b, rtol=1e-9, atol=1e-12 * scale)
-        if imag:
-            assert np.abs(a).max() > 0, 'a vanishing coefficient proves nothing'
-            checked_imag += 1
+        assert_matches(close[..., slot], factorized[..., slot])
+        checked_imag += imag
     assert checked_imag > 0, 'no imaginary coefficient was exercised'

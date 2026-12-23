@@ -317,6 +317,7 @@ def count3(*particles: Particles,
            battrs13: BinAttrs,
            wattrs: WeightAttrs=None,
            norm=None,
+           ells=None,
            **kwargs):
     """
     Perform factorized triplet counts using the native cucount library,
@@ -346,6 +347,9 @@ def count3(*particles: Particles,
     wattrs : WeightAttrs, optional
         Weight attributes. If ``None``, a default :class:`WeightAttrs`
         is used.
+    ells : list of tuples, optional
+        Multipoles :math:`(\\ell_1, \\ell_2, m)`, :math:`m \\geq 0`, of the Slepian basis to compute, among the products of the multipoles of
+        ``battrs12`` and ``battrs13``. If ``None``, all of them.
     **kwargs
         Optional arguments forwarded to :func:`cucount.numpy.count3`
         or :func:`cucount.jax.count3`.
@@ -356,6 +360,8 @@ def count3(*particles: Particles,
         Three-point counts in :mod:`lsstypes` format.
     """
     input_norm = norm
+    if ells is not None and any(m < 0 for ell1, ell2, m in ells):
+        raise ValueError('the lsstypes counts keep the real parts only: ells must have m >= 0')
 
     if wattrs is None:
         wattrs = WeightAttrs()
@@ -368,7 +374,7 @@ def count3(*particles: Particles,
 
     raw_counts = count3(
         *(particles + (particles[-1],) * (3 - len(particles))),
-        battrs12=battrs12, battrs13=battrs13, wattrs=wattrs, **kwargs)
+        battrs12=battrs12, battrs13=battrs13, wattrs=wattrs, ells=ells, **kwargs)
 
     norm, sum_weights1 = compute_norm3(*particles, wattrs=wattrs, return_sum_weights=True)
     if input_norm is not None:
@@ -376,7 +382,7 @@ def count3(*particles: Particles,
 
     result = {}
     for key, counts in raw_counts.items():
-        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles)
+        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles, ells=ells)
 
     return result
 

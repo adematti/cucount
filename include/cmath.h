@@ -532,8 +532,8 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 // ---------------------------------------------------------------------------
 // Triplet math: the local line-of-sight frame and the real spherical-harmonic
 // basis the factorized triplet counts project onto. Lifted from the
-// DEFINE_BUILD_LOS_FRAME and DEFINE_COMPUTE_SPHERICAL_HARMONICS macros so
-// both backends run one copy.
+// DEFINE_BUILD_LOS_FRAME macro so both backends run one
+// copy.
 // ---------------------------------------------------------------------------
 
 // Same values the CUDA count3close.h fixes; redefining them there with the
@@ -651,106 +651,6 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
     }
 }
 
-
-// cos(m phi) and sin(m phi) by repeated angle addition from (cos phi, sin phi).
-template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_trig_up_to_m(int mmax, Float c1, Float s1,
-                                                     Float cm[MMAX_SIZE],
-                                                     Float sm[MMAX_SIZE]) {
-    CUCOUNT_UNROLL
-    for (int m = 0; m < MMAX_SIZE; m++) { cm[m] = (Float)0.; sm[m] = (Float)0.; }
-
-    mmax = MIN(mmax, ELLMAX);
-
-    cm[0] = (Float)1.;
-    sm[0] = (Float)0.;
-    if (mmax <= 0) return;
-
-    cm[1] = c1;
-    sm[1] = s1;
-    if (mmax <= 1) return;
-
-    CUCOUNT_UNROLL
-    for (int m = 2; m < MMAX_SIZE; m++) {
-        if (m > mmax) break;
-        cm[m] = c1 * cm[m - 1] - s1 * sm[m - 1];
-        sm[m] = s1 * cm[m - 1] + c1 * sm[m - 1];
-    }
-}
-
-
-// Normalized associated Legendre functions Pbar_ell^m(mu), as closed forms up
-// to ell = 5 and by recursion up to ELLMAX = 7; the binding rejects anything
-// higher rather than letting it clamp silently.
-template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
-                                                       Float P[MMAX_SIZE][MMAX_SIZE]) {
-    ellmax = MIN(ellmax, ELLMAX);
-
-    Float x = clamp_unit(mu);
-    Float x2 = x * x;
-    Float s2 = MAX((Float)0., (Float)1. - x2);
-    Float s = sqrt(s2);
-
-    CUCOUNT_UNROLL
-    for (int ell = 0; ell < MMAX_SIZE; ell++) {
-        CUCOUNT_UNROLL
-        for (int m = 0; m < MMAX_SIZE; m++) P[ell][m] = (Float)0.;
-    }
-
-    P[0][0] = (Float)1.;
-    if (ellmax <= 0) return;
-
-    P[1][0] = x;
-    P[1][1] = -(Float)0.70710678118654752440 * s;
-    if (ellmax <= 1) return;
-
-    Float x3 = x2 * x;
-
-    P[2][0] = ((Float)0.5) * (((Float)3.) * x2 - (Float)1.);
-    P[2][1] = -(Float)1.22474487139158904910 * x * s;
-    P[2][2] =  (Float)0.61237243569579452455 * s2;
-    if (ellmax <= 2) return;
-
-    Float s3 = s2 * s;
-
-    P[3][0] =  ((Float)0.5) * (((Float)5.) * x3 - ((Float)3.) * x);
-    P[3][1] = -(Float)0.43301270189221932338 * ((((Float)5.) * x2) - (Float)1.) * s;
-    P[3][2] =  (Float)1.36930639376291527536 * x * s2;
-    P[3][3] = -(Float)0.55901699437494742410 * s3;
-    if (ellmax <= 3) return;
-
-    Float x4 = x2 * x2;
-    Float s4 = s2 * s2;
-
-    P[4][0] =  ((Float)0.125) * (((Float)35.) * x4 - ((Float)30.) * x2 + (Float)3.);
-    P[4][1] = -(Float)0.55901699437494742410 * x * ((((Float)7.) * x2) - (Float)3.) * s;
-    P[4][2] =  (Float)0.39528470752104741743 * ((((Float)7.) * x2) - (Float)1.) * s2;
-    P[4][3] = -(Float)1.47901994577490401064 * x * s3;
-    P[4][4] =  (Float)0.52291251658379721705 * s4;
-    if (ellmax <= 4) return;
-
-    Float x5 = x4 * x;
-    Float s5 = s4 * s;
-
-    P[5][0] =  ((Float)0.125) * (((Float)63.) * x5 - ((Float)70.) * x3 + ((Float)15.) * x);
-    P[5][1] = -(Float)0.34232659844072882091 * ((((Float)21.) * x4) - ((Float)14.) * x2 + (Float)1.) * s;
-    P[5][2] =  (Float)1.81142209327367982171 * x * ((((Float)3.) * x2) - (Float)1.) * s2;
-    P[5][3] = -(Float)0.36975498644372600266 * ((((Float)9.) * x2) - (Float)1.) * s3;
-    P[5][4] =  (Float)1.56873754975139165246 * x * s4;
-    P[5][5] = -(Float)0.49607837082461073572 * s5;
-    if (ellmax <= 5) return;
-
-    // ell > 5 by the recursions of the normalized functions, from the closed forms above
-    for (int ell = 6; ell <= ellmax; ell++) {
-        for (int m = 0; m <= ell - 2; m++) {
-            P[ell][m] = (((Float)(2 * ell - 1)) * x * P[ell - 1][m] - sqrt((Float)((ell - 1) * (ell - 1) - m * m)) * P[ell - 2][m])
-                        / sqrt((Float)(ell * ell - m * m));
-        }
-        P[ell][ell - 1] = sqrt((Float)(2 * ell - 1)) * x * P[ell - 1][ell - 1];
-        P[ell][ell] = -sqrt((Float)(2 * ell - 1) / (Float)(2 * ell)) * s * P[ell - 1][ell - 1];
-    }
-}
 }  // namespace pairmath
 }  // namespace cucount
 

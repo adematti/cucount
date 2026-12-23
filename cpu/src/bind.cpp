@@ -384,6 +384,7 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2,
                      const SelectionAttrs_py sattrs13_py,
                      const SelectionAttrs_py veto12_py,
                      const SelectionAttrs_py veto13_py,
+                     const std::vector<std::array<int, 3>>& ells, const bool symmetric,
                      const int nthreads, const bool return_timings) {
     Count3Args a;
     a.attrs.mattrs1 = mattrs1_py.data();
@@ -396,6 +397,8 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2,
     a.attrs.sattrs13 = sattrs13_py.data();
     a.attrs.veto12 = veto12_py.data();
     a.attrs.veto13 = veto13_py.data();
+    a.attrs.ells = ells;
+    a.attrs.symmetric = symmetric;
     a.p1 = particles1.data();
     a.p2 = particles2.data();
     a.p3 = particles3.data();
@@ -404,7 +407,7 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2,
     validate3(a.attrs.battrs12, a.attrs.battrs13, a.attrs.mattrs1, a.attrs.mattrs2, a.attrs.mattrs3);
 
     BinAttrs battrs23{};
-    Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, battrs23);
+    Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, battrs23, a.attrs.ells);
     const size_t csize = layout.nweights * layout.size;
     py::array_t<double> counts_py(csize);
     std::memset(counts_py.mutable_data(), 0, csize * sizeof(double));
@@ -543,10 +546,16 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           py::arg("sattrs13") = SelectionAttrs_py(),
           py::arg("veto12") = SelectionAttrs_py(),
           py::arg("veto13") = SelectionAttrs_py(),
+          py::arg("ells") = std::vector<std::array<int, 3>>{},
+          py::arg("symmetric") = false,
           py::arg("nthreads") = 1,
           py::arg("return_timings") = false,
           "Factorized triplet counts on the CPU, with the same signature and\n"
-          "output as cucountlib.cuda.count3; nthreads means CPU threads.");
+          "output as cucountlib.cuda.count3; nthreads means CPU threads.\n"
+          "ells lists the projections (ell1, ell2, m) to accumulate, as\n"
+          "count3close takes them. symmetric declares catalogues 2 and 3 the\n"
+          "same particles: with the same binning, selection and mesh on both\n"
+          "legs, the histograms of the leg (1, 3) then serve both.");
 
     m.def("count3close", &count3close_py,
           py::arg("particles1"), py::arg("particles2"), py::arg("particles3"),
