@@ -22,7 +22,7 @@ import pytest
 jax = pytest.importorskip('jax')
 jax.config.update('jax_enable_x64', True)
 
-from cucount.numpy import BinAttrs, MeshAttrs, Particles, count3, count3close, cpu_available  # noqa: E402
+from cucount.numpy import BinAttrs, MeshAttrs, Particles, count2, count3, count3close, cpu_available  # noqa: E402
 
 try:
     import cucount.jax as cj
@@ -127,3 +127,35 @@ def test_count3close_ffi_matches_numpy(case):
                    mattrs3=cj.MeshAttrs(*jparticles, battrs=battrs13))
         got = cj.count3close(*jparticles, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23, backend='cuda', **jkw)['weight']
     assert_matches(got, want, rtol=1e-8)
+
+
+def test_count2_ffi_keeps_its_settings_under_jit():
+    """Each call carries its own settings: two binnings traced into one jitted function, and a cached jitted
+    function run after a call with other settings, each count with their own edges (see test_cpu_jax.py)."""
+    cats = [box_catalog(seed, 2000) for seed in (61, 62)]
+    nparticles = [Particles(*cat) for cat in cats]
+    all_edges = [np.linspace(1., 100., 11), np.linspace(50., 150., 11)]
+    wants = []
+    for edges in all_edges:
+        battrs = BinAttrs(s=edges)
+        wants.append(count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight'])
+
+    with jax.default_device(GPUS[0]):
+        jparticles = [cj.Particles(*cat) for cat in cats]
+        settings = []
+        for edges in all_edges:
+            battrs = BinAttrs(s=edges)
+            settings.append((battrs, cj.MeshAttrs(*jparticles, battrs=battrs)))
+
+        def run(index):
+            battrs, mattrs = settings[index]
+            return cj.count2(*jparticles, battrs=battrs, mattrs=mattrs, backend='cuda')['weight']
+
+        both = jax.jit(lambda: (run(0), run(1)))()
+        first = jax.jit(lambda: run(0))
+        first()
+        run(1)
+        cached = first()
+    assert_matches(both[0], wants[0])
+    assert_matches(both[1], wants[1])
+    assert_matches(cached, wants[0])

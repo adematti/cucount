@@ -276,17 +276,12 @@ symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)
 def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs, wattrs: WeightAttrs = None,
                      sattrs: SelectionAttrs = None, spattrs: SplitAttrs = None, symmetric=False, backend=None):
     mode, ffi_module, suffix = _resolve_ffi_backend(backend)
-    if mode == 'cpu':
-        ffi_module.set_nthreads(get_cpu_nthreads())
-    mattrs._to_c()
-    ffi_module.set_count2_attrs(
-        mattrs._to_c(), battrs, wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs
-    )
-    for i, p in enumerate(particles):
-        ffi_module.set_index_value(i, **p.index_value._to_c())
+    # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
+    request, names, shape = ffi_module.count2_request(
+        mattrs._to_c(), battrs, [p.index_value._to_c() for p in particles], wattrs=wattrs._to_c(), sattrs=sattrs,
+        spattrs=spattrs, symmetric=symmetric, nthreads=get_cpu_nthreads() if mode == 'cpu' else 1)
 
     dtype = jnp.float64
-    names, shape = ffi_module.get_count2_layout()
     shape = tuple(shape)
     size = int(np.prod(shape, dtype=int))
 
@@ -299,7 +294,7 @@ def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs,
         call = jax.ffi.ffi_call('count2' + suffix, (res_type, buffer_type))
         args = sum(([p.positions, _stack_values(p.values, np=jnp)] for p in particles),
                    start=[])
-        counts = call(*args, symmetric=symmetric)[0]
+        counts = call(*args, request=request)[0]
         return {name: counts[iweight * size:(iweight + 1) * size].reshape(shape)
                 for iweight, name in enumerate(names)}
 
@@ -346,7 +341,7 @@ def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs,
         ([particle.positions, _stack_values(particle.values, np=jnp)] for particle in particles),
         start=[],
     )
-    counts = call(*args)[0]
+    counts = call(*args, request=request)[0]
 
     return {
         name: counts[iweight * size:(iweight + 1) * size].reshape(shape)
@@ -446,16 +441,15 @@ def _count3close_no_shard(
 ):
     assert len(particles) == 3
     mode, ffi_module, suffix = _resolve_ffi_backend(backend)
-    if mode == 'cpu':
-        ffi_module.set_nthreads(get_cpu_nthreads())
-
-    ffi_module.set_count3close_attrs(
+    # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
+    request, names, shape = ffi_module.count3_request(
         mattrs1._to_c(),
         mattrs2._to_c(),
         mattrs3._to_c(),
         battrs12,
         battrs13,
-        battrs23,
+        [p.index_value._to_c() for p in particles],
+        battrs23=battrs23,
         wattrs=wattrs._to_c(),
         sattrs12=sattrs12,
         sattrs13=sattrs13,
@@ -464,17 +458,12 @@ def _count3close_no_shard(
         veto13=veto13,
         veto23=veto23,
         close_pair=close_pair,
-        # nearer and ells are passed only when set, so that a build without them still runs the rest
-        **({'nearer': True} if nearer else {}),
-        **({'ells': ells} if ells is not None else {}),
+        nearer=nearer,
+        ells=[] if ells is None else ells,
+        nthreads=get_cpu_nthreads() if mode == 'cpu' else 1,
     )
 
-    for i, p in enumerate(particles):
-        ffi_module.set_count3close_index_value(i, **p.index_value._to_c())
-
     dtype = jnp.float64
-
-    names, shape = ffi_module.get_count3close_layout()
     shape = tuple(shape)
     size = int(np.prod(shape, dtype=int))
 
@@ -519,7 +508,7 @@ def _count3close_no_shard(
         ([particle.positions, _stack_values(particle.values, np=jnp)] for particle in particles),
         start=[],
     )
-    counts = call(*args)[0]
+    counts = call(*args, request=request)[0]
 
     return {
         name: counts[iweight * size:(iweight + 1) * size].reshape(shape)
@@ -676,31 +665,25 @@ def _count3_no_shard(
 ):
     assert len(particles) == 3
     mode, ffi_module, suffix = _resolve_ffi_backend(backend)
-    if mode == 'cpu':
-        ffi_module.set_nthreads(get_cpu_nthreads())
-
-    ffi_module.set_count3_attrs(
+    # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
+    request, names, shape = ffi_module.count3_request(
         mattrs1._to_c(),
         mattrs2._to_c(),
         mattrs3._to_c(),
         battrs12,
         battrs13,
+        [p.index_value._to_c() for p in particles],
         wattrs=wattrs._to_c(),
         sattrs12=sattrs12,
         sattrs13=sattrs13,
         veto12=veto12,
         veto13=veto13,
-        # ells and symmetric are passed only when set, so that a build without them still runs the rest
-        **({'ells': ells} if ells is not None else {}),
-        **({'symmetric': True} if symmetric else {}),
+        ells=[] if ells is None else ells,
+        symmetric=symmetric,
+        nthreads=get_cpu_nthreads() if mode == 'cpu' else 1,
     )
 
-    for i, p in enumerate(particles):
-        ffi_module.set_count3_index_value(i, **p.index_value._to_c())
-
     dtype = jnp.float64
-
-    names, shape = ffi_module.get_count3_layout()
     shape = tuple(shape)
     size = int(np.prod(shape, dtype=int))
 
@@ -735,7 +718,7 @@ def _count3_no_shard(
 
     # The CUDA count3 takes the list of primaries, the histograms of a batch of them and their products from the buffer
     if mode != "cpu":
-        bufsize += ffi_module.get_count3_scratch_size(particles[0].positions.shape[0])
+        bufsize += ffi_module.count3_scratch_size(request, particles[0].positions.shape[0])
 
     # The scratch buffer is device memory the CUDA handler carves its
     # allocations out of; the CPU handler allocates its own and ignores it.
@@ -746,7 +729,7 @@ def _count3_no_shard(
         ([particle.positions, _stack_values(particle.values, np=jnp)] for particle in particles),
         start=[],
     )
-    counts = call(*args)[0]
+    counts = call(*args, request=request)[0]
 
     return {
         name: counts[iweight * size:(iweight + 1) * size].reshape(shape)

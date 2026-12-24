@@ -10,6 +10,7 @@
 // pybind's foreign module_local loading (the jax frontend has always relied
 // on this to hand cucount-module attrs to ffi_cucount).
 
+#include <cstring>
 #include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -295,6 +296,8 @@ struct BinAttrs_py {
 
     BinAttrs data() {
         BinAttrs battrs;
+        // Zeroed first: padding and unused slots are then zeros, so equal attrs have equal bytes (ffi_request.h).
+        std::memset(&battrs, 0, sizeof(battrs));
         auto sizes = shape();
         battrs.ndim = ndim();
         battrs.size = size();
@@ -367,6 +370,7 @@ struct SelectionAttrs_py {
 
     SelectionAttrs data() const {
         SelectionAttrs sattrs;
+        std::memset(&sattrs, 0, sizeof(sattrs));
         sattrs.ndim = ndim();
 
         for (size_t i = 0; i < sattrs.ndim; i++) {
@@ -544,7 +548,8 @@ struct WeightAttrs_py {
     }
 
     WeightAttrs data() {
-        WeightAttrs wattrs = {0};
+        WeightAttrs wattrs;
+        std::memset(&wattrs, 0, sizeof(wattrs));
 
         for (size_t i = 0; i < MAX_NMESH; i++) {
             wattrs.spin[i] = i < spin.size() ? spin[i] : 0;
@@ -654,6 +659,7 @@ struct MeshAttrs_py {
     // Convert to plain C MeshAttrs. Missing entries are filled with sensible defaults.
     MeshAttrs data() const {
         MeshAttrs mattrs;
+        std::memset(&mattrs, 0, sizeof(mattrs));
         for (size_t axis = 0; axis < NDIM; axis++) {
             mattrs.meshsize[axis] = (axis < meshsize.size() ? meshsize[axis] : 1);
             mattrs.boxsize[axis] = (axis < boxsize.size() ? boxsize[axis] : 0.0);
@@ -726,6 +732,7 @@ struct SplitAttrs_py {
     // Convert to plain C SplitAttrs
     SplitAttrs data() const {
         SplitAttrs spattrs;
+        std::memset(&spattrs, 0, sizeof(spattrs));
         spattrs.mode = mode;
         spattrs.nsplits = nsplits;
         spattrs.size = size;

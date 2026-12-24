@@ -145,6 +145,64 @@ def test_count2_ffi_under_jit():
     close(got, want)
 
 
+def test_count2_ffi_keeps_its_settings_under_jit():
+    """Each call carries its own settings: two binnings traced into one jitted function, and a cached jitted
+    function run after a call with other settings, each count with their own edges.
+
+    The settings used to be staged in module globals at trace time and read at execution time, so both calls
+    of the jitted function counted with the edges staged last."""
+    pos1, w1 = catalog(31)
+    pos2, w2 = catalog(32)
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    all_edges = [SEDGES, SEDGES + 0.5 * SMAX]
+    wants = []
+    for edges in all_edges:
+        battrs = BinAttrs(s=edges)
+        wants.append(count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight'])
+
+    with on_cpu():
+        jparticles = (cj.Particles(pos1, w1), cj.Particles(pos2, w2))
+        settings = []
+        for edges in all_edges:
+            battrs = BinAttrs(s=edges)
+            settings.append((battrs, cj.MeshAttrs(*jparticles, battrs=battrs)))
+
+        def run(index):
+            battrs, mattrs = settings[index]
+            return cj.count2(*jparticles, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
+
+        both = jax.jit(lambda: (run(0), run(1)))()
+        first = jax.jit(lambda: run(0))
+        first()
+        run(1)
+        cached = first()
+    close(both[0], wants[0])
+    close(both[1], wants[1])
+    close(cached, wants[0])
+
+
+def test_count3close_ffi_keeps_its_settings_under_jit():
+    """As for count2: two count3close binnings traced into one jitted function each count with their own."""
+    cats = [sky_catalog(s, n=80) for s in (33, 34, 35)]
+    nparticles = [Particles(*c) for c in cats]
+    b12 = BinAttrs(s=np.linspace(10., 200., 4))
+    all_b13 = [BinAttrs(s=np.linspace(10., 400., 5)), BinAttrs(s=np.linspace(100., 500., 5))]
+    wants = []
+    for b13 in all_b13:
+        mkw = dict(mattrs1=MeshAttrs(*nparticles, battrs=b12), mattrs2=MeshAttrs(*nparticles, battrs=b12),
+                   mattrs3=MeshAttrs(*nparticles, battrs=b13))
+        wants.append(count3close(*nparticles, battrs12=b12, battrs13=b13, backend='cpu', **mkw)['weight'])
+
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        settings = [dict(battrs12=b12, battrs13=b13, mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
+                         mattrs2=cj.MeshAttrs(*jparticles, battrs=b12), mattrs3=cj.MeshAttrs(*jparticles, battrs=b13))
+                    for b13 in all_b13]
+        both = jax.jit(lambda: tuple(cj.count3close(*jparticles, backend='cpu', **kw)['weight'] for kw in settings))()
+    close(both[0], wants[0])
+    close(both[1], wants[1])
+
+
 def test_count2_ffi_with_selection_and_weights():
     """The staged attrs must survive the trip: selection, and a negative weight."""
     pos1, w1 = sky_catalog(5, n=300)
@@ -297,8 +355,9 @@ def test_cpu_nthreads_default_and_override(monkeypatch):
     never called set_cpu_nthreads ran single-threaded without a word.
     """
     staged = []
-    real = cj.ffi_cpulib.set_nthreads
-    monkeypatch.setattr(cj.ffi_cpulib, 'set_nthreads', lambda n: (staged.append(n), real(n)))
+    real = cj.ffi_cpulib.count2_request
+    monkeypatch.setattr(cj.ffi_cpulib, 'count2_request',
+                        lambda *args, **kwargs: (staged.append(kwargs['nthreads']), real(*args, **kwargs))[1])
     pos, w = catalog(23, n=100)
     battrs = BinAttrs(s=SEDGES)
     ndevices = len(jax.local_devices(backend='cpu'))
