@@ -17,18 +17,26 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
 endif()
 enable_language(CUDA)
 
-set(CUCOUNT_CUDA_SOURCES
+# Everything but the bindings, compiled once and linked into both modules
+# (cucountlib.cuda and cucountlib.ffi_cuda), as cpu/ does with its kernels.
+# Objects are linked, not shared, so each module still gets its own copy of
+# the module-local state (global_log_level in ../src/logger.cpp).
+# No relocatable device code: each kernel and __constant__ variable is used
+# only in the file that defines it, so there is nothing to device-link.
+add_library(cucount_cuda_kernels OBJECT
     src/common.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp
     src/mesh.cu
     src/count2.cu
     src/count3close.cu
     src/count3.cu)
+target_include_directories(cucount_cuda_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+# As pybind11_add_module sets for the modules the objects end up in
+set_target_properties(cucount_cuda_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON
+                      CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
-pybind11_add_module(cucount_cuda src/bind.cu ${CUCOUNT_CUDA_SOURCES})
-target_include_directories(cucount_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-set_target_properties(cucount_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-target_link_libraries(cucount_cuda PRIVATE pybind11::module)
+pybind11_add_module(cucount_cuda src/bind.cu)
+target_link_libraries(cucount_cuda PRIVATE cucount_cuda_kernels)
 set_target_properties(cucount_cuda PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
 set_target_properties(cucount_cuda PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)
 set_target_properties(cucount_cuda PROPERTIES OUTPUT_NAME cuda)
@@ -60,11 +68,9 @@ endif()
 
 if(BUILD_FFI_CUCOUNT)
     message(STATUS "Compilation of the JAX FFI module")
-    pybind11_add_module(cucount_ffi_cuda src/ffi_bind.cu ${CUCOUNT_CUDA_SOURCES})
-    target_include_directories(cucount_ffi_cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    pybind11_add_module(cucount_ffi_cuda src/ffi_bind.cu)
     target_include_directories(cucount_ffi_cuda PUBLIC ${XLA_DIR})
-    set_target_properties(cucount_ffi_cuda PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-    target_link_libraries(cucount_ffi_cuda PRIVATE pybind11::module)
+    target_link_libraries(cucount_ffi_cuda PRIVATE cucount_cuda_kernels)
     set_target_properties(cucount_ffi_cuda PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
     set_target_properties(cucount_ffi_cuda PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)
     set_target_properties(cucount_ffi_cuda PROPERTIES OUTPUT_NAME ffi_cuda)

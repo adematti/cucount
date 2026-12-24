@@ -17,7 +17,7 @@ using cucount::pairmath::clamp_unit;
 using cucount::pairmath::pair_bitwise_weight;
 
 
-__device__ __constant__ SplitAttrs device_spattrs;
+static __device__ __constant__ SplitAttrs device_spattrs;
 static __device__ __constant__ Count2PoleLayout device_layout;
 
 
