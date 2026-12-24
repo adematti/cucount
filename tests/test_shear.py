@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 
 dirname = Path(__file__).parent
@@ -114,7 +115,7 @@ def test(backend='numpy', write=False):
 
 def test_treecorr():
     from cucount.numpy import BinAttrs, WeightAttrs, Particles, count2
-    import treecorr
+    treecorr = pytest.importorskip('treecorr')
 
     def get_cartesian(ra, dec):
         """Convert RA/Dec to unit sphere Cartesian coordinates"""
