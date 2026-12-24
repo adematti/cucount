@@ -69,6 +69,13 @@ struct Count3CloseKept {
     std::vector<int64_t> index, bin, angular;
 };
 
+// The third legs from one close partner, at position and sposition, to the
+// candidates 0, ..., ncandidates - 1 whose positions and positions on the
+// sphere are ends[0..2] and ends[3..5] (SoA): those leg keeps, in kept;
+// returns how many (count3close.cpp).
+size_t count3close_third_legs(const Count3CloseThirdLeg& leg, const double* position, const double* sposition,
+                              const double* const* ends, size_t ncandidates, Count3CloseKept& kept);
+
 // Close triplet counts: every (1, 2, 3) triplet is formed and binned, with an
 // optional (2, 3) axis, so unlike Count3 there is no factorization. This is
 // where the 3-dimensional angular upweight applies, indexed by the three

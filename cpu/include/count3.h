@@ -61,6 +61,12 @@ struct Count3Scratch {
     std::vector<double> sums;
 };
 
+// Adds the secondaries of one leg to a primary's histogram row (count3.cpp):
+// their weights, times weight1, in their separation bins, or with multipoles
+// their projections onto the harmonics of the primary's local frame.
+void count3_fill_row(const Count3Leg& leg, const double* position1, const double (*local_frame)[3],
+                     double weight1, double* row, Count3Scratch& scratch);
+
 // What both triplet entry points need. One struct for the two, because
 // count3 is count3close without a (2, 3) axis: it simply leaves the (2, 3)
 // members of Count3Attrs default.
