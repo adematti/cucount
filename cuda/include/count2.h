@@ -7,6 +7,7 @@
 #include <sm_20_atomic_functions.h>
 #include "common.h"
 #include "cmath.h"
+#include "mesh_math.h"
 #include "layout.h"
 #include "args.h"
 
@@ -24,68 +25,16 @@ __global__ void reduce_add_kernel(
     size_t csize);
 
 
-// Device helpers of the count2, count3 and count3close kernels: periodic
-// wrapping, pair selection, binning, and the walk over the mesh cells within
-// reach of a particle. They are defined in this header so that each kernel
-// file inlines its own copy: a call into another file would need relocatable
-// device code, which cannot be inlined.
-
-__device__ inline int wrap_periodic_int(int idx, int meshsize)
-{
-    int r = idx % meshsize;
-    return (r < 0) ? r + meshsize : r;
-}
-
-__device__ inline FLOAT wrap_periodic_float(FLOAT dxyz, FLOAT boxsize)
-{
-    FLOAT half = (FLOAT)0.5 * boxsize;
-    FLOAT x = dxyz + half;
-    x = fmod(x, boxsize);
-    if (x < 0) x += boxsize;
-    return x - half;
-}
-
-__device__ inline void difference(
-    FLOAT *diff,
-    const FLOAT *position1,
-    const FLOAT *position2,
-    const MeshAttrs &mattrs)
-{
-    #pragma unroll
-    for (int axis = 0; axis < NDIM; axis++) {
-        diff[axis] = position1[axis] - position2[axis];
-        if (mattrs.periodic) {
-            diff[axis] = wrap_periodic_float(diff[axis], mattrs.boxsize[axis]);
-        }
-    }
-}
-
-__device__ inline bool is_selected_pair(
-    const FLOAT *sposition1,
-    const FLOAT *sposition2,
-    const FLOAT *position1,
-    const FLOAT *position2,
-    const SelectionAttrs &sattrs,
-    const MeshAttrs &mattrs)
-{
-    bool selected = true;
-    for (size_t i = 0; i < sattrs.ndim; i++) {
-        int var = sattrs.var[i];
-        if (var == VAR_THETA) {
-            FLOAT costheta = cucount::pairmath::dot3(sposition1, sposition2);
-            selected &= (costheta >= sattrs.smin[i]) &&
-                        (costheta <= sattrs.smax[i]);
-        }
-        if (var == VAR_S) {
-            FLOAT diff[NDIM];
-            difference(diff, position2, position1, mattrs);
-            const FLOAT s2 = cucount::pairmath::dot3(diff, diff);
-            selected &= (s2 >= sattrs.smin[i] * sattrs.smin[i]) &&
-                        (s2 <= sattrs.smax[i] * sattrs.smax[i]);
-        }
-    }
-    return selected;
-}
+// Device helpers of the count2, count3 and count3close kernels: binning and
+// the walk over the mesh cells within reach of a particle. They are defined in
+// this header so that each kernel file inlines its own copy: a call into
+// another file would need relocatable device code, which cannot be inlined.
+// The cell windows and pair geometry are those of the CPU backend too.
+using cucount::meshmath::wrap_periodic_int;
+using cucount::meshmath::difference;
+using cucount::meshmath::is_selected_pair;
+using cucount::meshmath::set_angular_bounds;
+using cucount::meshmath::set_cartesian_bounds;
 
 __device__ inline int get_bin_index(
     const BinAttrs *battrs,
@@ -98,85 +47,6 @@ __device__ inline int get_bin_index(
         (int)battrs->shape[idim],
         battrs->bin[idim],
         true);
-}
-
-
-__device__ inline void set_angular_bounds(
-    const FLOAT *sposition,
-    const MeshAttrs &mattrs,
-    int *bounds)
-{
-    FLOAT cth = sposition[2];
-    FLOAT phi = atan2(sposition[1], sposition[0]);
-    if (phi < 0) phi += 2 * M_PI;
-
-    int icth = (cth >= 1)
-        ? ((int)mattrs.meshsize[0] - 1)
-        : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
-    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);
-
-    FLOAT theta  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 0.5)) / mattrs.meshsize[0]);
-    FLOAT th_hi  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 0.0)) / mattrs.meshsize[0]);
-    FLOAT th_lo  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 1.0)) / mattrs.meshsize[0]);
-    FLOAT phi_hi = 2 * M_PI * ((FLOAT)(iphi + 1.0) / mattrs.meshsize[1]);
-    FLOAT phi_lo = 2 * M_PI * ((FLOAT)(iphi + 0.0) / mattrs.meshsize[1]);
-    FLOAT smax   = acos(mattrs.smax);
-
-    FLOAT cth_max, cth_min;
-
-    if (th_hi > M_PI - smax) {
-        cth_min = -1;
-        // The window may also wrap the north pole: cos(th_lo - smax) is even in
-        // its argument and would describe a spurious southern cap instead.
-        cth_max = (th_lo < smax) ? (FLOAT)1. : cos(th_lo - smax);
-        bounds[2] = 0;
-        bounds[3] = (int)mattrs.meshsize[1] - 1;
-    }
-    else if (th_lo < smax) {
-        cth_min = (th_hi + smax > M_PI) ? (FLOAT)-1. : cos(th_hi + smax);
-        cth_max = 1;
-        bounds[2] = 0;
-        bounds[3] = (int)mattrs.meshsize[1] - 1;
-    }
-    else {
-        FLOAT dphi;
-        FLOAT calpha = cos(smax);
-        cth_min = cos(th_hi + smax);
-        cth_max = cos(th_lo - smax);
-
-        if (theta < 0.5 * M_PI) {
-            FLOAT cth_lo = cos(th_lo);
-            dphi = acos(sqrt((calpha * calpha - cth_lo * cth_lo) /
-                             (1 - cth_lo * cth_lo)));
-        }
-        else {
-            FLOAT cth_hi2 = cos(th_hi);
-            dphi = acos(sqrt((calpha * calpha - cth_hi2 * cth_hi2) /
-                             (1 - cth_hi2 * cth_hi2)));
-        }
-
-        if (dphi < M_PI) {
-            FLOAT phi_min = phi_lo - dphi;
-            FLOAT phi_max = phi_hi + dphi;
-            bounds[2] = (int)floor(0.5 * phi_min / M_PI * mattrs.meshsize[1]);
-            bounds[3] = (int)floor(0.5 * phi_max / M_PI * mattrs.meshsize[1]);
-        }
-        else {
-            bounds[2] = 0;
-            bounds[3] = (int)mattrs.meshsize[1] - 1;
-        }
-    }
-
-    cth_min = MAX(cth_min, mattrs.boxcenter[0] - mattrs.boxsize[0] / 2.);
-    cth_max = MIN(cth_max, mattrs.boxcenter[0] + mattrs.boxsize[0] / 2.);
-
-    bounds[0] = (int)(0.5 * (1 + cth_min) * mattrs.meshsize[0]);
-    bounds[1] = (int)(0.5 * (1 + cth_max) * mattrs.meshsize[0]);
-
-    if (bounds[0] < 0) bounds[0] = 0;
-    if (bounds[1] >= (int)mattrs.meshsize[0]) {
-        bounds[1] = (int)mattrs.meshsize[0] - 1;
-    }
 }
 
 
@@ -213,37 +83,6 @@ __device__ inline void for_each_candidate_angular(
                     &(values[target_mesh.index_value.size * j])
                 );
             }
-        }
-    }
-}
-
-
-__device__ inline void set_cartesian_bounds(
-    const FLOAT *position,
-    const MeshAttrs &mattrs,
-    int *bounds)
-{
-    for (int axis = 0; axis < NDIM; axis++) {
-        int meshsize = (int)mattrs.meshsize[axis];
-        FLOAT offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
-        int index = (int)floor(
-            (position[axis] - offset) * meshsize / mattrs.boxsize[axis]);
-        // Clamped on a non-periodic mesh: wrapping puts the window of a
-        // particle outside this mesh's box on the far side (as CPU mesh.h).
-        if (mattrs.periodic) index = wrap_periodic_int(index, meshsize);
-        else index = MIN(MAX(index, 0), meshsize - 1);
-        int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);
-
-        bounds[2 * axis]     = index - delta;
-        bounds[2 * axis + 1] = index + delta;
-
-        if (mattrs.periodic == 0) {
-            bounds[2 * axis]     = MAX(bounds[2 * axis], 0);
-            bounds[2 * axis + 1] = MIN(bounds[2 * axis + 1], meshsize - 1);
-        }
-        else if (2 * delta + 1 >= meshsize) {
-            bounds[2 * axis]     = 0;
-            bounds[2 * axis + 1] = meshsize - 1;
         }
     }
 }

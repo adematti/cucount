@@ -380,11 +380,11 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
             for (size_t irun1 = m1.start[c1]; irun1 < m1.start[c1 + 1]; ++irun1) {
                 const auto& run1 = m1.runs[irun1];
                 for (int jx = rx.begin; jx <= rx.end; ++jx) {
-                    const int wx = rx.wrap ? wrap_index(jx, nx) : jx;
+                    const int wx = rx.wrap ? wrap_periodic_int(jx, nx) : jx;
                     for (int jy = ry.begin; jy <= ry.end; ++jy) {
-                        const int wy = ry.wrap ? wrap_index(jy, ny) : jy;
+                        const int wy = ry.wrap ? wrap_periodic_int(jy, ny) : jy;
                         for (int jz = rz.begin; jz <= rz.end; ++jz) {
-                            const int wz = rz.wrap ? wrap_index(jz, nz) : jz;
+                            const int wz = rz.wrap ? wrap_periodic_int(jz, nz) : jz;
                             const size_t c2 =
                                 (static_cast<size_t>(wx) * ny + wy) * nz + wz;
                             // Pairs of cells visited from one side only, and

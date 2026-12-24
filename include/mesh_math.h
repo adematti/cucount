@@ -1,0 +1,236 @@
+// Cell indices, candidate windows and pair geometry of the cell meshes, shared
+// by the CUDA kernels and the CPU scalar paths, so that both bucket particles
+// into the same cells and visit the same candidates. The walks over the cells
+// stay with each backend, as the two meshes are laid out differently.
+//
+// Written with double and the ternaries of common.h's MIN and MAX rather than
+// the FLOAT, MIN and MAX macros themselves, which cmath.h undefines on the CPU
+// side (the compiler turns these ternaries into integer min / max instructions).
+#ifndef _CUCOUNT_MESH_MATH_
+#define _CUCOUNT_MESH_MATH_
+
+#include "cmath.h"
+
+namespace cucount {
+namespace meshmath {
+
+
+CUCOUNT_HOST_DEVICE inline int wrap_periodic_int(int idx, int meshsize) {
+    int r = idx % meshsize;
+    return (r < 0) ? r + meshsize : r;
+}
+
+
+// A cartesian cell index along one axis: wrapped on a periodic mesh, clamped
+// to the edge cells otherwise. A position outside the box is routine there:
+// the default meshes of a triplet count are built from one catalogue each and
+// walked from the particles of another, and wrapping would put its window on
+// the far side of the box, dropping its neighbours. Clamping only brings cells
+// closer together, so every neighbour within smax stays inside the window.
+CUCOUNT_HOST_DEVICE inline int mesh_axis_index(int idx, int meshsize, bool periodic) {
+    if (periodic) return wrap_periodic_int(idx, meshsize);
+    int lower = (idx > 0) ? idx : 0;
+    return (lower < meshsize - 1) ? lower : meshsize - 1;
+}
+
+
+// The separation along one axis, brought back to the nearest image.
+CUCOUNT_HOST_DEVICE inline double wrap_periodic_float(double dxyz, double boxsize) {
+    double half = 0.5 * boxsize;
+    double x = dxyz + half;
+    x = fmod(x, boxsize);
+    if (x < 0) x += boxsize;
+    return x - half;
+}
+
+
+CUCOUNT_HOST_DEVICE inline double wrap_angle(double phi) {
+    phi = fmod(phi, 2 * M_PI);
+    if (phi < 0) phi += 2 * M_PI;
+    return phi;
+}
+
+
+CUCOUNT_HOST_DEVICE inline size_t cartesian_cell_index(const MeshAttrs &mattrs, const double *position) {
+    size_t index = 0;
+    for (size_t axis = 0; axis < NDIM; axis++) {
+        index *= mattrs.meshsize[axis];
+        double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
+        int index_axis = (int)floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
+        index += mesh_axis_index(index_axis, (int)mattrs.meshsize[axis], mattrs.periodic);
+    }
+    return index;
+}
+
+
+// The cell of (cos theta, phi) on an angular mesh, meshsize[0] cells in
+// cos theta by meshsize[1] in phi.
+CUCOUNT_HOST_DEVICE inline size_t angular_cell_index(const MeshAttrs &mattrs, double cth, double phi) {
+    int icth = (cth == 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
+    int iphi = (int)(0.5 * wrap_angle(phi) / M_PI * mattrs.meshsize[1]);
+    return iphi + icth * mattrs.meshsize[1];
+}
+
+
+// The cell of a particle; on an angular mesh, the origin goes to the pole.
+CUCOUNT_HOST_DEVICE inline size_t cell_index(const MeshAttrs &mattrs, const double *position) {
+    if (mattrs.type != MESH_ANGULAR) return cartesian_cell_index(mattrs, position);
+    double r = sqrt(pairmath::dot3(position, position));
+    double cth, phi;
+    if (r == 0) {
+        cth = 1.;
+        phi = 0.;
+    }
+    else {
+        double x_norm = position[0] / r, y_norm = position[1] / r;
+        cth = position[2] / r;
+        if (x_norm == 0 && y_norm == 0) {
+            phi = 0.;
+        }
+        else {
+            phi = atan2(y_norm, x_norm);
+            if (phi < 0) phi += 2 * M_PI;
+        }
+    }
+    return angular_cell_index(mattrs, cth, phi);
+}
+
+
+// The cells (bounds[2 * axis], bounds[2 * axis + 1], inclusive, before any
+// periodic wrapping) that can hold a neighbour within smax of position.
+CUCOUNT_HOST_DEVICE inline void set_cartesian_bounds(const double *position, const MeshAttrs &mattrs, int *bounds) {
+    for (int axis = 0; axis < NDIM; axis++) {
+        int meshsize = (int)mattrs.meshsize[axis];
+        double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
+        int index = (int)floor((position[axis] - offset) * meshsize / mattrs.boxsize[axis]);
+        index = mesh_axis_index(index, meshsize, mattrs.periodic);
+        int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);
+
+        bounds[2 * axis] = index - delta;
+        bounds[2 * axis + 1] = index + delta;
+
+        if (!mattrs.periodic) {
+            bounds[2 * axis] = (bounds[2 * axis] > 0) ? bounds[2 * axis] : 0;
+            bounds[2 * axis + 1] = (bounds[2 * axis + 1] < meshsize - 1) ? bounds[2 * axis + 1] : meshsize - 1;
+        }
+        else if (2 * delta + 1 >= meshsize) {
+            bounds[2 * axis] = 0;
+            bounds[2 * axis + 1] = meshsize - 1;
+        }
+    }
+}
+
+
+// The (cos theta, phi) cells that can hold a neighbour within smax of the unit
+// vector sposition: bounds[0..1] in cos theta, bounds[2..3] in phi (before
+// wrapping). On an angular mesh, smax is cos(theta_max).
+CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, const MeshAttrs &mattrs, int *bounds) {
+    double cth = sposition[2];
+    double phi = atan2(sposition[1], sposition[0]);
+    if (phi < 0) phi += 2 * M_PI;
+
+    int icth = (cth >= 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
+    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);
+
+    double theta = acos(-1.0 + 2.0 * ((double)(icth + 0.5)) / mattrs.meshsize[0]);
+    double th_hi = acos(-1.0 + 2.0 * ((double)(icth + 0.0)) / mattrs.meshsize[0]);
+    double th_lo = acos(-1.0 + 2.0 * ((double)(icth + 1.0)) / mattrs.meshsize[0]);
+    double phi_hi = 2 * M_PI * ((double)(iphi + 1.0) / mattrs.meshsize[1]);
+    double phi_lo = 2 * M_PI * ((double)(iphi + 0.0) / mattrs.meshsize[1]);
+    double smax = acos(mattrs.smax);
+
+    double cth_max, cth_min;
+
+    if (th_hi > M_PI - smax) {
+        cth_min = -1;
+        // The window may also wrap the north pole: cos(th_lo - smax) is even in
+        // its argument and would describe a spurious southern cap instead.
+        cth_max = (th_lo < smax) ? 1. : cos(th_lo - smax);
+        bounds[2] = 0;
+        bounds[3] = (int)mattrs.meshsize[1] - 1;
+    }
+    else if (th_lo < smax) {
+        cth_min = (th_hi + smax > M_PI) ? -1. : cos(th_hi + smax);
+        cth_max = 1;
+        bounds[2] = 0;
+        bounds[3] = (int)mattrs.meshsize[1] - 1;
+    }
+    else {
+        double dphi;
+        double calpha = cos(smax);
+        cth_min = cos(th_hi + smax);
+        cth_max = cos(th_lo - smax);
+
+        if (theta < 0.5 * M_PI) {
+            double cth_lo = cos(th_lo);
+            dphi = acos(sqrt((calpha * calpha - cth_lo * cth_lo) / (1 - cth_lo * cth_lo)));
+        }
+        else {
+            double cth_hi = cos(th_hi);
+            dphi = acos(sqrt((calpha * calpha - cth_hi * cth_hi) / (1 - cth_hi * cth_hi)));
+        }
+
+        if (dphi < M_PI) {
+            double phi_min = phi_lo - dphi;
+            double phi_max = phi_hi + dphi;
+            bounds[2] = (int)floor(0.5 * phi_min / M_PI * mattrs.meshsize[1]);
+            bounds[3] = (int)floor(0.5 * phi_max / M_PI * mattrs.meshsize[1]);
+        }
+        else {
+            bounds[2] = 0;
+            bounds[3] = (int)mattrs.meshsize[1] - 1;
+        }
+    }
+
+    double cth_box_min = mattrs.boxcenter[0] - mattrs.boxsize[0] / 2.;
+    double cth_box_max = mattrs.boxcenter[0] + mattrs.boxsize[0] / 2.;
+    cth_min = (cth_min > cth_box_min) ? cth_min : cth_box_min;
+    cth_max = (cth_max < cth_box_max) ? cth_max : cth_box_max;
+
+    bounds[0] = (int)(0.5 * (1 + cth_min) * mattrs.meshsize[0]);
+    bounds[1] = (int)(0.5 * (1 + cth_max) * mattrs.meshsize[0]);
+
+    if (bounds[0] < 0) bounds[0] = 0;
+    if (bounds[1] >= (int)mattrs.meshsize[0]) bounds[1] = (int)mattrs.meshsize[0] - 1;
+}
+
+
+// position1 - position2, each axis brought back to the nearest image on a
+// periodic mesh.
+CUCOUNT_HOST_DEVICE inline void difference(double *diff, const double *position1, const double *position2,
+                                           const MeshAttrs &mattrs) {
+    CUCOUNT_UNROLL
+    for (int axis = 0; axis < NDIM; axis++) {
+        diff[axis] = position1[axis] - position2[axis];
+        if (mattrs.periodic) diff[axis] = wrap_periodic_float(diff[axis], mattrs.boxsize[axis]);
+    }
+}
+
+
+// Whether a pair passes every cut of sattrs: theta cuts on cos(theta) of the
+// unit vectors, s cuts on the squared separation.
+CUCOUNT_HOST_DEVICE inline bool is_selected_pair(const double *sposition1, const double *sposition2,
+                                                 const double *position1, const double *position2,
+                                                 const SelectionAttrs &sattrs, const MeshAttrs &mattrs) {
+    bool selected = true;
+    for (size_t i = 0; i < sattrs.ndim; i++) {
+        int var = sattrs.var[i];
+        if (var == VAR_THETA) {
+            double costheta = pairmath::dot3(sposition1, sposition2);
+            selected &= (costheta >= sattrs.smin[i]) && (costheta <= sattrs.smax[i]);
+        }
+        if (var == VAR_S) {
+            double diff[NDIM];
+            difference(diff, position2, position1, mattrs);
+            const double s2 = pairmath::dot3(diff, diff);
+            selected &= (s2 >= sattrs.smin[i] * sattrs.smin[i]) && (s2 <= sattrs.smax[i] * sattrs.smax[i]);
+        }
+    }
+    return selected;
+}
+
+
+}  // namespace meshmath
+}  // namespace cucount
+
+#endif  // _CUCOUNT_MESH_MATH_

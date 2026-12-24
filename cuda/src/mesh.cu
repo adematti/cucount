@@ -5,96 +5,7 @@
 //#include <thrust/device_ptr.h>
 //#include <thrust/scan.h>
 #include "common.h"
-
-
-// Function to calculate the Cartesian distance
-__device__ FLOAT cartesian_distance(const FLOAT *position) {
-    FLOAT rr = 0.0;
-    for (size_t i = 0; i < NDIM; i++) rr += position[i] * position[i];
-    return sqrt(rr); // Added sqrt to compute actual distance
-}
-
-// Function to convert Cartesian coordinates to spherical coordinates
-__device__ void cartesian_to_sphere(const FLOAT *position, FLOAT *r, FLOAT *cth, FLOAT *phi) {
-    *r = cartesian_distance(position);
-
-    if (*r == 0) {
-        *cth = 1.0;
-        *phi = 0.0;
-    } else {
-        FLOAT x_norm = position[0] / *r;
-        FLOAT y_norm = position[1] / *r;
-        FLOAT z_norm = position[2] / *r;
-
-        *cth = z_norm;
-        if (x_norm == 0 && y_norm == 0) {
-            *phi = 0.0;
-        } else {
-            *phi = atan2(y_norm, x_norm);
-            if (*phi < 0) {
-                *phi += 2 * M_PI;
-            }
-        }
-    }
-}
-
-
-__device__ FLOAT wrap_angle(FLOAT phi) {
-    // Wrap phi into the range [0, 2 * M_PI]
-    phi = fmod(phi, 2 * M_PI); // Use modulo to handle wrapping
-    if (phi < 0) {
-        phi += 2 * M_PI; // Ensure phi is positive
-    }
-    return phi;
-}
-
-
-__device__ size_t angular_to_cell_index(const MeshAttrs mattrs, const FLOAT cth, const FLOAT phi) {
-    // Returns the pixel index for coordinates cth (cos(theta)) and phi (azimuthal angle)
-
-    // Compute pixel indices
-    int icth = (cth == 1) ? (mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
-    int iphi = (int)(0.5 * wrap_angle(phi) / M_PI * mattrs.meshsize[1]);
-
-    // Return combined pixel index
-    return iphi + icth * mattrs.meshsize[1];
-}
-
-
-__device__ inline int wrap_periodic_int(int idx, int meshsize) {
-    int r = idx % meshsize;
-    return (r < 0) ? r + meshsize : r;
-}
-
-
-__device__ size_t cartesian_to_cell_index(const MeshAttrs mattrs, const FLOAT* position) {
-    size_t index = 0;
-    for (size_t axis = 0; axis < NDIM; axis++) {
-        index *= mattrs.meshsize[axis];
-        FLOAT offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
-        int index_axis = (int) floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
-        // Wrapped on a periodic mesh, clamped to the edge cells otherwise (as CPU mesh.h).
-        if (mattrs.periodic) index_axis = wrap_periodic_int(index_axis, (int) mattrs.meshsize[axis]);
-        else index_axis = MIN(MAX(index_axis, 0), (int) mattrs.meshsize[axis] - 1);
-        index += index_axis;
-    }
-    return index;
-}
-
-
-__device__ size_t _get_cell_index(const MeshAttrs mattrs, const FLOAT *position) {
-    size_t index;
-    if (mattrs.type == MESH_ANGULAR) {
-        FLOAT cth, phi, r;
-        cartesian_to_sphere(position, &r, &cth, &phi);
-        index = angular_to_cell_index(mattrs, cth, phi);
-    }
-    else {
-        index = cartesian_to_cell_index(mattrs, position);
-    }
-    return index;
-}
-
+#include "mesh_math.h"
 
 
 __device__ inline size_t my_atomicAddSizet(size_t* address, size_t val) {
@@ -112,7 +23,7 @@ __global__ void count_particles_kernel(const MeshAttrs mattrs, const Particles p
     for (size_t i = gid; i < particles.size; i += stride) {
         if ((index_value.size_individual_weight) && (particles.values[i * index_value.size + index_value.start_individual_weight] == 0.)) continue;
         const FLOAT *position = &(particles.positions[NDIM * i]);
-        index[i] = _get_cell_index(mattrs, position);
+        index[i] = cucount::meshmath::cell_index(mattrs, position);
         my_atomicAddSizet(&(mesh.nparticles[index[i]]), 1);
     }
 }
@@ -130,7 +41,7 @@ __global__ void fill_particles_kernel(const Particles particles, const size_t *i
         const FLOAT* position = &(particles.positions[NDIM * i]);
         const FLOAT *value = &(particles.values[index_value.size * i]);
         FLOAT sposition[NDIM];
-        FLOAT r = cartesian_distance(position);
+        FLOAT r = sqrt(cucount::pairmath::dot3(position, position));
         for (size_t axis = 0; axis < NDIM; axis++) sposition[axis] = position[axis] / r;
 
         size_t idx = index[i];
