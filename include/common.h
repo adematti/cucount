@@ -1,29 +1,34 @@
+#ifndef _CUCOUNT_COMMON_
+#define _CUCOUNT_COMMON_
+
 #include <stdlib.h>
-// CUCOUNT_NO_CUDA: CUDA-free consumers (the cucount_attrs extension, the
-// logger) use only the type definitions and declarations below; the CUDA
-// helper macros are harmless as long as they are never expanded there.
+// CUCOUNT_NO_CUDA: CUDA-free consumers (the CPU backend, the cucount_attrs
+// extension, the logger) use only the type definitions and declarations
+// below; the CUDA helper macros are harmless as long as they are never
+// expanded there.
 #ifndef CUCOUNT_NO_CUDA
 #include <cuda.h>
 #endif
 
-// Convenience macros live OUTSIDE the include guard: cmath.h undefines
-// them at its end for CUDA-free SIMD translation units, and a later include
-// of this header must restore them (identical redefinition is well-formed).
-#define FLOAT double
-#define INT long
-#define POPCOUNT __popcll
-#define MAX(a, b) (((a) > (b)) ? (a) : (b))  // maximum of two numbers
-#define MIN(a, b) (((a) < (b)) ? (a) : (b))  // minimum of two numbers
-#define CLIP(x, low, high)  (((x) > (high)) ? (high) : (((x) < (low)) ? (low) : (x)))  // min(max(a, low), high)
+// The floating-point type of positions, weights and counts.
+typedef double FLOAT;
 
-#ifndef _CUCOUNT_COMMON_
-#define _CUCOUNT_COMMON_
+#ifdef __CUDACC__
+// For the CUDA sources only, so that no CPU translation unit, the SIMD
+// kernels least of all, sees macros with such common names.
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
 
 #define NDIM 3
 #define MAX_NMESH 3  // 3-pt correlation function at maximum
 #define MAX_NBIN 3  // maximum number of binning dimensions
 #define MAX_POLE 8
 #define DTORAD 0.017453292519943295 // x deg = x*DTORAD rad
+// The highest multipole of a leg of a triplet count, and the number of
+// multipoles (or azimuthal orders) up to it.
+#define ELLMAX 7
+#define MMAX_SIZE (ELLMAX + 1)
 
 
 // Logging levels

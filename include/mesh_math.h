@@ -3,9 +3,8 @@
 // into the same cells and visit the same candidates. The walks over the cells
 // stay with each backend, as the two meshes are laid out differently.
 //
-// Written with double and the ternaries of common.h's MIN and MAX rather than
-// the FLOAT, MIN and MAX macros themselves, which cmath.h undefines on the CPU
-// side (the compiler turns these ternaries into integer min / max instructions).
+// Written with the ternaries of common.h's MIN and MAX, which only the CUDA
+// sources see (the compiler turns them into integer min / max instructions).
 #ifndef _CUCOUNT_MESH_MATH_
 #define _CUCOUNT_MESH_MATH_
 

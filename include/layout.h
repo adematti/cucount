@@ -163,12 +163,6 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
 // spherical-harmonic coefficients that is per leg, and how many survive the
 // contraction over m. nprojs == 0 means the plain, unprojected outer product
 // of the two separation histograms.
-#ifndef ELLMAX
-#define ELLMAX 7
-#endif
-#ifndef MMAX_SIZE
-#define MMAX_SIZE 8
-#endif
 // The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections
 #define COUNT3_MAX_NPROJS (MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1))
 

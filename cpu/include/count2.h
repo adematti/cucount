@@ -24,11 +24,6 @@
 // BIN_TYPE, LOS_TYPE and the rest of the shared vocabulary. Both backends
 // classify a request with the same enumerators, so this header carries no
 // mirror of its own. The CUDA include is skipped: nothing here needs it.
-//
-// common.h defines its convenience macros (FLOAT, INT, MIN, MAX, CLIP)
-// outside its include guard; cmath.h undefines them again, so a SIMD
-// translation unit includes this header before that one and the macros never
-// reach the per-target code.
 #ifndef CUCOUNT_NO_CUDA
 #define CUCOUNT_NO_CUDA
 #endif

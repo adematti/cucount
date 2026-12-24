@@ -104,11 +104,11 @@ __device__ inline void add_weight2(
 
     if (index_value1.size_split && index_value2.size_split) {
         if (device_spattrs.mode == SPLIT_JACKKNIFE) {
-            const INT split1 =
-                *((INT *) &(value1[index_value1.start_split]));
+            const long split1 =
+                *((long *) &(value1[index_value1.start_split]));
 
-            const INT split2 =
-                *((INT *) &(value2[index_value2.start_split]));
+            const long split2 =
+                *((long *) &(value2[index_value2.start_split]));
 
             if (split2 == split1) {
                 nsplit_targets = 1;

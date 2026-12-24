@@ -5,9 +5,6 @@
 #include <stdexcept>
 #include <string>
 
-// First, because they pull in cmath.h, which undefines common.h's convenience
-// macros on its way out; attrs.h's own include of common.h then restores them
-// for the rest of this translation unit.
 #include "count2_driver.h"
 #include "count3.h"
 #include "count3close.h"

@@ -10,10 +10,6 @@
 #include "args.h"
 
 
-#define ELLMAX 7
-#define MMAX_SIZE 8
-
-
 typedef enum {
     CLOSE_PAIR_12,
     CLOSE_PAIR_13,

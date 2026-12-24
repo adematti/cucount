@@ -565,19 +565,12 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 // copy.
 // ---------------------------------------------------------------------------
 
-// Same values the CUDA count3close.h fixes; redefining them there with the
-// same tokens is well-formed, so either header may be included first.
-#ifndef ELLMAX
-#define ELLMAX 7
-#endif
-#ifndef MMAX_SIZE
-#define MMAX_SIZE 8
-#endif
-
-
+// Written out as common.h's MIN(1, MAX(-1, x)), which the CPU side does not
+// see.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float clamp_unit(Float x) {
-    return MIN((Float)1., MAX((Float)-1., x));
+    Float lower = ((Float)-1. > x) ? (Float)-1. : x;
+    return ((Float)1. < lower) ? (Float)1. : lower;
 }
 
 
@@ -682,16 +675,5 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
 
 }  // namespace pairmath
 }  // namespace cucount
-
-#ifdef CUCOUNT_NO_CUDA
-// common.h's convenience macros are not part of the shared contract; keep
-// them from leaking into the SIMD translation units that include this header.
-#undef FLOAT
-#undef INT
-#undef POPCOUNT
-#undef MIN
-#undef MAX
-#undef CLIP
-#endif
 
 #endif  // _CUCOUNT_CMATH_

@@ -17,9 +17,7 @@
 
 // Count3PbarRecursion and the histogram layout, shared with the CUDA backend.
 #include "count3_batch.h"
-// VectorMesh. After count3_batch.h: it includes cmath.h, which undefines
-// common.h's convenience macros on its way out, keeping them from the SIMD
-// code of count3.cpp.
+// VectorMesh.
 #include "count2.h"
 
 namespace cucount {
