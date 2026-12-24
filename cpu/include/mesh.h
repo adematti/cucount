@@ -22,6 +22,32 @@ inline int wrap_index(int i, int n) {
     return (r < 0) ? r + n : r;
 }
 
+// Bounds on the squared separation between two boxes, or between a particle
+// and a box, along the three axes: no pair is closer than what this returns.
+// With periodic boundaries, the bound is on the nearest images: the distance
+// to the center of the box minus its half width, with a margin for rounding.
+template <class Float>
+inline Float MinSquaredSeparation(const Float lo1[3], const Float hi1[3],
+                                  const Float lo2[3], const Float hi2[3],
+                                  bool periodic, const Float boxsize[3]) {
+    Float separation2 = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        Float gap;
+        if (periodic) {
+            const Float L = boxsize[axis];
+            Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
+            dcenter -= L * std::round(dcenter / L);
+            const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
+            gap = std::abs(dcenter) - half - Float(1e-6) * L;
+        } else {
+            gap = std::max(lo2[axis] - hi1[axis], lo1[axis] - hi2[axis]);
+        }
+        gap = std::max(gap, Float(0));
+        separation2 += gap * gap;
+    }
+    return separation2;
+}
+
 // spin: this catalogue's interleaved (e1, e2) components, or null.
 // with_spos: fill unit-sphere positions, needed on BOTH meshes whenever either
 // side of the pair count carries spin (the projection frame uses both ends).
@@ -299,6 +325,48 @@ inline ScalarMesh build_mesh(const Particles& p, const MeshAttrs& mattrs) {
             m.values[m.vsize * o + iv] = p.values[m.vsize * i + iv];
     }
     return m;
+}
+
+// The SoA copy of a scalar mesh, in the same cells and order, one run per
+// nonempty cell, for the vectorised triplet fill. The weight of a particle is
+// its individual weight minus its negative weight, those of the triplet counts.
+inline VectorMesh<double> vector_mesh(const ScalarMesh& mesh) {
+    VectorMesh<double> vector;
+    vector.x.resize(mesh.total);
+    vector.y.resize(mesh.total);
+    vector.z.resize(mesh.total);
+    vector.w.resize(mesh.total);
+    for (size_t i = 0; i < mesh.total; i++) {
+        const double* position = mesh.position(i);
+        const double* value = mesh.value(i);
+        vector.x[i] = position[0];
+        vector.y[i] = position[1];
+        vector.z[i] = position[2];
+        double weight = 1.;
+        if (mesh.iv.size_individual_weight) weight *= value[mesh.iv.start_individual_weight];
+        if (mesh.iv.size_negative_weight) weight -= value[mesh.iv.start_negative_weight];
+        vector.w[i] = weight;
+    }
+    const size_t ncells = mesh.start.size() - 1;
+    vector.start.assign(ncells + 1, 0);
+    for (size_t icell = 0; icell < ncells; icell++) {
+        if (mesh.start[icell] < mesh.start[icell + 1]) {
+            VectorMesh<double>::Run run;
+            run.begin = mesh.start[icell];
+            run.end = mesh.start[icell + 1];
+            run.split = 0;
+            for (int axis = 0; axis < 3; axis++) run.lo[axis] = run.hi[axis] = mesh.position(run.begin)[axis];
+            for (size_t i = run.begin; i < run.end; i++) {
+                for (int axis = 0; axis < 3; axis++) {
+                    run.lo[axis] = std::min(run.lo[axis], mesh.position(i)[axis]);
+                    run.hi[axis] = std::max(run.hi[axis], mesh.position(i)[axis]);
+                }
+            }
+            vector.runs.push_back(run);
+        }
+        vector.start[icell + 1] = vector.runs.size();
+    }
+    return vector;
 }
 
 // ---------------------------------------------------------------------------

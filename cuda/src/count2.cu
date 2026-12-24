@@ -513,9 +513,13 @@ struct Count2Op {
 // ============================================================================
 
 
+// The block adds to its histogram in block_counts if block_histograms, else to
+// the histogram of all blocks, counts.
 template <MESH_TYPE TARGET_MESH_TYPE>
 __global__ void count2_kernel(
+    FLOAT *counts,
     FLOAT *block_counts,
+    bool block_histograms,
     size_t csize,
     Mesh mesh1,
     Mesh mesh2,
@@ -526,13 +530,14 @@ __global__ void count2_kernel(
 {
     size_t tid = threadIdx.x;
 
-    FLOAT *local_counts = &block_counts[blockIdx.x * csize];
+    FLOAT *local_counts = block_histograms ? &block_counts[blockIdx.x * csize] : counts;
 
-    for (int i = tid; i < csize; i += blockDim.x) {
-        local_counts[i] = 0;
+    if (block_histograms) {
+        for (size_t i = tid; i < csize; i += blockDim.x) {
+            local_counts[i] = 0;
+        }
+        __syncthreads();
     }
-
-    __syncthreads();
 
     size_t stride = gridDim.x * blockDim.x;
     size_t gid = tid + blockIdx.x * blockDim.x;
@@ -630,9 +635,11 @@ void count2(
     WeightAttrs device_wattrs = wattrs;
     copy_weight_attrs_to_device(&device_wattrs, &wattrs, buffer);
 
-    FLOAT *block_counts = (FLOAT *)my_device_malloc(
-        nblocks * csize * sizeof(FLOAT),
-        buffer);
+    // A histogram per block, reduced afterwards, while they all fit in the L2
+    // cache, where the atomics are resolved; beyond, the blocks add to the
+    // counts directly, rather than to histograms in memory.
+    const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= ((size_t)8 << 20);
+    FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), buffer) : NULL;
 
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
@@ -646,7 +653,9 @@ void count2(
             nthreads_per_block,
             0,
             stream>>>(
+                counts,
                 block_counts,
+                block_histograms,
                 csize,
                 list_mesh[0],
                 list_mesh[1],
@@ -661,7 +670,9 @@ void count2(
             nthreads_per_block,
             0,
             stream>>>(
+                counts,
                 block_counts,
+                block_histograms,
                 csize,
                 list_mesh[0],
                 list_mesh[1],
@@ -673,13 +684,15 @@ void count2(
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    reduce_add_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(
-        block_counts,
-        nblocks,
-        counts,
-        csize);
+    if (block_histograms) {
+        reduce_add_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(
+            block_counts,
+            nblocks,
+            counts,
+            csize);
 
-    CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     CUDA_CHECK(cudaEventRecord(stop, stream));
     CUDA_CHECK(cudaEventSynchronize(stop));
@@ -687,7 +700,7 @@ void count2(
 
     log_message(LOG_LEVEL_DEBUG, "Time elapsed: %3.1f ms.\n", elapsed_time);
 
-    my_device_free(block_counts, buffer);
+    if (block_histograms) my_device_free(block_counts, buffer);
 
     free_device_bin_attrs(&device_battrs, buffer);
     free_device_weight_attrs(&device_wattrs, buffer);

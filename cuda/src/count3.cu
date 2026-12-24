@@ -156,8 +156,6 @@ __device__ inline void add_pair_weight(
 {
     if (battrs.ndim == 0) return;
 
-    FLOAT costheta = clamp1(dot(sposition1, sposition2));
-
     FLOAT diff[NDIM];
     FLOAT r = (FLOAT)0.;
     FLOAT value;
@@ -166,11 +164,16 @@ __device__ inline void add_pair_weight(
 
     if (var == VAR_S || var == VAR_POLE) {
         difference(diff, position2, position1, mattrs);
-        r = sqrt(dot(diff, diff));
+        const FLOAT r2 = dot(diff, diff);
+        // Most candidates of the cells within reach are out of the bins: those
+        // that no rounding can bring into them are left before the square root.
+        const FLOAT smin = battrs.array[0][0], smax = battrs.array[0][battrs.shape[0]];
+        if (r2 > smax * smax * (FLOAT)(1. + 1e-12) || r2 < smin * smin * (FLOAT)(1. - 1e-12)) return;
+        r = sqrt(r2);
         value = r;
     }
     else if (var == VAR_THETA) {
-        value = acos(costheta) / DTORAD;
+        value = acos(clamp1(dot(sposition1, sposition2))) / DTORAD;
     }
     else {
         return;

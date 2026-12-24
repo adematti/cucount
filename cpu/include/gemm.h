@@ -5,6 +5,8 @@
 
 #include <cstddef>
 
+#include "hwy/aligned_allocator.h"
+
 namespace cucount {
 namespace cpu {
 
@@ -27,9 +29,22 @@ struct GemmProblem {
     bool upper = false;
 };
 
-// Accumulates every product, the threads sharing the blocks of all of them
-// (and splitting the depth when there are few blocks).
-void GemmTnAccumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads);
+// The columns of A or B that products read, packed in tiles of width columns
+// (zero-padded) from offset in the packed buffer of a depth chunk.
+struct GemmPanelSource {
+    const double* source;
+    size_t ld, count, width, offset;
+};
+
+// The packed panels, kept from call to call so that a sequence of small
+// accumulations does not allocate (and fault in) them each time.
+struct GemmWorkspace {
+    hwy::AlignedFreeUniquePtr<double[]> packed;
+    size_t size = 0;
+};
+
+// Accumulates every product, the threads sharing the blocks of all of them.
+void GemmTnAccumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace);
 
 }  // namespace cpu
 }  // namespace cucount

@@ -829,6 +829,20 @@ def test_poles_match_brute_force(ells):
     assert np.allclose(got, want, rtol=1e-9, atol=1e-12 * scale)
 
 
+@pytest.mark.parametrize('los', ['firstpoint', 'midpoint'])
+@pytest.mark.parametrize('ells', [[0, 2, 4], [0, 1, 2, 3]])
+def test_poles_autocorrelation_match_brute_force(los, ells):
+    """The same particles on both sides: with the midpoint line of sight, each pair of cells is visited once and counted in both
+    orders, the odd multipoles with their sign flipped."""
+    particles, kw, (pos1, w1, _, _, sedges) = _pole_setup(ells, los=los)
+    particles = (particles[0], particles[0])
+    kw['mattrs'] = MeshAttrs(*particles, battrs=kw['battrs'])
+    got = count2(*particles, backend='cpu', **kw)['weight']
+    want = _pole_reference(pos1, w1, pos1, w1, sedges, ells, los=los)
+    scale = np.abs(want).max()
+    assert np.allclose(got, want, rtol=1e-9, atol=1e-12 * scale)
+
+
 @needs_cuda
 @pytest.mark.parametrize('los', ['firstpoint', 'endpoint', 'midpoint'])
 def test_poles_match_cuda(los):

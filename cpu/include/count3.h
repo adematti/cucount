@@ -12,14 +12,56 @@
 // mesh; the per-pair math comes from the shared include/cmath.h.
 #pragma once
 
-// Before attrs.h in any translation unit that needs both: cmath.h
-// undefines common.h's convenience macros on its way out.
-#include "cmath.h"
-// The shared request bundle: what to count, identical on both backends.
-#include "args.h"
+#include <cstdint>
+#include <vector>
+
+// Count3PbarRecursion and the histogram layout, shared with the CUDA backend.
+#include "count3_batch.h"
+// VectorMesh. After count3_batch.h: it includes cmath.h, which undefines
+// common.h's convenience macros on its way out, keeping them from the SIMD
+// code of count3.cpp.
+#include "count2.h"
 
 namespace cucount {
 namespace cpu {
+
+// One leg of the triplet counts as the vectorised fill sweeps it: on a
+// cartesian mesh, binned in s, with selections and vetos on s only. The
+// secondaries are SoA, in the cells of their scalar mesh, each with its
+// weight; and each projection of a pair has its slot, a column of bin 0 in a
+// primary's histogram row and a stride from bin to bin.
+struct Count3Leg {
+    VectorMesh<double> mesh;
+    MeshAttrs mattrs;
+    BIN_TYPE bin = BIN_LIN;
+    const double* edges = nullptr;
+    size_t nbins = 0;
+    // The squared separations kept: those that rounding may bring into the
+    // bins; in the selection, inclusive; out of the veto, inclusive.
+    double s2_min = 0., s2_max = 0.;
+    bool selection = false, veto = false;
+    double selection_s2_min = 0., selection_s2_max = 0.;
+    double veto_s2_min = 0., veto_s2_max = 0.;
+    // Cells farther than this from the primary hold no pair in range.
+    double cull_s2 = 0.;
+    // Orders 0, ..., norders - 1 of the multipoles up to ellmax; slot[ell][m]
+    // of the cos (0) and sin (1) parts, -1 if not histogrammed. Without
+    // multipoles, ellmax = 0 and the slot of (0, 0) is the weight.
+    int norders = 1, ellmax = 0;
+    int slot[MMAX_SIZE][MMAX_SIZE][2] = {};
+    std::vector<size_t> slot_column, slot_stride;
+    Count3PbarRecursion pbar_recursion;
+};
+
+// A thread's buffers for the vectorised fill, kept from primary to primary:
+// the pairs in range as swept, then sorted by bin.
+struct Count3Scratch {
+    std::vector<double> dx, dy, dz, separation, weight;
+    std::vector<double> sorted_dx, sorted_dy, sorted_dz, sorted_separation, sorted_weight;
+    std::vector<int64_t> bin;
+    std::vector<size_t> bin_start, bin_fill;
+    std::vector<double> sums;
+};
 
 // What both triplet entry points need. One struct for the two, because
 // count3 is count3close without a (2, 3) axis: it simply leaves the (2, 3)

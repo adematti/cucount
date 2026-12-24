@@ -72,9 +72,11 @@ struct BinSpec {
     Float inv_step = 0;  // Linear: 1/step. Log: 1/log(step), halved so it applies to s^2.
     Float log_sq_lo = 0;  // Log only: log of the first squared edge.
     size_t nbins = 0;
+    Float last = 0;  // the last index, nbins - 1
 
     void set(const double* e, size_t n, bool squared) {
         nbins = n;
+        last = static_cast<Float>(n ? n - 1 : 0);
         edges.assign(e, e + n + 1);
         lo = edges.front();
         hi = edges.back();

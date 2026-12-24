@@ -446,38 +446,45 @@ CUCOUNT_HOST_DEVICE inline int get_interp_sep_index(
 }
 
 
-// Angular (PIP) upweight: multilinear interpolation over `sep` axes,
+// Where cos(theta) falls along axis idim of the angular (PIP) upweight table:
+// the bin of an `edges` axis, or for a `sep` axis the point below it, with in
+// frac the fraction of the way to the next one (0 for an `edges` axis); -1
+// outside the tabulated range.
+CUCOUNT_HOST_DEVICE inline int angular_weight_index(
+    double costheta,
+    const AngularWeight& angular,
+    int idim,
+    double *frac)
+{
+    if (angular.sep_is_edges[idim]) {
+        *frac = 0.;
+        return get_sep_bin_index(
+            costheta,
+            angular.sep[idim],
+            (int) angular.shape[idim],
+            angular.bin[idim],
+            true);
+    }
+    return get_interp_sep_index(
+        costheta,
+        angular.sep[idim],
+        (int) angular.shape[idim],
+        angular.bin[idim],
+        frac);
+}
+
+
+// The angular upweight at the indices and fractions angular_weight_index
+// gives along each axis: multilinear interpolation over `sep` axes,
 // piecewise-constant over `edges` axes, 1 outside the tabulated range.
 template <int ND>
-CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
-    const double (&costheta)[ND],
+CUCOUNT_HOST_DEVICE inline double angular_weight_at(
+    const int (&i0)[ND],
+    const double (&frac)[ND],
     const AngularWeight& angular)
 {
-    if (!angular.weight) return 1.;
-
-    int i0[ND];
-    double frac[ND];
-
     CUCOUNT_UNROLL
     for (int idim = 0; idim < ND; idim++) {
-        if (angular.sep_is_edges[idim]) {
-            i0[idim] = get_sep_bin_index(
-                costheta[idim],
-                angular.sep[idim],
-                (int) angular.shape[idim],
-                angular.bin[idim],
-                true);
-            frac[idim] = 0.;
-        }
-        else {
-            i0[idim] = get_interp_sep_index(
-                costheta[idim],
-                angular.sep[idim],
-                (int) angular.shape[idim],
-                angular.bin[idim],
-                &frac[idim]);
-        }
-
         if (i0[idim] < 0) return 1.;
     }
 
@@ -525,6 +532,28 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
     }
 
     return result;
+}
+
+
+// Angular (PIP) upweight at the given cos(theta), one per axis of the table
+// (see angular_weight_index and angular_weight_at).
+template <int ND>
+CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
+    const double (&costheta)[ND],
+    const AngularWeight& angular)
+{
+    if (!angular.weight) return 1.;
+
+    int i0[ND];
+    double frac[ND];
+
+    CUCOUNT_UNROLL
+    for (int idim = 0; idim < ND; idim++) {
+        i0[idim] = angular_weight_index(costheta[idim], angular, idim, &frac[idim]);
+        if (i0[idim] < 0) return 1.;
+    }
+
+    return angular_weight_at<ND>(i0, frac, angular);
 }
 
 
