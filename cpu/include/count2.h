@@ -230,6 +230,12 @@ struct Count2KernelArgs {
 
 void Count2Kernel(const Count2KernelArgs& args);
 
+// The part of the kernel for one precision, one shape (0: s, 1: (s, pole),
+// 2: (s, mu)) and one s binning, each defined by a compilation of
+// count2_part.cpp of its own; Count2Kernel picks one.
+template <bool Float32, int Shape, BIN_TYPE SBin>
+void Count2KernelPart(const Count2KernelArgs& args);
+
 // Jackknife split label of each particle, empty if it carries none. The labels
 // ride the packed double values as 64-bit integers.
 inline std::vector<size_t> extract_splits(const Particles& p) {

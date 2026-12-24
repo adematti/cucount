@@ -861,41 +861,12 @@ static void DispatchLos(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
     }
 }
 
-template <class Float, int NDim, bool Poles>
-static void DispatchSBin(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
-                         const VectorMesh<Float>& m2, const BinSpec<Float>& sb,
-                         const BinSpec<Float>& mb) {
-    switch (a.cfg.sbin) {
-        case BIN_LIN:
-            DispatchLos<Float, NDim, Poles, BinLinear>(a, m1, m2, sb, mb);
-            break;
-        case BIN_LOG:
-            DispatchLos<Float, NDim, Poles, BinLog>(a, m1, m2, sb, mb);
-            break;
-        case BIN_CUSTOM:
-            DispatchLos<Float, NDim, Poles, BinEdges>(a, m1, m2, sb, mb);
-            break;
-    }
-}
-
-
-// Multipoles ride the s axis only ((s, pole)); the binding declines any other
-// combination, so Poles=true is never instantiated for NDim == 2.
-template <class Float, int NDim>
-static void DispatchPoles(const Count2KernelArgs& a, const VectorMesh<Float>& m1,
-                          const VectorMesh<Float>& m2, const BinSpec<Float>& sb,
-                          const BinSpec<Float>& mb) {
-    if constexpr (NDim == 1) {
-        if (a.nells) {
-            DispatchSBin<Float, NDim, true>(a, m1, m2, sb, mb);
-            return;
-        }
-    }
-    DispatchSBin<Float, NDim, false>(a, m1, m2, sb, mb);
-}
-
-template <class Float>
-static void DispatchNDim(const Count2KernelArgs& a) {
+// The kernel for one precision, one shape and one s binning: each is compiled
+// in a part of its own (count2_part.cpp), so that the parts compile in
+// parallel. Multipoles ride the s axis only ((s, pole)); the binding declines
+// any other combination, so Poles=true is never instantiated for NDim == 2.
+template <class Float, int NDim, bool Poles, class SBin>
+void Count2Entry(const Count2KernelArgs& a) {
     BinSpec<Float> sb, mb;
     sb.set(a.sedges, a.nsbins, /*squared=*/true);
     if (a.cfg.sbin == BIN_LIN) {
@@ -939,11 +910,7 @@ static void DispatchNDim(const Count2KernelArgs& a) {
         a.bw2, a.nbitwise, a.nw2, a.split2, a.nsplits, a.nthreads);
     const auto t1 = Clock::now();
 
-    if (a.cfg.ndim == 1) {
-        DispatchPoles<Float, 1>(a, m1, m2, sb, mb);
-    } else {
-        DispatchPoles<Float, 2>(a, m1, m2, sb, mb);
-    }
+    DispatchLos<Float, NDim, Poles, SBin>(a, m1, m2, sb, mb);
 
     if (a.timings) {
         using Sec = std::chrono::duration<double>;
@@ -951,17 +918,6 @@ static void DispatchNDim(const Count2KernelArgs& a) {
         a.timings[1] = Sec(Clock::now() - t1).count();
     }
 }
-
-void Count2Dispatch(const Count2KernelArgs& a) {
-    if (a.cfg.float32) {
-        DispatchNDim<float>(a);
-    } else {
-        DispatchNDim<double>(a);
-    }
-}
-
-// Reports which ISA the dispatcher actually selected.
-const char* KernelTarget() { return hwy::TargetName(HWY_TARGET); }
 
 }  // namespace HWY_NAMESPACE
 }  // namespace cpu

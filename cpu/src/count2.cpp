@@ -1,7 +1,9 @@
-// Multi-ISA translation unit. foreach_target.h re-includes THIS FILE once per
-// SIMD target with the right per-target flags, and each pass pulls in
-// kernel-inl.h again via its toggle guard. HWY_DYNAMIC_DISPATCH then picks a
-// target at run time from CPUID.
+// The Highway count2 kernel: the choice of its part, and the SIMD target
+// queries. The kernel itself is compiled in parts, one per precision, shape
+// and s binning (count2_part.cpp), which compile in parallel.
+//
+// Multi-ISA translation unit: foreach_target.h re-includes this file once per
+// SIMD target, for KernelTarget only.
 
 #include "count2.h"
 
@@ -10,8 +12,19 @@
 #include "hwy/foreach_target.h"  // must precede highway.h
 
 #include "hwy/highway.h"
-// Per-target; the toggle guard lets it re-expand on every pass.
-#include "count2-inl.h"
+
+HWY_BEFORE_NAMESPACE();
+namespace cucount {
+namespace cpu {
+namespace HWY_NAMESPACE {
+
+// Reports which ISA the dispatcher actually selected.
+const char* KernelTarget() { return hwy::TargetName(HWY_TARGET); }
+
+}  // namespace HWY_NAMESPACE
+}  // namespace cpu
+}  // namespace cucount
+HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 
@@ -20,12 +33,52 @@
 namespace cucount {
 namespace cpu {
 
-// The dispatch tables
-HWY_EXPORT(Count2Dispatch);
 HWY_EXPORT(KernelTarget);  // for querying the SIMD target
 
+// The parts, each defined by its compilation of count2_part.cpp.
+template <> void Count2KernelPart<false, 0, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 0, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 0, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 1, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 1, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 1, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 2, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 2, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<false, 2, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 0, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 0, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 0, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 1, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 1, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 1, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 2, BIN_LIN>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 2, BIN_LOG>(const Count2KernelArgs&);
+template <> void Count2KernelPart<true, 2, BIN_CUSTOM>(const Count2KernelArgs&);
+
+namespace {
+
+template <bool Float32, int Shape>
+void count2_kernel_sbin(const Count2KernelArgs& args) {
+    switch (args.cfg.sbin) {
+        case BIN_LIN: Count2KernelPart<Float32, Shape, BIN_LIN>(args); break;
+        case BIN_LOG: Count2KernelPart<Float32, Shape, BIN_LOG>(args); break;
+        case BIN_CUSTOM: Count2KernelPart<Float32, Shape, BIN_CUSTOM>(args); break;
+    }
+}
+
+// (s, pole) has ndim 1, as s alone.
+template <bool Float32>
+void count2_kernel_shape(const Count2KernelArgs& args) {
+    if (args.cfg.ndim == 2) count2_kernel_sbin<Float32, 2>(args);
+    else if (args.nells) count2_kernel_sbin<Float32, 1>(args);
+    else count2_kernel_sbin<Float32, 0>(args);
+}
+
+}  // namespace
+
 void Count2Kernel(const Count2KernelArgs& args) {
-    HWY_DYNAMIC_DISPATCH(Count2Dispatch)(args);
+    if (args.cfg.float32) count2_kernel_shape<true>(args);
+    else count2_kernel_shape<false>(args);
 }
 
 const char* CurrentTarget() { return HWY_DYNAMIC_DISPATCH(KernelTarget)(); }
