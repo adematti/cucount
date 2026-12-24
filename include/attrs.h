@@ -11,6 +11,7 @@
 // on this to hand cucount-module attrs to ffi_cucount).
 
 #include <cstring>
+#include <utility>
 #include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -741,6 +742,18 @@ struct SplitAttrs_py {
 
 };
 
+
+// The close pair of count3close from its Python tuple, (1, 2), (1, 3) or
+// (2, 3) in either order, as the code 12, 13 or 23.
+inline int close_pair_code(py::tuple close_pair) {
+    const char* message = "count3close: close_pair must be (1, 2), (1, 3) or (2, 3)";
+    if (close_pair.size() != 2) throw std::invalid_argument(message);
+    int first = py::cast<int>(close_pair[0]), second = py::cast<int>(close_pair[1]);
+    if (first > second) std::swap(first, second);
+    const int code = 10 * first + second;
+    if (code != 12 && code != 13 && code != 23) throw std::invalid_argument(message);
+    return code;
+}
 
 inline bool attrs_is_contiguous(py::array array) {
     return array.flags() & py::array::c_style;

@@ -21,6 +21,7 @@
 #define CUCOUNT_NO_CUDA
 #include "attrs.h"
 #include "layout.h"
+#include "validate.h"
 
 namespace py = pybind11;
 using namespace cucount::cpu;
@@ -42,58 +43,6 @@ ScatterKind parse_scatter(const std::string& s) {
     if (s == "scalar") return ScatterKind::Scalar;
     if (s == "binmajor") return ScatterKind::BinMajor;
     throw std::invalid_argument("scatter must be one of: scalar, binmajor");
-}
-
-// The Python shim declines unsupported requests by name before calling in;
-// these checks are the defensive backstop, not the user-facing message.
-// They bound what the backend as a whole serves, not what the vectorised
-// kernel serves -- everything else falls through to the generic path.
-void validate(const Particles& p1, const Particles& p2, const BinAttrs& battrs,
-              const MeshAttrs& mattrs, const WeightAttrs& wattrs,
-              const SelectionAttrs& sattrs, const SplitAttrs& spattrs) {
-    if (mattrs.type != MESH_CARTESIAN && mattrs.type != MESH_ANGULAR)
-        throw std::invalid_argument("cpu backend: mesh type not implemented");
-    // Two bounds, both shared with the CUDA kernel: the ell list is held in a
-    // buffer of MAX_POLE + 2, and the Legendre cache of MAX_POLE + 1 entries is
-    // indexed BY ell, so the largest ell is what matters. The frontend checks
-    // both and says so; this is the backstop that keeps a direct call to the
-    // extension from writing past either array.
-    for (size_t i = 0; i < battrs.ndim; i++) {
-        if (battrs.var[i] != VAR_POLE) continue;
-        if (battrs.shape[i] > MAX_POLE + 2)
-            throw std::invalid_argument("cpu backend: too many multipoles requested");
-        for (size_t j = 0; j < battrs.shape[i]; j++) {
-            if (battrs.array[i][j] > MAX_POLE)
-                throw std::invalid_argument(
-                    "cpu backend: multipole ell above MAX_POLE requested");
-        }
-    }
-    for (size_t i = 0; i < sattrs.ndim; i++) {
-        if (sattrs.var[i] != VAR_S && sattrs.var[i] != VAR_THETA)
-            throw std::invalid_argument(
-                "cpu backend: only s and theta selections are implemented");
-    }
-    // Matching the CUDA count2, which looks the angular upweight up against
-    // one cos(theta) axis; the N-dimensional form belongs to the triplet
-    // counts, which this backend does not serve yet.
-    if (wattrs.angular.size && wattrs.angular.ndim != 1)
-        throw std::invalid_argument(
-            "cpu backend: only 1D angular weights are implemented");
-    for (const Particles* p : {&p1, &p2}) {
-        const IndexValue& iv = p->index_value;
-        if (iv.size_split > 1)
-            throw std::invalid_argument("cpu backend: only one split label is supported");
-        if (iv.size_spin && iv.size_spin != 2)
-            throw std::invalid_argument("cpu backend: spin needs exactly 2 components");
-        if (iv.size_negative_weight > 1)
-            throw std::invalid_argument("cpu backend: only one negative weight is supported");
-    }
-    if (spattrs.nsplits && !(p1.index_value.size_split && p2.index_value.size_split))
-        throw std::invalid_argument(
-            "cpu backend: jackknife splits need a split label on both catalogues");
-    if (p1.index_value.size_bitwise_weight != p2.index_value.size_bitwise_weight)
-        throw std::invalid_argument(
-            "cpu backend: both catalogues must carry the same number of bitwise weights");
 }
 
 // Contiguous copies of the packed-value columns the kernel consumes; O(n)
@@ -167,7 +116,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     Particles p1 = particles1.data();
     Particles p2 = particles2.data();
 
-    validate(p1, p2, battrs, mattrs, wattrs, sattrs, spattrs);
+    validate_count2(Count2Attrs{mattrs, battrs, wattrs, sattrs, spattrs}, p1.index_value, p2.index_value);
 
     // Output through the shared layout, so names, ordering and shape cannot
     // diverge from the CUDA binding. Allocated before the path split, because
@@ -338,41 +287,6 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     return finish(counts_py, layout, timings, return_timings);
 }
 
-// What the factorized triplet counts require of each leg, mirroring what
-// add_pair_weight can actually bin on.
-void validate3(const BinAttrs& battrs12, const BinAttrs& battrs13,
-               const MeshAttrs& mattrs1, const MeshAttrs& mattrs2,
-               const MeshAttrs& mattrs3) {
-    for (const MeshAttrs* m : {&mattrs1, &mattrs2, &mattrs3}) {
-        if (m->type != MESH_CARTESIAN && m->type != MESH_ANGULAR)
-            throw std::invalid_argument("cpu backend: mesh type not implemented");
-    }
-    for (const BinAttrs* b : {&battrs12, &battrs13}) {
-        if (b->ndim < 1 || b->ndim > 2)
-            throw std::invalid_argument(
-                "cpu backend: each triplet leg takes one separation axis and an "
-                "optional multipole axis");
-        if (b->var[0] != VAR_S && b->var[0] != VAR_THETA)
-            throw std::invalid_argument(
-                "cpu backend: triplet legs bin in s or theta only");
-        if (b->ndim == 2 && b->var[1] != VAR_POLE)
-            throw std::invalid_argument(
-                "cpu backend: the second triplet axis must be the multipole axis");
-    }
-    const bool pole12 = (battrs12.ndim == 2 && battrs12.var[1] == VAR_POLE);
-    const bool pole13 = (battrs13.ndim == 2 && battrs13.var[1] == VAR_POLE);
-    if (pole12 != pole13)
-        throw std::invalid_argument(
-            "cpu backend: either both triplet legs carry a multipole axis or neither");
-    if (pole12) {
-        for (const BinAttrs* b : {&battrs12, &battrs13}) {
-            if (b->max[1] > ELLMAX)
-                throw std::invalid_argument(
-                    "cpu backend: triplet multipoles are implemented up to ell = " + std::to_string(ELLMAX));
-        }
-    }
-}
-
 // The attrs-based triplet entry point, mirroring cucountlib.cuda.count3.
 py::object count3_py(Particles_py& particles1, Particles_py& particles2,
                      Particles_py& particles3,
@@ -404,7 +318,7 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2,
     a.p3 = particles3.data();
     a.nthreads = nthreads;
 
-    validate3(a.attrs.battrs12, a.attrs.battrs13, a.attrs.mattrs1, a.attrs.mattrs2, a.attrs.mattrs3);
+    validate_count3(a.attrs, false);
 
     BinAttrs battrs23{};
     Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, battrs23, a.attrs.ells);
@@ -450,7 +364,7 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2,
                           py::tuple close_pair, const bool nearer, const std::vector<std::array<int, 3>>& ells,
                           const int nthreads, const bool return_timings) {
     Count3Args a;
-    a.close_pair = 10 * close_pair[0].cast<int>() + close_pair[1].cast<int>();
+    a.close_pair = close_pair_code(close_pair);
     a.attrs.nearer = nearer;
     a.attrs.ells = ells;
     a.attrs.mattrs1 = mattrs1_py.data();
@@ -476,13 +390,7 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2,
     a.p3 = particles3.data();
     a.nthreads = nthreads;
 
-    validate3(a.attrs.battrs12, a.attrs.battrs13, a.attrs.mattrs1, a.attrs.mattrs2, a.attrs.mattrs3);
-    if (a.attrs.battrs23.ndim > 0) {
-        if (a.attrs.battrs23.ndim != 1 ||
-            (a.attrs.battrs23.var[0] != VAR_S && a.attrs.battrs23.var[0] != VAR_THETA))
-            throw std::invalid_argument(
-                "cpu backend: the (2, 3) triplet axis bins in s or theta only");
-    }
+    validate_count3(a.attrs, true);
 
     Count3Layout layout = get_count3_layout(a.attrs.battrs12, a.attrs.battrs13, a.attrs.battrs23, a.attrs.ells);
     const size_t csize = layout.nweights * layout.size;

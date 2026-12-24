@@ -43,12 +43,6 @@ size_t count3_scratch_size_py(py::array_t<uint8_t, py::array::c_style | py::arra
     return (nbytes + sizeof(FLOAT) - 1) / sizeof(FLOAT);
 }
 
-CLOSE_PAIR close_pair_from_code(int code)
-{
-    if (code == 13) return CLOSE_PAIR_13;
-    if (code == 23) return CLOSE_PAIR_23;
-    return CLOSE_PAIR_12;
-}
 
 
 // -----------------------------------------------------------------------------
@@ -186,7 +180,7 @@ ffi::Error count3_handler(
 
         if (close)
             count3close(counts->typed_data(), meshes[0], meshes[1], meshes[2], attrs,
-                        close_pair_from_code(request.close_pair), &membuffer, stream);
+                        close_pair_enum(request.close_pair), &membuffer, stream);
         else
             count3(counts->typed_data(), meshes[0], meshes[1], meshes[2], attrs, &membuffer, stream);
         return cuda_status();

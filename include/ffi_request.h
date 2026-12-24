@@ -37,6 +37,7 @@
 #include "args.h"
 #include "attrs.h"
 #include "layout.h"
+#include "validate.h"
 
 namespace cucount_ffi {
 
@@ -257,6 +258,7 @@ inline py::tuple count2_request_py(MeshAttrs_py mattrs, BinAttrs_py battrs,
     for (size_t i = 0; i < 2; i++) request.index_value[i] = index_value_from_dict(index_values[i]);
     request.symmetric = symmetric;
     request.nthreads = nthreads;
+    validate_count2(request.attrs, request.index_value[0], request.index_value[1]);
     const Count2Layout layout = get_count2_layout(request.index_value[0], request.index_value[1],
                                                   request.attrs.battrs, request.attrs.spattrs);
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
@@ -275,12 +277,6 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
                                    const std::vector<std::array<int, 3>>& ells, const bool symmetric,
                                    const int nthreads) {
     if (index_values.size() != 3) throw std::invalid_argument("count3: index_values must hold three particle layouts");
-    if (close_pair.size() != 2) throw std::invalid_argument("count3close: close_pair must be (1, 2), (1, 3) or (2, 3)");
-    int first = py::cast<int>(close_pair[0]), second = py::cast<int>(close_pair[1]);
-    if (first > second) std::swap(first, second);
-    const int close_pair_code = 10 * first + second;
-    if (close_pair_code != 12 && close_pair_code != 13 && close_pair_code != 23)
-        throw std::invalid_argument("count3close: close_pair must be (1, 2), (1, 3) or (2, 3)");
 
     Count3Request request;
     Count3Attrs& attrs = request.attrs;
@@ -302,8 +298,9 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
     attrs.ells = ells;
     attrs.symmetric = symmetric;
     for (size_t i = 0; i < 3; i++) request.index_value[i] = index_value_from_dict(index_values[i]);
-    request.close_pair = close_pair_code;
+    request.close_pair = close_pair_code(close_pair);
     request.nthreads = nthreads;
+    validate_count3(attrs, !battrs23.is_none());
     const Count3Layout layout = get_count3_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
 }
