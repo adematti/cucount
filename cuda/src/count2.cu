@@ -14,18 +14,13 @@ using cucount::pairmath::get_bessel;
 using cucount::pairmath::compute_spin_projection_cartesian;
 using cucount::pairmath::compute_pair_mu;
 using cucount::pairmath::clamp_unit;
+using cucount::pairmath::dot3;
+using cucount::pairmath::lookup_angular_weight;
 using cucount::pairmath::pair_bitwise_weight;
 
 
 static __device__ __constant__ SplitAttrs device_spattrs;
 static __device__ __constant__ Count2PoleLayout device_layout;
-
-
-using cucount::pairmath::search_bin_index;
-using cucount::pairmath::get_sep_bin_index;
-using cucount::pairmath::get_interp_sep_index;
-using cucount::pairmath::lookup_angular_weight;
-DEFINE_COMPUTE_UTILS
 
 
 // ============================================================================
@@ -133,7 +128,7 @@ __device__ inline void add_weight2(
     FLOAT diff[NDIM];
     difference(diff, position2, position1, mattrs);
 
-    const FLOAT s2 = dot(diff, diff);
+    const FLOAT s2 = dot3(diff, diff);
     const FLOAT DEFAULT_VALUE = -1000.;
 
     FLOAT s   = DEFAULT_VALUE;
@@ -218,7 +213,7 @@ __device__ inline void add_weight2(
         }
         else if (var == VAR_THETA) {
             // Clamped, as in count3: a self pair's dot can round above 1 (NaN).
-            value = acos(clamp_unit(dot(sposition1, sposition2))) / DTORAD;
+            value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
         }
         else if (var == VAR_PI) {
             value = mu * s;
@@ -266,7 +261,7 @@ __device__ inline void add_weight2(
         AngularWeight angular = wattrs.angular;
 
         if (angular.size) {
-            FLOAT ct[1] = {dot(sposition1, sposition2)};
+            FLOAT ct[1] = {dot3(sposition1, sposition2)};
             pair_weight *= lookup_angular_weight<1>(ct, angular);
         }
     }
@@ -446,15 +441,6 @@ __device__ inline void add_weight2(
 
 
 // ============================================================================
-// Generic candidate traversal
-// ============================================================================
-
-DEFINE_FOR_EACH_CANDIDATE_ANGULAR
-DEFINE_FOR_EACH_CANDIDATE_CARTESIAN
-DEFINE_FOR_EACH_CANDIDATE
-
-
-// ============================================================================
 // Pair counting op
 // ============================================================================
 
@@ -566,6 +552,25 @@ __global__ void count2_kernel(
             mesh2,
             mattrs,
             op);
+    }
+}
+
+
+__global__ void reduce_add_kernel(
+    const FLOAT *block_counts,
+    size_t nblocks,
+    FLOAT *counts,
+    size_t csize)
+{
+    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = gridDim.x * blockDim.x;
+
+    for (; i < csize; i += stride) {
+        FLOAT sum = (FLOAT)0.;
+        for (size_t iblock = 0; iblock < nblocks; iblock++) {
+            sum += block_counts[iblock * csize + i];
+        }
+        counts[i] += sum;
     }
 }
 

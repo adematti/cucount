@@ -8,12 +8,11 @@
 #include <vector>
 
 
-using cucount::pairmath::search_bin_index;
-using cucount::pairmath::get_sep_bin_index;
-using cucount::pairmath::get_interp_sep_index;
 using cucount::pairmath::lookup_angular_weight;
-DEFINE_COMPUTE_UTILS
-DEFINE_BUILD_LOS_FRAME
+using cucount::pairmath::dot3;
+using cucount::pairmath::clamp_unit;
+using cucount::pairmath::get_count3_los;
+using cucount::pairmath::build_los_frame;
 
 
 // ============================================================================
@@ -51,17 +50,8 @@ __device__ inline bool is_nearer(
     FLOAT diff_first[NDIM], diff_second[NDIM];
     difference(diff_first, position_other, position_first, mattrs_first);
     difference(diff_second, position_other, position_second, mattrs_second);
-    return dot(diff_first, diff_first) <= dot(diff_second, diff_second);
+    return dot3(diff_first, diff_first) <= dot3(diff_second, diff_second);
 }
-
-
-// ============================================================================
-// Generic candidate traversal
-// ============================================================================
-
-DEFINE_FOR_EACH_CANDIDATE_ANGULAR
-DEFINE_FOR_EACH_CANDIDATE_CARTESIAN
-DEFINE_FOR_EACH_CANDIDATE
 
 
 #define FULL_MASK 0xffffffffu
@@ -178,7 +168,7 @@ __device__ inline Leg make_leg(
 {
     Leg leg;
     leg.bin = 0;
-    leg.costheta = clamp1(dot((FLOAT*)sposition1, (FLOAT*)sposition2));
+    leg.costheta = clamp_unit(dot3(sposition1, sposition2));
     leg.mu = leg.x = leg.y = leg.rho = (FLOAT)0.;
     if (!binned) return leg;
     if (cos_edges) {
@@ -208,7 +198,7 @@ __device__ inline Leg make_leg(
     FLOAT value;
     if (var == VAR_S || var == VAR_POLE) {
         difference(diff, (FLOAT*)position2, (FLOAT*)position1, mattrs);
-        r = sqrt(dot(diff, diff));
+        r = sqrt(dot3(diff, diff));
         value = r;
     }
     else if (var == VAR_THETA) {
@@ -229,7 +219,7 @@ __device__ inline Leg make_leg(
     FLOAT mu = (FLOAT)0.;
     #pragma unroll
     for (int icoord = 0; icoord < NDIM; icoord++) mu += rhat[icoord] * local_frame[0][icoord];
-    leg.mu = clamp1(mu);
+    leg.mu = clamp_unit(mu);
     #pragma unroll
     for (int icoord = 0; icoord < NDIM; icoord++) {
         leg.x += rhat[icoord] * local_frame[1][icoord];
@@ -303,10 +293,10 @@ __device__ inline void add_triplet(
     FLOAT cdphi = (FLOAT)1., sdphi = (FLOAT)0.;
     if (mmax > 0 && leg12.rho > (FLOAT)1e-12 && leg13.rho > (FLOAT)1e-12) {
         FLOAT inv = (FLOAT)1. / (leg12.rho * leg13.rho);
-        cdphi = clamp1((leg12.x * leg13.x + leg12.y * leg13.y) * inv);
+        cdphi = clamp_unit((leg12.x * leg13.x + leg12.y * leg13.y) * inv);
         // Oriented (1, 2) x (1, 3), so that sdphi is sin(phi12 - phi13), the
         // sign of the sin parts of count3.
-        sdphi = clamp1((leg12.y * leg13.x - leg12.x * leg13.y) * inv);
+        sdphi = clamp_unit((leg12.y * leg13.x - leg12.x * leg13.y) * inv);
     }
     FLOAT *counts_bin = counts + ((size_t)leg12.bin * nbin13 + (size_t)leg13.bin) * device_layout.nprojs;
     // Order by order, cos(m dphi) and sin(m dphi) by angle addition.

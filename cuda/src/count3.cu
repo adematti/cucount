@@ -25,15 +25,10 @@
  */
 
 
-using cucount::pairmath::search_bin_index;
-using cucount::pairmath::get_sep_bin_index;
-using cucount::pairmath::get_interp_sep_index;
-using cucount::pairmath::lookup_angular_weight;
-DEFINE_COMPUTE_UTILS
-DEFINE_BUILD_LOS_FRAME
-
-DEFINE_FOR_EACH_CANDIDATE_ANGULAR
-DEFINE_FOR_EACH_CANDIDATE_CARTESIAN
+using cucount::pairmath::dot3;
+using cucount::pairmath::clamp_unit;
+using cucount::pairmath::get_count3_los;
+using cucount::pairmath::build_los_frame;
 
 
 static __device__ __constant__ Count3PoleLayout device_layout;
@@ -164,7 +159,7 @@ __device__ inline void add_pair_weight(
 
     if (var == VAR_S || var == VAR_POLE) {
         difference(diff, position2, position1, mattrs);
-        const FLOAT r2 = dot(diff, diff);
+        const FLOAT r2 = dot3(diff, diff);
         // Most candidates of the cells within reach are out of the bins: those
         // that no rounding can bring into them are left before the square root.
         const FLOAT smin = battrs.array[0][0], smax = battrs.array[0][battrs.shape[0]];
@@ -173,7 +168,7 @@ __device__ inline void add_pair_weight(
         value = r;
     }
     else if (var == VAR_THETA) {
-        value = acos(clamp1(dot(sposition1, sposition2))) / DTORAD;
+        value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
     }
     else {
         return;
@@ -206,7 +201,7 @@ __device__ inline void add_pair_weight(
         x += rhat[icoord] * local_frame[1][icoord];
         y += rhat[icoord] * local_frame[2][icoord];
     }
-    mu = clamp1(mu);
+    mu = clamp_unit(mu);
 
     const FLOAT rho = sqrt(MAX((FLOAT)0., x * x + y * y));
     FLOAT cphi = (FLOAT)1., sphi = (FLOAT)0.;
