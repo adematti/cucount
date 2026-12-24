@@ -18,6 +18,7 @@
 #include <pybind11/stl.h>  // std::vector conversions in the attrs properties
 
 #include "common.h"
+#include "binning.h"
 
 namespace py = pybind11;
 
@@ -108,40 +109,6 @@ void reorder(std::vector<T>& vec, const std::vector<size_t>& indices) {
 }
 
 
-
-// Function to test if battrs.array[i] increases linearly
-bool is_linear(const FLOAT *array, const size_t size, FLOAT step) {
-
-    for (size_t i = 1; i < size; i++) {
-        FLOAT expected_value = array[0] + i * step;
-        if (std::abs(array[i] - expected_value) > 1e-6 * std::abs(step)) { // scale-safe tolerance
-            return false;
-        }
-    }
-    return true;
-}
-
-
-bool is_log(const FLOAT *array, const size_t size, FLOAT step) {
-    if (size < 2 || array[0] <= 0.) return false;
-
-    FLOAT logstep = log(array[1]) - log(array[0]);
-
-    // Reject near-linear grids
-    if (std::abs(logstep) < 1e-6) return false;
-
-    FLOAT log0 = log(array[0]);
-
-    for (size_t i = 1; i < size; i++) {
-        FLOAT expected_log = log0 + i * logstep;
-        FLOAT value_log = log(array[i]);
-
-        if (std::abs(value_log - expected_log) > 1e-6 * std::abs(logstep)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 struct BinAttrs_py {
     std::vector<FLOAT> min, max, step;
@@ -316,7 +283,7 @@ struct BinAttrs_py {
                 battrs.bin[i] = BIN_LIN;
                 //battrs.array[i] = nullptr;
                 //battrs.asize[i] = 0;
-            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > (FLOAT)0.) && is_log(battrs.array[i], sizes[i], battrs.array[i][1] / battrs.array[i][0])) {
+            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > (FLOAT)0.) && is_log(battrs.array[i], sizes[i])) {
                 battrs.bin[i] = BIN_LOG;
                 //battrs.array[i] = nullptr;
                 //battrs.asize[i] = 0;
@@ -588,7 +555,7 @@ struct WeightAttrs_py {
                 if (sep && nbins >= 1) {
                     if (is_linear(sep, nbins, sep[1] - sep[0])) {
                         wattrs.angular.bin[i] = BIN_LIN;
-                    } else if ((nbins > 1000) && (sep[0] > (FLOAT)0.) && (is_log(sep, nbins, sep[1] / sep[0]))) {
+                    } else if ((nbins > 1000) && (sep[0] > (FLOAT)0.) && is_log(sep, nbins)) {
                         wattrs.angular.bin[i] = BIN_LOG;
                     }
                 }
@@ -810,7 +777,7 @@ struct Particles_py {
     }
 
     Particles data() {
-        Particles particles;
+        Particles particles{};  // no values: values stays null
         particles.index_value = index_value;
         particles.size = size();
         particles.positions = positions.mutable_data();
