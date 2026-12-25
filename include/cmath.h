@@ -724,23 +724,30 @@ CUCOUNT_HOST_DEVICE inline double get_particle_weight(const double *value, const
 }
 
 
-// The weight of a triplet: the product of the individual weights, times
-// angular_weight (the angular upweight of its three cos(theta), 1 without),
-// minus the product of the negative weights when all three particles carry
-// one.
+// The weight of a triplet, from the individual weights of its particles 1,
+// 2 and 3 (1 for a particle without) and their negative weights: the
+// product of the individual weights, times angular_weight (the angular
+// upweight of its three cos(theta), 1 without), minus the product of the
+// negative weights when all three particles carry one (with_negative).
+CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double (&weights)[3], const double (&negatives)[3],
+                                                     bool with_negative, double angular_weight) {
+    double weight = weights[0] * weights[1] * weights[2] * angular_weight;
+    if (with_negative) weight -= negatives[0] * negatives[1] * negatives[2];
+    return weight;
+}
+
+// The same, from the particles' values.
 CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double *value1, const double *value2, const double *value3,
                                                      const IndexValue &index_value1, const IndexValue &index_value2,
                                                      const IndexValue &index_value3, double angular_weight) {
-    double weight = 1.;
-    if (index_value1.size_individual_weight) weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight) weight *= value2[index_value2.start_individual_weight];
-    if (index_value3.size_individual_weight) weight *= value3[index_value3.start_individual_weight];
-    weight *= angular_weight;
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight) {
-        weight -= value1[index_value1.start_negative_weight] * value2[index_value2.start_negative_weight] *
-                  value3[index_value3.start_negative_weight];
-    }
-    return weight;
+    const double weights[3] = {index_value1.size_individual_weight ? value1[index_value1.start_individual_weight] : 1.,
+                               index_value2.size_individual_weight ? value2[index_value2.start_individual_weight] : 1.,
+                               index_value3.size_individual_weight ? value3[index_value3.start_individual_weight] : 1.};
+    const bool with_negative = index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight;
+    const double negatives[3] = {with_negative ? value1[index_value1.start_negative_weight] : 0.,
+                                 with_negative ? value2[index_value2.start_negative_weight] : 0.,
+                                 with_negative ? value3[index_value3.start_negative_weight] : 0.};
+    return get_triplet_weight(weights, negatives, with_negative, angular_weight);
 }
 
 }  // namespace pairmath

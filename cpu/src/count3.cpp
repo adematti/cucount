@@ -6,13 +6,13 @@
 // legs' histograms are accumulated as matrix products over batches of
 // primaries, and contracted into the counts once, at the end. Phase 1 fills
 // the histograms of a batch, one primary per thread at a time; phase 2
-// multiplies them (gemm_tn_accumulate), the threads sharing the blocks of the
+// multiplies them (count3_gemm), the threads sharing the blocks of the
 // products.
 //
 // Multi-ISA translation unit: foreach_target.h re-includes this file once per
 // SIMD target for the vectorised fill of a histogram row (SweepLeg) and the
-// kernel of the matrix products (GemmPanel, GemmPack), and HWY_DYNAMIC_DISPATCH
-// picks the best target the machine supports. The rest, in the HWY_ONCE part,
+// kernel of the matrix products (Count3GemmPanel, Count3GemmPack), and
+// HWY_DYNAMIC_DISPATCH picks the best target the machine supports. The rest, in the HWY_ONCE part,
 // is compiled once: the threading of the products, so that no OpenMP region is
 // outlined inside target-specific code, the legs as the fill sweeps them, and
 // the driver.
@@ -22,8 +22,8 @@
 // tile by tile, depth-major and zero-padded, into the panels of every
 // product; then each thread accumulates its blocks of C (the same blocks from
 // chunk to chunk, so they stay in its caches) from the packed panels, with a
-// register-tiled inner loop (kGemmTileRows rows x two vectors of columns)
-// that reads both contiguously. A and B, the histograms of a batch, are
+// register-tiled inner loop (kCount3GemmTileRows rows x two vectors of
+// columns) that reads both contiguously. A and B, the histograms of a batch, are
 // read from memory once per product.
 
 #include <algorithm>
@@ -315,34 +315,34 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
 }
 
 // Columns of C in the register tile: two vectors.
-size_t GemmTileCols() {
+size_t Count3GemmTileCols() {
     const hn::ScalableTag<double> tag;
     return 2 * hn::Lanes(tag);
 }
 
 // c (leading dimension ldc; rows x cols, at most ntile_rows x ntile_cols
-// tiles) += the products of the packed tiles of A (ntile_rows, kGemmTileRows
-// values per depth) and of B (ntile_cols, GemmTileCols() values per depth),
-// ndepth deep.
-void GemmPanel(const double* packed_a, const double* packed_b, size_t ndepth, size_t ntile_rows, size_t ntile_cols,
-               size_t rows, size_t cols, double* c, size_t ldc) {
+// tiles) += the products of the packed tiles of A (ntile_rows,
+// kCount3GemmTileRows values per depth) and of B (ntile_cols,
+// Count3GemmTileCols() values per depth), ndepth deep.
+void Count3GemmPanel(const double* packed_a, const double* packed_b, size_t ndepth, size_t ntile_rows, size_t ntile_cols,
+                     size_t rows, size_t cols, double* c, size_t ldc) {
     const hn::ScalableTag<double> tag;
     const size_t lanes = hn::Lanes(tag);
     const size_t tile_cols = 2 * lanes;
     // A tile across an edge of C goes through this one, and only its entries inside C are added.
-    HWY_ALIGN double edge[kGemmTileRows * 2 * HWY_MAX_LANES_D(decltype(tag))];
+    HWY_ALIGN double edge[kCount3GemmTileRows * 2 * HWY_MAX_LANES_D(decltype(tag))];
 
     for (size_t jtile = 0; jtile < ntile_cols; jtile++) {
         const double* tile_b = packed_b + jtile * tile_cols * ndepth;
         for (size_t itile = 0; itile < ntile_rows; itile++) {
-            const double* tile_a = packed_a + itile * kGemmTileRows * ndepth;
+            const double* tile_a = packed_a + itile * kCount3GemmTileRows * ndepth;
             auto sum00 = hn::Zero(tag), sum01 = hn::Zero(tag), sum10 = hn::Zero(tag), sum11 = hn::Zero(tag);
             auto sum20 = hn::Zero(tag), sum21 = hn::Zero(tag), sum30 = hn::Zero(tag), sum31 = hn::Zero(tag);
             auto sum40 = hn::Zero(tag), sum41 = hn::Zero(tag), sum50 = hn::Zero(tag), sum51 = hn::Zero(tag);
             for (size_t idepth = 0; idepth < ndepth; idepth++) {
                 const auto b_vector0 = hn::Load(tag, tile_b + idepth * tile_cols);
                 const auto b_vector1 = hn::Load(tag, tile_b + idepth * tile_cols + lanes);
-                const double* a_values = tile_a + idepth * kGemmTileRows;
+                const double* a_values = tile_a + idepth * kCount3GemmTileRows;
                 auto a_value = hn::Set(tag, a_values[0]);
                 sum00 = hn::MulAdd(a_value, b_vector0, sum00); sum01 = hn::MulAdd(a_value, b_vector1, sum01);
                 a_value = hn::Set(tag, a_values[1]);
@@ -356,11 +356,11 @@ void GemmPanel(const double* packed_a, const double* packed_b, size_t ndepth, si
                 a_value = hn::Set(tag, a_values[5]);
                 sum50 = hn::MulAdd(a_value, b_vector0, sum50); sum51 = hn::MulAdd(a_value, b_vector1, sum51);
             }
-            const size_t first_row = itile * kGemmTileRows, first_col = jtile * tile_cols;
-            const bool inside = (first_row + kGemmTileRows <= rows) && (first_col + tile_cols <= cols);
+            const size_t first_row = itile * kCount3GemmTileRows, first_col = jtile * tile_cols;
+            const bool inside = (first_row + kCount3GemmTileRows <= rows) && (first_col + tile_cols <= cols);
             double* out = inside ? c + first_row * ldc + first_col : edge;
             const size_t out_ld = inside ? ldc : tile_cols;
-            if (!inside) std::fill(edge, edge + kGemmTileRows * tile_cols, 0.);
+            if (!inside) std::fill(edge, edge + kCount3GemmTileRows * tile_cols, 0.);
             hn::StoreU(hn::Add(hn::LoadU(tag, out), sum00), tag, out);
             hn::StoreU(hn::Add(hn::LoadU(tag, out + lanes), sum01), tag, out + lanes);
             out += out_ld;
@@ -379,7 +379,7 @@ void GemmPanel(const double* packed_a, const double* packed_b, size_t ndepth, si
             hn::StoreU(hn::Add(hn::LoadU(tag, out), sum50), tag, out);
             hn::StoreU(hn::Add(hn::LoadU(tag, out + lanes), sum51), tag, out + lanes);
             if (!inside) {
-                const size_t count_rows = std::min(kGemmTileRows, rows - first_row), count_cols = std::min(tile_cols, cols - first_col);
+                const size_t count_rows = std::min(kCount3GemmTileRows, rows - first_row), count_cols = std::min(tile_cols, cols - first_col);
                 for (size_t row = 0; row < count_rows; row++)
                     for (size_t col = 0; col < count_cols; col++) c[(first_row + row) * ldc + first_col + col] += edge[row * tile_cols + col];
             }
@@ -389,22 +389,22 @@ void GemmPanel(const double* packed_a, const double* packed_b, size_t ndepth, si
 
 // Copies the rows [depth_begin, depth_end) of a depth chunk (depth0, ndepth
 // deep) into the tiles of every panel, each tile depth-major. The tiles of A
-// are kGemmTileRows wide, those of B two vectors.
-void GemmPack(const GemmPanelSource* panels, size_t npanels, size_t depth0, size_t depth_begin, size_t depth_end, size_t ndepth,
-              double* packed) {
+// are kCount3GemmTileRows wide, those of B two vectors.
+void Count3GemmPack(const Count3GemmPanelSource* panels, size_t npanels, size_t depth0, size_t depth_begin, size_t depth_end,
+                    size_t ndepth, double* packed) {
     const hn::ScalableTag<double> tag;
     const size_t lanes = hn::Lanes(tag);
     for (size_t idepth = depth_begin; idepth < depth_end; idepth++) {
         for (size_t ipanel = 0; ipanel < npanels; ipanel++) {
-            const GemmPanelSource& panel = panels[ipanel];
+            const Count3GemmPanelSource& panel = panels[ipanel];
             const double* source = panel.source + (depth0 + idepth) * panel.ld;
             double* tiles = packed + panel.offset + idepth * panel.width;
             const size_t nfull = panel.count / panel.width, tile_stride = panel.width * ndepth;
-            if (panel.width == kGemmTileRows) {
+            if (panel.width == kCount3GemmTileRows) {
                 for (size_t itile = 0; itile < nfull; itile++) {
-                    const double* from = source + itile * kGemmTileRows;
+                    const double* from = source + itile * kCount3GemmTileRows;
                     double* to = tiles + itile * tile_stride;
-                    for (size_t irow = 0; irow < kGemmTileRows; irow++) to[irow] = from[irow];
+                    for (size_t irow = 0; irow < kCount3GemmTileRows; irow++) to[irow] = from[irow];
                 }
             }
             else {
@@ -436,19 +436,21 @@ namespace cpu {
 HWY_EXPORT(SweepLeg);
 
 void sweep_leg(const Count3Leg& leg, const double* position1, const double* sposition1,
-                     const double (*local_frame)[3], double weight1, double* row, Count3Scratch& scratch) {
+               const double (*local_frame)[3], double weight1, double* row, Count3Scratch& scratch) {
     HWY_DYNAMIC_DISPATCH(SweepLeg)(leg, position1, sposition1, local_frame, weight1, row, scratch);
 }
 
 
-HWY_EXPORT(GemmTileCols);
-HWY_EXPORT(GemmPanel);
-HWY_EXPORT(GemmPack);
+HWY_EXPORT(Count3GemmTileCols);
+HWY_EXPORT(Count3GemmPanel);
+HWY_EXPORT(Count3GemmPack);
 
-void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace) {
+void count3_gemm(const Count3Product* problems, size_t nproblems, const double* hist2, size_t ncols2,
+                 const double* hist3, size_t ncols3, size_t depth, double* out, int nthreads,
+                 Count3GemmWorkspace& workspace) {
     if (depth == 0 || nproblems == 0) return;
     nthreads = std::max(nthreads, 1);
-    const size_t tile_cols = HWY_DYNAMIC_DISPATCH(GemmTileCols)();
+    const size_t tile_cols = HWY_DYNAMIC_DISPATCH(Count3GemmTileCols)();
     // A block of C, one task: block_tile_rows x block_tile_cols tiles.
     const size_t block_tile_rows = 8, block_tile_cols = 16;
     const size_t depth_chunk = 256;
@@ -456,11 +458,11 @@ void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t de
     // The panels to pack: the columns of A or B that a product reads, each
     // panel once however many products read it, cut in tiles of width
     // columns, and where its tiles start for a chunk depth_chunk deep.
-    std::vector<GemmPanelSource> panels;
+    std::vector<Count3GemmPanelSource> panels;
     size_t packed_size = 0;
     const auto panel_index = [&](const double* source, size_t ld, size_t count, size_t width) {
         for (size_t ipanel = 0; ipanel < panels.size(); ipanel++) {
-            const GemmPanelSource& panel = panels[ipanel];
+            const Count3GemmPanelSource& panel = panels[ipanel];
             if (panel.source == source && panel.ld == ld && panel.count == count && panel.width == width) return ipanel;
         }
         panels.push_back({source, ld, count, width, packed_size});
@@ -469,9 +471,9 @@ void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t de
     };
     std::vector<size_t> panel_a(nproblems), panel_b(nproblems);
     for (size_t iproblem = 0; iproblem < nproblems; iproblem++) {
-        const GemmProblem& problem = problems[iproblem];
-        panel_a[iproblem] = panel_index(problem.a, problem.lda, problem.rows, kGemmTileRows);
-        panel_b[iproblem] = panel_index(problem.b, problem.ldb, problem.cols, tile_cols);
+        const Count3Product& problem = problems[iproblem];
+        panel_a[iproblem] = panel_index(hist2 + problem.a_offset, ncols2, problem.rows, kCount3GemmTileRows);
+        panel_b[iproblem] = panel_index(hist3 + problem.b_offset, ncols3, problem.cols, tile_cols);
     }
 
     // The blocks of C, column panel by column panel, so that the threads
@@ -481,13 +483,13 @@ void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t de
     };
     std::vector<Block> blocks;
     for (size_t iproblem = 0; iproblem < nproblems; iproblem++) {
-        const GemmProblem& problem = problems[iproblem];
-        const size_t ntile_rows = (problem.rows + kGemmTileRows - 1) / kGemmTileRows;
+        const Count3Product& problem = problems[iproblem];
+        const size_t ntile_rows = (problem.rows + kCount3GemmTileRows - 1) / kCount3GemmTileRows;
         const size_t ntile_cols = (problem.cols + tile_cols - 1) / tile_cols;
         for (size_t tile_col0 = 0; tile_col0 < ntile_cols; tile_col0 += block_tile_cols) {
             const size_t nblock_tile_cols = std::min(block_tile_cols, ntile_cols - tile_col0);
             for (size_t tile_row0 = 0; tile_row0 < ntile_rows; tile_row0 += block_tile_rows) {
-                if (problem.upper && tile_row0 * kGemmTileRows >= std::min(problem.cols, (tile_col0 + nblock_tile_cols) * tile_cols)) continue;
+                if (problem.symmetric && tile_row0 * kCount3GemmTileRows >= std::min(problem.cols, (tile_col0 + nblock_tile_cols) * tile_cols)) continue;
                 blocks.push_back({iproblem, tile_row0, std::min(block_tile_rows, ntile_rows - tile_row0), tile_col0, nblock_tile_cols});
             }
         }
@@ -516,7 +518,7 @@ void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t de
         const size_t part_depth = (ndepth + nparts - 1) / nparts;
         const size_t depth_begin = std::min(ndepth, part * part_depth), depth_end = std::min(ndepth, depth_begin + part_depth);
         if (depth_begin < depth_end)
-            HWY_DYNAMIC_DISPATCH(GemmPack)(panels.data(), panels.size(), depth0, depth_begin, depth_end, ndepth, packed);
+            HWY_DYNAMIC_DISPATCH(Count3GemmPack)(panels.data(), panels.size(), depth0, depth_begin, depth_end, ndepth, packed);
 #ifdef _OPENMP
 #pragma omp barrier
 #endif
@@ -527,14 +529,14 @@ void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t de
 #endif
         for (long iblock = 0; iblock < static_cast<long>(blocks.size()); iblock++) {
             const Block& block = blocks[static_cast<size_t>(iblock)];
-            const GemmProblem& problem = problems[block.problem];
-            const size_t row0 = block.tile_row0 * kGemmTileRows, col0 = block.tile_col0 * tile_cols;
-            HWY_DYNAMIC_DISPATCH(GemmPanel)(packed + panels[panel_a[block.problem]].offset + block.tile_row0 * kGemmTileRows * ndepth,
+            const Count3Product& problem = problems[block.problem];
+            const size_t row0 = block.tile_row0 * kCount3GemmTileRows, col0 = block.tile_col0 * tile_cols;
+            HWY_DYNAMIC_DISPATCH(Count3GemmPanel)(packed + panels[panel_a[block.problem]].offset + block.tile_row0 * kCount3GemmTileRows * ndepth,
                                             packed + panels[panel_b[block.problem]].offset + block.tile_col0 * tile_cols * ndepth,
                                             ndepth, block.ntile_rows, block.ntile_cols,
-                                            std::min(block.ntile_rows * kGemmTileRows, problem.rows - row0),
+                                            std::min(block.ntile_rows * kCount3GemmTileRows, problem.rows - row0),
                                             std::min(block.ntile_cols * tile_cols, problem.cols - col0),
-                                            problem.c + row0 * problem.ldc + col0, problem.ldc);
+                                            out + problem.c_offset + row0 * problem.cols + col0, problem.cols);
         }
     }
 }
@@ -651,20 +653,6 @@ void count3(const Count3Args& args) {
         std::vector<double> hist2(nrows * ncols2), hist3(nrows * ncols3);
         std::vector<double> products(plan.size, 0.);
 
-        std::vector<GemmProblem> problems(plan.products.size());
-        for (size_t iproduct = 0; iproduct < plan.products.size(); iproduct++) {
-            const Count3Product& product = plan.products[iproduct];
-            GemmProblem& problem = problems[iproduct];
-            problem.rows = product.rows;
-            problem.cols = product.cols;
-            problem.a = hist2.data() + product.a_offset;
-            problem.lda = ncols2;
-            problem.b = hist3.data() + product.b_offset;
-            problem.ldb = ncols3;
-            problem.c = products.data() + product.c_offset;
-            problem.ldc = product.cols;
-            problem.upper = product.symmetric;
-        }
 
         // The leg (1, 2) is not swept with the same legs.
         Count3Leg leg12;
@@ -683,7 +671,7 @@ void count3(const Count3Args& args) {
             if (swept13) leg13.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(same_mesh23 ? mesh2 : mesh3, leg13.with_theta, args.nthreads));
         }
         std::vector<Count3Scratch> scratches(static_cast<size_t>(std::max(args.nthreads, 1)));
-        GemmWorkspace workspace;
+        Count3GemmWorkspace workspace;
 
         for (size_t start = 0; start < primaries.size(); start += nrows) {
             const long nbatch = static_cast<long>(std::min(nrows, primaries.size() - start));
@@ -715,7 +703,8 @@ void count3(const Count3Args& args) {
                     for (size_t icol = 0; icol < ncols3; icol++) row2[icol] = w1 * row3[icol];
             }
 
-            gemm_tn_accumulate(problems.data(), problems.size(), static_cast<size_t>(nbatch), args.nthreads, workspace);
+            count3_gemm(plan.products.data(), plan.products.size(), hist2.data(), ncols2, hist3.data(), ncols3,
+                        static_cast<size_t>(nbatch), products.data(), args.nthreads, workspace);
         }
 
         count3_contract(batch, layout, plan, products.data(), args.out);

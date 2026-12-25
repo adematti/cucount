@@ -89,11 +89,20 @@ __global__ void count3_list_primaries_kernel(Mesh mesh1, const unsigned int *chu
 // Phase 1: histograms, one block per primary
 // ============================================================================
 
+// One leg of the triplet counts as the histograms sweep it, as the CPU
+// Count3Leg: the mesh of its secondaries, its selection and veto, and its
+// binning.
+struct Count3Leg {
+    Mesh mesh;
+    MeshAttrs mattrs;
+    SelectionAttrs sattrs, veto;
+    BinAttrs battrs;
+};
+
+// The primaries' mesh, and the legs (1, 2) and (1, 3).
 struct Count3Legs {
-    Mesh mesh1, mesh2, mesh3;
-    MeshAttrs mattrs2, mattrs3;
-    SelectionAttrs sattrs12, sattrs13, veto12, veto13;
-    BinAttrs battrs12, battrs13;
+    Mesh mesh1;
+    Count3Leg leg12, leg13;
 };
 
 
@@ -127,24 +136,25 @@ __device__ inline unsigned long long block_exclusive_scan(unsigned long long val
 }
 
 
-// Adds one secondary to a primary's histogram row (leg 0 for (1, 2), 1 for
-// (1, 3)): its weight, times weight1, in its separation bin, or with
-// multipoles its projections onto the harmonics of the primary's local frame,
-// order by order, in the columns of count3_batch.h.
+// Adds one secondary of leg to a primary's histogram row: its weight, times
+// weight1, in its separation bin, or with multipoles its projections onto the
+// harmonics of the primary's local frame, order by order, in the columns of
+// count3_batch.h of leg ileg (0 for (1, 2), 1 for (1, 3); a literal, so that
+// the columns are constants).
 __device__ inline void add_pair_weight(
-    FLOAT *row,
-    FLOAT weight1,
-    int leg,
-    const FLOAT local_frame[3][NDIM],
-    FLOAT *sposition1,
-    FLOAT *sposition2,
+    const Count3Leg &leg,
+    int ileg,
     FLOAT *position1,
+    FLOAT *sposition1,
     FLOAT *position2,
+    FLOAT *sposition2,
     const FLOAT *value2,
-    const IndexValue &index_value2,
-    const BinAttrs &battrs,
-    const MeshAttrs &mattrs)
+    const FLOAT local_frame[3][NDIM],
+    FLOAT weight1,
+    FLOAT *row)
 {
+    const BinAttrs &battrs = leg.battrs;
+    const MeshAttrs &mattrs = leg.mattrs;
     if (battrs.ndim == 0) return;
 
     FLOAT diff[NDIM];
@@ -173,7 +183,7 @@ __device__ inline void add_pair_weight(
     const int ibin = get_bin_index(&battrs, 0, value);
     if (ibin < 0) return;
 
-    FLOAT weight = cucount::pairmath::get_particle_weight(value2, index_value2);
+    FLOAT weight = cucount::pairmath::get_particle_weight(value2, leg.mesh.index_value);
     if (weight == (FLOAT)0.) return;
     weight *= weight1;
 
@@ -207,7 +217,7 @@ __device__ inline void add_pair_weight(
     // Order by order, Pbar_ell^m(mu) by its recursion in ell and cos(m phi),
     // sin(m phi) by angle addition: unrolled, every index is a constant and
     // nothing leaves the registers (arrays indexed at run time would).
-    const int ellmax = leg ? device_layout.ellmax2 : device_layout.ellmax1;
+    const int ellmax = ileg ? device_layout.ellmax2 : device_layout.ellmax1;
     const int mmax = device_batch.norders - 1;
     const FLOAT sin_theta = sqrt(MAX((FLOAT)0., (FLOAT)1. - mu * mu));
     FLOAT cos_m = (FLOAT)1., sin_m = (FLOAT)0., pbar_mm = (FLOAT)1.;
@@ -220,7 +230,7 @@ __device__ inline void add_pair_weight(
             cos_m = cos_next;
             pbar_mm *= device_pbar.diagonal[m] * sin_theta;
         }
-        FLOAT *bin_row = row + (size_t)ibin * device_batch.bin_stride[leg][m];
+        FLOAT *bin_row = row + (size_t)ibin * device_batch.bin_stride[ileg][m];
         FLOAT pbar_previous = (FLOAT)0., pbar = pbar_mm;
         #pragma unroll
         for (int ell = m; ell < MMAX_SIZE; ell++) {
@@ -234,35 +244,34 @@ __device__ inline void add_pair_weight(
                 pbar_previous = pbar;
                 pbar = pbar_next;
             }
-            const int icos = device_batch.column[leg][ell][m][0];
+            const int icos = device_batch.column[ileg][ell][m][0];
             if (icos < 0) continue;
             const FLOAT amplitude = weight * pbar;
             atomicAdd(&bin_row[icos], amplitude * cos_m);
-            if (m > 0) atomicAdd(&bin_row[device_batch.column[leg][ell][m][1]], amplitude * sin_m);
+            if (m > 0) atomicAdd(&bin_row[device_batch.column[ileg][ell][m][1]], amplitude * sin_m);
         }
     }
 }
 
 
-// One leg of a primary, by the whole block: the cells within reach, in the
+// Adds the secondaries of leg ileg to a primary's histogram row, as sweep_leg
+// in cpu/src/count3.cpp, by the whole block: the cells within reach, in the
 // order of for_each_window_cell, a chunk of blockDim.x at a time, their
 // particles flattened and shared between the threads.
 __device__ inline void sweep_leg(
-    FLOAT *row,
-    FLOAT weight1,
-    int leg,
-    const FLOAT local_frame[3][NDIM],
+    const Count3Leg &leg,
+    int ileg,
     FLOAT *position1,
     FLOAT *sposition1,
-    const Mesh &mesh,
-    const MeshAttrs &mattrs,
-    const SelectionAttrs &sattrs,
-    const SelectionAttrs &veto,
-    const BinAttrs &battrs,
+    const FLOAT local_frame[3][NDIM],
+    FLOAT weight1,
+    FLOAT *row,
     unsigned long long *cell_start,
     unsigned long long *cell_first,
     unsigned long long *warp_sums)
 {
+    const Mesh &mesh = leg.mesh;
+    const MeshAttrs &mattrs = leg.mattrs;
     const CellWindow window = get_cell_window(mattrs, position1, sposition1);
     const size_t ncells = (size_t)window.ncells;
 
@@ -294,11 +303,10 @@ __device__ inline void sweep_leg(
             FLOAT *sposition = &(mesh.spositions[NDIM * index]);
             const FLOAT *value = &(mesh.values[mesh.index_value.size * index]);
 
-            if (!is_selected_pair(sposition1, sposition, position1, position, sattrs, mattrs)) continue;
-            if (veto.ndim && is_selected_pair(sposition1, sposition, position1, position, veto, mattrs)) continue;
+            if (!is_selected_pair(sposition1, sposition, position1, position, leg.sattrs, mattrs)) continue;
+            if (leg.veto.ndim && is_selected_pair(sposition1, sposition, position1, position, leg.veto, mattrs)) continue;
 
-            add_pair_weight(row, weight1, leg, local_frame, sposition1, sposition, position1, position,
-                            value, mesh.index_value, battrs, mattrs);
+            add_pair_weight(leg, ileg, position1, sposition1, position, sposition, value, local_frame, weight1, row);
         }
         __syncthreads();
     }
@@ -329,14 +337,12 @@ __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_ker
     const FLOAT w1 = get_primary_weight(legs.mesh1, i1);
 
     FLOAT local_frame[3][NDIM];
-    build_los_frame(sposition1, get_count3_los(legs.battrs12, legs.battrs13), local_frame);
+    build_los_frame(sposition1, get_count3_los(legs.leg12.battrs, legs.leg13.battrs), local_frame);
 
     FLOAT *row2 = hist2 + row * device_batch.ncols[0], *row3 = hist3 + row * device_batch.ncols[1];
     if (!device_batch.same_legs)
-        sweep_leg(row2, w1, 0, local_frame, position1, sposition1, legs.mesh2, legs.mattrs2,
-                  legs.sattrs12, legs.veto12, legs.battrs12, cell_start, cell_first, warp_sums);
-    sweep_leg(row3, (FLOAT)1., 1, local_frame, position1, sposition1, legs.mesh3, legs.mattrs3,
-              legs.sattrs13, legs.veto13, legs.battrs13, cell_start, cell_first, warp_sums);
+        sweep_leg(legs.leg12, 0, position1, sposition1, local_frame, w1, row2, cell_start, cell_first, warp_sums);
+    sweep_leg(legs.leg13, 1, position1, sposition1, local_frame, (FLOAT)1., row3, cell_start, cell_first, warp_sums);
     if (device_batch.same_legs) {
         __syncthreads();
         for (size_t icol = threadIdx.x; icol < device_batch.ncols[1]; icol += blockDim.x) row2[icol] = w1 * row3[icol];
@@ -350,10 +356,8 @@ __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_ker
 
 // A product of the plan as the kernel reads it, from device memory: its tiles
 // are those of the grid from tiles_begin on, tile_cols of them per row of tiles.
-struct Count3GemmProblem {
-    size_t a_offset, b_offset, c_offset, rows, cols;
-    size_t tiles_begin, tile_cols;
-    bool symmetric;
+struct Count3GemmProblem : Count3Product {
+    size_t tiles_begin = 0, tile_cols = 0;
 };
 
 
@@ -364,14 +368,9 @@ static std::vector<Count3GemmProblem> make_count3_gemm_problems(const Count3Plan
     *ntiles = 0;
     for (const Count3Product &product : plan.products) {
         Count3GemmProblem problem;
-        problem.a_offset = product.a_offset;
-        problem.b_offset = product.b_offset;
-        problem.c_offset = product.c_offset;
-        problem.rows = product.rows;
-        problem.cols = product.cols;
+        static_cast<Count3Product &>(problem) = product;
         problem.tiles_begin = *ntiles;
         problem.tile_cols = (product.cols + COUNT3_GEMM_TILE - 1) / COUNT3_GEMM_TILE;
-        problem.symmetric = product.symmetric;
         *ntiles += (product.rows + COUNT3_GEMM_TILE - 1) / COUNT3_GEMM_TILE * problem.tile_cols;
         problems.push_back(problem);
     }
@@ -556,18 +555,10 @@ void count3(
 
     Count3Legs legs;
     legs.mesh1 = mesh1;
-    legs.mesh2 = mesh2;
-    legs.mesh3 = mesh3;
-    legs.mattrs2 = attrs.mattrs2;
-    legs.mattrs3 = attrs.mattrs3;
-    legs.sattrs12 = attrs.sattrs12;
-    legs.sattrs13 = attrs.sattrs13;
-    legs.veto12 = attrs.veto12;
-    legs.veto13 = attrs.veto13;
-    legs.battrs12 = attrs.battrs12;
-    legs.battrs13 = attrs.battrs13;
-    copy_bin_attrs_to_device(&legs.battrs12, &attrs.battrs12, buffer);
-    copy_bin_attrs_to_device(&legs.battrs13, &attrs.battrs13, buffer);
+    legs.leg12 = {mesh2, attrs.mattrs2, attrs.sattrs12, attrs.veto12, attrs.battrs12};
+    legs.leg13 = {mesh3, attrs.mattrs3, attrs.sattrs13, attrs.veto13, attrs.battrs13};
+    copy_bin_attrs_to_device(&legs.leg12.battrs, &attrs.battrs12, buffer);
+    copy_bin_attrs_to_device(&legs.leg13.battrs, &attrs.battrs13, buffer);
 
     CUDA_CHECK(cudaMemcpyToSymbolAsync(device_layout, &layout, sizeof(Count3PoleLayout), 0, cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyToSymbolAsync(device_batch, &batch, sizeof(Count3Batch), 0, cudaMemcpyHostToDevice, stream));
@@ -655,6 +646,6 @@ void count3(
 
     my_device_free(primaries, buffer);
     my_device_free(chunk_counts, buffer);
-    free_device_bin_attrs(&legs.battrs12, buffer);
-    free_device_bin_attrs(&legs.battrs13, buffer);
+    free_device_bin_attrs(&legs.leg12.battrs, buffer);
+    free_device_bin_attrs(&legs.leg13.battrs, buffer);
 }
