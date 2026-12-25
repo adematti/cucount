@@ -1,7 +1,7 @@
-// Cell indices, candidate windows and pair geometry of the cell meshes, shared
-// by the CUDA kernels and the CPU scalar paths, so that both bucket particles
-// into the same cells and visit the same candidates. The walks over the cells
-// stay with each backend, as the two meshes are laid out differently.
+// The cell meshes of both backends: cell indices, the particles of a Mesh,
+// the window of cells around a particle and the walk over it, and the pair
+// geometry, so that the CUDA kernels and the CPU paths bucket particles into
+// the same cells and visit the same candidates, in the same order.
 //
 // Written with the ternaries of common.h's MIN and MAX, which only the CUDA
 // sources see (the compiler turns them into integer min / max instructions).
@@ -191,6 +191,100 @@ CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, cons
 
     if (bounds[0] < 0) bounds[0] = 0;
     if (bounds[1] >= (int)mattrs.meshsize[0]) bounds[1] = (int)mattrs.meshsize[0] - 1;
+}
+
+
+// The cells of a mesh: meshsize[0] x meshsize[1] on an angular mesh, the
+// three axes on a cartesian one.
+CUCOUNT_HOST_DEVICE inline size_t mesh_ncells(const MeshAttrs &mattrs) {
+    size_t ncells = mattrs.meshsize[0] * mattrs.meshsize[1];
+    if (mattrs.type != MESH_ANGULAR) ncells *= mattrs.meshsize[2];
+    return ncells;
+}
+
+
+// The position, the position on the unit sphere and the values (null without
+// values) of particle iparticle of a mesh, in cell order.
+CUCOUNT_HOST_DEVICE inline const double *mesh_position(const Mesh &mesh, size_t iparticle) {
+    return mesh.positions + NDIM * iparticle;
+}
+
+CUCOUNT_HOST_DEVICE inline const double *mesh_sposition(const Mesh &mesh, size_t iparticle) {
+    return mesh.spositions + NDIM * iparticle;
+}
+
+CUCOUNT_HOST_DEVICE inline const double *mesh_value(const Mesh &mesh, size_t iparticle) {
+    return mesh.index_value.size ? mesh.values + mesh.index_value.size * iparticle : nullptr;
+}
+
+
+// The window of cells that can hold a neighbour within smax of a particle:
+// bounds[2 * axis] to bounds[2 * axis + 1] along each axis, inclusive, before
+// any periodic wrapping, and shape[axis] cells, ncells in all. An angular
+// window has one cell along the third axis.
+struct CellWindow {
+    int bounds[2 * NDIM];
+    int shape[NDIM];
+    int ncells;
+};
+
+CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, const double *position, const double *sposition) {
+    CellWindow window;
+    window.bounds[4] = window.bounds[5] = 0;
+    if (mattrs.type == MESH_ANGULAR) set_angular_bounds(sposition, mattrs, window.bounds);
+    else set_cartesian_bounds(position, mattrs, window.bounds);
+    window.ncells = 1;
+    CUCOUNT_UNROLL
+    for (int axis = 0; axis < NDIM; axis++) {
+        const int extent = window.bounds[2 * axis + 1] - window.bounds[2 * axis] + 1;
+        window.shape[axis] = (extent > 0) ? extent : 0;
+        window.ncells *= window.shape[axis];
+    }
+    return window;
+}
+
+
+// What the cell index along one axis adds to the index of the cell: wrapped on
+// a periodic axis (all three on a cartesian mesh, which the bounds clamp when
+// it is not periodic; phi on an angular one), times the cells of the axes that
+// run faster.
+CUCOUNT_HOST_DEVICE inline size_t get_cell_offset(const MeshAttrs &mattrs, int axis, int index) {
+    if (mattrs.type == MESH_ANGULAR) {
+        if (axis == 0) return (size_t)index * mattrs.meshsize[1];
+        if (axis == 1) return (size_t)wrap_periodic_int(index, (int)mattrs.meshsize[1]);
+        return 0;
+    }
+    size_t stride = 1;
+    for (int faster = axis + 1; faster < NDIM; faster++) stride *= mattrs.meshsize[faster];
+    return (size_t)wrap_periodic_int(index, (int)mattrs.meshsize[axis]) * stride;
+}
+
+
+// The cell of the iwindow-th cell of the window, 0 <= iwindow < ncells, the
+// last axis running fastest: the order of for_each_window_cell.
+CUCOUNT_HOST_DEVICE inline size_t get_window_cell(const MeshAttrs &mattrs, const CellWindow &window, int iwindow) {
+    const int index2 = window.bounds[4] + iwindow % window.shape[2];
+    iwindow /= window.shape[2];
+    const int index1 = window.bounds[2] + iwindow % window.shape[1];
+    const int index0 = window.bounds[0] + iwindow / window.shape[1];
+    return get_cell_offset(mattrs, 0, index0) + get_cell_offset(mattrs, 1, index1) + get_cell_offset(mattrs, 2, index2);
+}
+
+
+// Call op(icell) for each cell of the window, in the order of get_window_cell.
+// (A CUDA kernel passes a device lambda: the host side of this template is
+// never called with one.)
+CUCOUNT_EXEC_CHECK_DISABLE
+template <class Op>
+CUCOUNT_HOST_DEVICE inline void for_each_window_cell(const MeshAttrs &mattrs, const CellWindow &window, Op &&op) {
+    for (int index0 = window.bounds[0]; index0 <= window.bounds[1]; index0++) {
+        const size_t offset0 = get_cell_offset(mattrs, 0, index0);
+        for (int index1 = window.bounds[2]; index1 <= window.bounds[3]; index1++) {
+            const size_t offset1 = offset0 + get_cell_offset(mattrs, 1, index1);
+            for (int index2 = window.bounds[4]; index2 <= window.bounds[5]; index2++)
+                op(offset1 + get_cell_offset(mattrs, 2, index2));
+        }
+    }
 }
 
 

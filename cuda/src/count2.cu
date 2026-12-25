@@ -501,7 +501,6 @@ struct Count2Op {
 
 // The block adds to its histogram in block_counts if block_histograms, else to
 // the histogram of all blocks, counts.
-template <MESH_TYPE TARGET_MESH_TYPE>
 __global__ void count2_kernel(
     FLOAT *counts,
     FLOAT *block_counts,
@@ -546,7 +545,7 @@ __global__ void count2_kernel(
             mattrs
         };
 
-        for_each_candidate<TARGET_MESH_TYPE>(
+        for_each_candidate(
             position1,
             sposition1,
             mesh2,
@@ -596,20 +595,11 @@ void count2(
 
     int nblocks, nthreads_per_block;
 
-    if (mattrs.type == MESH_ANGULAR) {
-        CONFIGURE_KERNEL_LAUNCH(
-            count2_kernel<MESH_ANGULAR>,
-            nblocks,
-            nthreads_per_block,
-            buffer);
-    }
-    else {
-        CONFIGURE_KERNEL_LAUNCH(
-            count2_kernel<MESH_CARTESIAN>,
-            nblocks,
-            nthreads_per_block,
-            buffer);
-    }
+    CONFIGURE_KERNEL_LAUNCH(
+        count2_kernel,
+        nblocks,
+        nthreads_per_block,
+        buffer);
 
     cudaEvent_t start, stop;
     float elapsed_time;
@@ -652,40 +642,21 @@ void count2(
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    if (mattrs.type == MESH_ANGULAR) {
-        count2_kernel<MESH_ANGULAR><<<
-            nblocks,
-            nthreads_per_block,
-            0,
-            stream>>>(
-                counts,
-                block_counts,
-                block_histograms,
-                csize,
-                list_mesh[0],
-                list_mesh[1],
-                mattrs,
-                sattrs,
-                device_battrs,
-                device_wattrs);
-    }
-    else {
-        count2_kernel<MESH_CARTESIAN><<<
-            nblocks,
-            nthreads_per_block,
-            0,
-            stream>>>(
-                counts,
-                block_counts,
-                block_histograms,
-                csize,
-                list_mesh[0],
-                list_mesh[1],
-                mattrs,
-                sattrs,
-                device_battrs,
-                device_wattrs);
-    }
+    count2_kernel<<<
+        nblocks,
+        nthreads_per_block,
+        0,
+        stream>>>(
+            counts,
+            block_counts,
+            block_histograms,
+            csize,
+            list_mesh[0],
+            list_mesh[1],
+            mattrs,
+            sattrs,
+            device_battrs,
+            device_wattrs);
 
     CUDA_CHECK(cudaDeviceSynchronize());
 

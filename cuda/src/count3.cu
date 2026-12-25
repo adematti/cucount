@@ -250,10 +250,9 @@ __device__ inline void add_pair_weight(
 }
 
 
-// One leg of a primary, by the whole block: the cells within reach, as
-// for_each_candidate sweeps them, a chunk of blockDim.x at a time, their
+// One leg of a primary, by the whole block: the cells within reach, in the
+// order of for_each_window_cell, a chunk of blockDim.x at a time, their
 // particles flattened and shared between the threads.
-template <MESH_TYPE MESH_TYPE_TARGET>
 __device__ inline void sweep_leg(
     FLOAT *row,
     FLOAT weight1,
@@ -270,40 +269,16 @@ __device__ inline void sweep_leg(
     unsigned long long *cell_first,
     unsigned long long *warp_sums)
 {
-    int bounds[2 * NDIM];
-    int extent[NDIM] = {1, 1, 1};
-    if constexpr (MESH_TYPE_TARGET == MESH_ANGULAR) {
-        set_angular_bounds(sposition1, mattrs, bounds);
-        extent[0] = MAX(bounds[1] - bounds[0] + 1, 0);
-        extent[1] = MAX(bounds[3] - bounds[2] + 1, 0);
-    }
-    else {
-        set_cartesian_bounds(position1, mattrs, bounds);
-        for (int axis = 0; axis < NDIM; axis++) extent[axis] = MAX(bounds[2 * axis + 1] - bounds[2 * axis] + 1, 0);
-    }
-    const size_t ncells = (size_t)extent[0] * (size_t)extent[1] * (size_t)extent[2];
+    const CellWindow window = get_cell_window(mattrs, position1, sposition1);
+    const size_t ncells = (size_t)window.ncells;
 
     for (size_t cell0 = 0; cell0 < ncells; cell0 += blockDim.x) {
         const size_t icell_local = cell0 + threadIdx.x;
         unsigned long long np = 0ull, cum = 0ull;
         if (icell_local < ncells) {
-            size_t icell;
-            if constexpr (MESH_TYPE_TARGET == MESH_ANGULAR) {
-                const int icth = bounds[0] + (int)(icell_local / (size_t)extent[1]);
-                const int iphi = bounds[2] + (int)(icell_local % (size_t)extent[1]);
-                icell = (size_t)wrap_periodic_int(iphi, (int)mattrs.meshsize[1]) + (size_t)icth * mattrs.meshsize[1];
-            }
-            else {
-                const size_t extent_yz = (size_t)extent[1] * (size_t)extent[2];
-                const int ix = bounds[0] + (int)(icell_local / extent_yz);
-                const int iy = bounds[2] + (int)((icell_local % extent_yz) / (size_t)extent[2]);
-                const int iz = bounds[4] + (int)(icell_local % (size_t)extent[2]);
-                icell = ((size_t)wrap_periodic_int(ix, (int)mattrs.meshsize[0]) * mattrs.meshsize[1]
-                         + (size_t)wrap_periodic_int(iy, (int)mattrs.meshsize[1])) * mattrs.meshsize[2]
-                        + (size_t)wrap_periodic_int(iz, (int)mattrs.meshsize[2]);
-            }
-            np = mesh.nparticles[icell];
+            const size_t icell = get_window_cell(mattrs, window, (int)icell_local);
             cum = mesh.cumnparticles[icell];
+            np = mesh.cumnparticles[icell + 1] - cum;
         }
         unsigned long long total;
         const unsigned long long start = block_exclusive_scan(np, warp_sums, &total);
@@ -342,7 +317,6 @@ __device__ inline void sweep_leg(
 // the primary's weight is that of hist2. The rows are in global memory, not
 // shared memory: on sm_80 an FP64 atomicAdd to shared memory is a
 // compare-and-swap loop, one to global memory a reduction that L2 carries out.
-template <MESH_TYPE MESH_TYPE_2, MESH_TYPE MESH_TYPE_3>
 __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_kernel(
     const unsigned int *primaries,
     size_t start,
@@ -365,10 +339,10 @@ __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_ker
 
     FLOAT *row2 = hist2 + row * device_batch.ncols[0], *row3 = hist3 + row * device_batch.ncols[1];
     if (!device_batch.same_legs)
-        sweep_leg<MESH_TYPE_2>(row2, w1, 0, local_frame, position1, sposition1, legs.mesh2, legs.mattrs2,
-                               legs.sattrs12, legs.veto12, legs.battrs12, cell_start, cell_first, warp_sums);
-    sweep_leg<MESH_TYPE_3>(row3, (FLOAT)1., 1, local_frame, position1, sposition1, legs.mesh3, legs.mattrs3,
-                           legs.sattrs13, legs.veto13, legs.battrs13, cell_start, cell_first, warp_sums);
+        sweep_leg(row2, w1, 0, local_frame, position1, sposition1, legs.mesh2, legs.mattrs2,
+                  legs.sattrs12, legs.veto12, legs.battrs12, cell_start, cell_first, warp_sums);
+    sweep_leg(row3, (FLOAT)1., 1, local_frame, position1, sposition1, legs.mesh3, legs.mattrs3,
+              legs.sattrs13, legs.veto13, legs.battrs13, cell_start, cell_first, warp_sums);
     if (device_batch.same_legs) {
         __syncthreads();
         for (size_t icol = threadIdx.x; icol < device_batch.ncols[1]; icol += blockDim.x) row2[icol] = w1 * row3[icol];
@@ -550,14 +524,13 @@ size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1)
 }
 
 
-template <MESH_TYPE MESH_TYPE_2, MESH_TYPE MESH_TYPE_3>
 static void launch_count3_histograms(
     const unsigned int *primaries, size_t start, size_t nbatch, FLOAT *hist2, FLOAT *hist3,
     const Count3Legs &legs, const Count3Batch &batch, cudaStream_t stream)
 {
     if (!batch.same_legs) CUDA_CHECK(cudaMemsetAsync(hist2, 0, nbatch * batch.ncols[0] * sizeof(FLOAT), stream));
     CUDA_CHECK(cudaMemsetAsync(hist3, 0, nbatch * batch.ncols[1] * sizeof(FLOAT), stream));
-    count3_histogram_kernel<MESH_TYPE_2, MESH_TYPE_3>
+    count3_histogram_kernel
         <<<(unsigned int)nbatch, COUNT3_HISTOGRAM_THREADS, 0, stream>>>(primaries, start, hist2, hist3, legs);
 }
 
@@ -649,18 +622,7 @@ void count3(
         for (size_t start = 0; start < nprimaries; start += nrows) {
             const size_t nbatch = MIN(nrows, nprimaries - start);
 
-            if (attrs.mattrs2.type == MESH_ANGULAR && attrs.mattrs3.type == MESH_ANGULAR)
-                launch_count3_histograms<MESH_ANGULAR, MESH_ANGULAR>(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
-            else if (attrs.mattrs2.type == MESH_ANGULAR && attrs.mattrs3.type == MESH_CARTESIAN)
-                launch_count3_histograms<MESH_ANGULAR, MESH_CARTESIAN>(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
-            else if (attrs.mattrs2.type == MESH_CARTESIAN && attrs.mattrs3.type == MESH_ANGULAR)
-                launch_count3_histograms<MESH_CARTESIAN, MESH_ANGULAR>(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
-            else if (attrs.mattrs2.type == MESH_CARTESIAN && attrs.mattrs3.type == MESH_CARTESIAN)
-                launch_count3_histograms<MESH_CARTESIAN, MESH_CARTESIAN>(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
-            else {
-                log_message(LOG_LEVEL_ERROR, "count3: unsupported mesh type.\n");
-                exit(EXIT_FAILURE);
-            }
+            launch_count3_histograms(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
             CUDA_CHECK(cudaGetLastError());
 
             size_t nparts = count3_gemm_nparts(ntiles, nbatch);

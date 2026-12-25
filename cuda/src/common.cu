@@ -107,74 +107,6 @@ void copy_particles_to_host(Particles particles, Particles *host_particles, int 
 }
 
 
-void copy_mesh_to_device(Mesh mesh, Mesh *device_mesh, int mode) {
-    if (mode == 2) {
-        *device_mesh = mesh;
-    } else {
-        CUDA_CHECK(cudaMalloc((void**) device_mesh, sizeof(Mesh)));
-        CUDA_CHECK(cudaMemcpy(device_mesh, &mesh, sizeof(Mesh), cudaMemcpyHostToDevice));
-    }
-    if (mode == 1) {
-        device_mesh->nparticles = mesh.nparticles;
-        device_mesh->cumnparticles = mesh.cumnparticles;
-        device_mesh->spositions = mesh.spositions;
-        device_mesh->positions = mesh.positions;
-        device_mesh->values = mesh.values;
-    }
-    else {
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->nparticles), mesh.size * sizeof(size_t)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->nparticles, mesh.nparticles, mesh.size * sizeof(size_t), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->cumnparticles), mesh.size * sizeof(size_t)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->cumnparticles, mesh.cumnparticles, mesh.size * sizeof(size_t), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->spositions), NDIM * mesh.total_nparticles * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->spositions, mesh.spositions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->positions), NDIM * mesh.total_nparticles * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->positions, mesh.positions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyHostToDevice));
-
-        size_t nvalues = mesh.index_value.size;
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->values), mesh.total_nparticles * nvalues * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->values, mesh.values, mesh.total_nparticles * nvalues * sizeof(FLOAT), cudaMemcpyHostToDevice));
-    }
-}
-
-
-void copy_mesh_to_host(Mesh mesh, Mesh *host_mesh, int mode) {
-    if (mode == 2) {
-        *host_mesh = mesh;
-    } else {
-        CUDA_CHECK(cudaMemcpy(host_mesh, &mesh, sizeof(Mesh), cudaMemcpyDeviceToHost));
-    }
-    if (mode == 1) {
-        host_mesh->nparticles = mesh.nparticles;
-        host_mesh->cumnparticles = mesh.cumnparticles;
-        host_mesh->spositions = mesh.spositions;
-        host_mesh->positions = mesh.positions;
-        host_mesh->values = mesh.values;
-    }
-    else {
-        host_mesh->nparticles = (size_t*) my_malloc(mesh.size * sizeof(size_t));
-        CUDA_CHECK(cudaMemcpy(host_mesh->nparticles, mesh.nparticles, mesh.size * sizeof(size_t), cudaMemcpyDeviceToHost));
-
-        host_mesh->cumnparticles = (size_t*) my_malloc(mesh.size * sizeof(size_t));
-        CUDA_CHECK(cudaMemcpy(host_mesh->cumnparticles, mesh.cumnparticles, mesh.size * sizeof(size_t), cudaMemcpyDeviceToHost));
-
-        host_mesh->spositions = (FLOAT*) my_malloc(NDIM * mesh.total_nparticles * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->spositions, mesh.spositions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-        host_mesh->positions = (FLOAT*) my_malloc(NDIM * mesh.total_nparticles * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->positions, mesh.positions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-        size_t nvalues = mesh.index_value.size;
-        host_mesh->values = (FLOAT*) my_malloc(mesh.total_nparticles * nvalues * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->values, mesh.values, mesh.total_nparticles * nvalues * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-    }
-}
-
-
 void free_device_particles(Particles *particles) {
     // Free GPU memory
     CUDA_CHECK(cudaFree(particles->positions));
@@ -184,7 +116,6 @@ void free_device_particles(Particles *particles) {
 
 void free_device_mesh(Mesh *mesh) {
     // Free GPU memory
-    CUDA_CHECK(cudaFree(mesh->nparticles));
     CUDA_CHECK(cudaFree(mesh->cumnparticles));
     CUDA_CHECK(cudaFree(mesh->spositions));
     CUDA_CHECK(cudaFree(mesh->positions));
@@ -196,15 +127,6 @@ void free_host_particles(Particles *particles) {
     // Free host memory
     free(particles->positions);
     free(particles->values);
-}
-
-void free_host_mesh(Mesh *mesh) {
-    // Free host memory
-    free(mesh->nparticles);
-    free(mesh->cumnparticles);
-    free(mesh->spositions);
-    free(mesh->positions);
-    free(mesh->values);
 }
 
 

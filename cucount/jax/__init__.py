@@ -303,14 +303,13 @@ def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs,
 
     # Two meshes
     meshsize = mattrs.meshsize.prod()
-    meshsize2 = 2 * meshsize
 
     # Estimate buffer size
     bufsize = 0
 
     # Buffer for mesh
-    # nparticles, cumnparticles
-    bufsize += 2 * meshsize2
+    # The counts of the cells and cumnparticles, each one entry more than the cells, for each mesh
+    bufsize += 2 * 2 * (meshsize + 1)
 
     # index, positions, spositions, values
     bufsize += sum(particle.positions.shape[0] for particle in particles)
@@ -318,7 +317,7 @@ def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs,
     bufsize += sum(particle.index_value.size * particle.positions.shape[0] for particle in particles)
 
     # Buffer for recursive scan
-    bufsize += 2 * 2 * (meshsize + 1024 - 1) // 1024
+    bufsize += 2 * 2 * (meshsize + 1 + 1024 - 1) // 1024
 
     # Buffer for angular upweights
     if wattrs.angular is not None:
@@ -476,15 +475,16 @@ def _count3close_no_shard(
     meshsize3 = int(np.prod(mattrs3.meshsize))
 
     bufsize = 0
-    bufsize += 2 * (meshsize1 + meshsize2 + meshsize3)
+    # The counts of the cells and cumnparticles, each one entry more than the cells, for each mesh
+    bufsize += 2 * (meshsize1 + meshsize2 + meshsize3 + 3)
 
     bufsize += sum(particle.positions.shape[0] for particle in particles)
     bufsize += 2 * sum(particle.positions.size for particle in particles)
     bufsize += sum(particle.index_value.size * particle.positions.shape[0] for particle in particles)
 
-    bufsize += 2 * ((meshsize1 + 1024 - 1) // 1024)
-    bufsize += 2 * ((meshsize2 + 1024 - 1) // 1024)
-    bufsize += 2 * ((meshsize3 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize1 + 1 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize2 + 1 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize3 + 1 + 1024 - 1) // 1024)
 
     if wattrs.angular is not None:
         bufsize += 2 * wattrs.angular.weight.size + 1
@@ -677,7 +677,8 @@ def _count3_no_shard(
     meshsize3 = int(np.prod(mattrs3.meshsize))
 
     bufsize = 0
-    bufsize += 2 * (meshsize1 + meshsize2 + meshsize3)
+    # The counts of the cells and cumnparticles, each one entry more than the cells, for each mesh
+    bufsize += 2 * (meshsize1 + meshsize2 + meshsize3 + 3)
 
     bufsize += sum(particle.positions.shape[0] for particle in particles)
     bufsize += 2 * sum(particle.positions.size for particle in particles)
@@ -686,9 +687,9 @@ def _count3_no_shard(
         for particle in particles
     )
 
-    bufsize += 2 * ((meshsize1 + 1024 - 1) // 1024)
-    bufsize += 2 * ((meshsize2 + 1024 - 1) // 1024)
-    bufsize += 2 * ((meshsize3 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize1 + 1 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize2 + 1 + 1024 - 1) // 1024)
+    bufsize += 2 * ((meshsize3 + 1 + 1024 - 1) // 1024)
 
     if wattrs.angular is not None:
         bufsize += 2 * wattrs.angular.weight.size + 1

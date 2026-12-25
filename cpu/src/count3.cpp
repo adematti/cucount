@@ -109,9 +109,11 @@ void count3(const Count3Args& args) {
     // Catalogues 2 and 3 the same particles (attrs.symmetric) on the same mesh:
     // one mesh serves both legs.
     const bool same_mesh23 = args.attrs.symmetric && same_mesh_attrs(args.attrs.mattrs2, args.attrs.mattrs3);
-    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
-    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
-    const ScalarMesh mesh3 = same_mesh23 ? ScalarMesh() : set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
+    Mesh mesh1{}, mesh2{}, mesh3{};
+    const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
+    mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
+    mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
+    if (!same_mesh23) mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 
@@ -127,7 +129,7 @@ void count3(const Count3Args& args) {
     std::vector<size_t> primaries;
     std::vector<double> weights1;
     for (size_t i1 = 0; i1 < mesh1.total_nparticles; i1++) {
-        const double* value1 = mesh1.value(i1);
+        const double* value1 = mesh_value(mesh1, i1);
         double w1 = 1.;
         if (mesh1.index_value.size_individual_weight)
             w1 *= value1[mesh1.index_value.start_individual_weight];
@@ -192,8 +194,8 @@ void count3(const Count3Args& args) {
 #endif
                 const size_t i1 = primaries[start + static_cast<size_t>(irow)];
                 const double w1 = weights1[start + static_cast<size_t>(irow)];
-                const double* position1 = mesh1.position(i1);
-                const double* sposition1 = mesh1.sposition(i1);
+                const double* position1 = mesh_position(mesh1, i1);
+                const double* sposition1 = mesh_sposition(mesh1, i1);
                 double* row2 = hist2.data() + static_cast<size_t>(irow) * ncols2;
                 double* row3 = hist3.data() + static_cast<size_t>(irow) * ncols3;
                 std::fill(row2, row2 + ncols2, 0.);

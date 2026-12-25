@@ -9,11 +9,16 @@
 #ifndef _CUCOUNT_CMATH_
 #define _CUCOUNT_CMATH_
 
+// CUCOUNT_EXEC_CHECK_DISABLE, before a __host__ __device__ template that a
+// kernel instantiates with device-only callables, silences nvcc's warning that
+// its host side would call them.
 #ifdef __CUDACC__
 #define CUCOUNT_HOST_DEVICE __host__ __device__
+#define CUCOUNT_EXEC_CHECK_DISABLE _Pragma("nv_exec_check_disable")
 #include <math.h>
 #else
 #define CUCOUNT_HOST_DEVICE
+#define CUCOUNT_EXEC_CHECK_DISABLE
 #include <cmath>
 // The shared descriptors (LOS_TYPE, IndexValue, BitwiseWeight) come from
 // common.h, whose CUDA include must be skipped in a CUDA-free consumer.

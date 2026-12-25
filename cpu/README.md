@@ -272,6 +272,7 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 | output layout | `layout.h` — `Count2Layout`, `Count3Layout` | both bindings |
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
+| cell meshes | `mesh_math.h` — cell index, `mesh_ncells`, the particles of a `Mesh` (`mesh_position`, `mesh_sposition`, `mesh_value`), the window of cells around a particle and its walk (`get_cell_window`, `for_each_window_cell`, `get_window_cell`), pair geometry | both |
 
 `Count2Attrs` and `Count3Attrs` are what an entry point is asked to count. Each
 backend adds what it needs to *run* it: this one takes `Count2Args` /
@@ -285,11 +286,14 @@ is re-compiled per SIMD target and wants plain pointers and scalars, so the
 binding flattens the attrs into it. CUDA passes the attrs straight through --
 they are already POD and copy to the device by value.
 
-Three mesh representations, for the same reason: `Mesh` in `common.h` (AoS,
-CUDA), `cpu::ScalarMesh` in `mesh.h` (a host port of it, with its fields, built
-by `set_mesh` as on CUDA), and `cpu::VectorMesh<Float>` in `mesh.h` (SoA), which
-is the deliberate divergence -- it is what lets the candidate loop load whole
-vectors of `x`, then `y`, then `z` without a gather.
+One mesh, `Mesh` in `common.h`: `set_mesh` builds it on either backend, in
+the same cells, the particles of cell `icell` being `cumnparticles[icell]` to
+`cumnparticles[icell + 1]`; CUDA frees it with `free_device_mesh`, the CPU with
+`free_mesh`. Both walk the same window of cells around a particle, in the same
+order. `cpu::VectorMesh<Float>` in `mesh.h` is a working copy of it, SoA, for
+the Highway kernels: it is what lets the candidate loop load whole vectors of
+`x`, then `y`, then `z` without a gather. (The count2 kernel still buckets its
+own, with `set_vector_mesh`, in cells of the same size.)
 
 ## Layout and names
 

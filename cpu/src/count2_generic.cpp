@@ -68,14 +68,14 @@ void Count2GenericRow(const GenericPlan& plan, size_t ii, GenericScratch& scratc
     const hn::RebindToSigned<D> di;
     const size_t lanes = hn::Lanes(d);
     const MeshAttrs& mattrs = plan.attrs->mattrs;
-    const double* position1 = plan.mesh1->position(ii);
-    const double* sposition1 = plan.mesh1->sposition(ii);
+    const double* position1 = mesh_position(*plan.mesh1, ii);
+    const double* sposition1 = mesh_sposition(*plan.mesh1, ii);
     const V x1 = hn::Set(d, position1[0]), y1 = hn::Set(d, position1[1]), z1 = hn::Set(d, position1[2]);
     const V sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const V zero = hn::Zero(d), unset = hn::Set(d, -1000.);
     // The weight of the primary, as add_weight2 starts the product.
     const IndexValue& index_value1 = plan.mesh1->index_value;
-    const V weight1 = hn::Set(d, index_value1.size_individual_weight ? plan.mesh1->value(ii)[index_value1.start_individual_weight] : 1.);
+    const V weight1 = hn::Set(d, index_value1.size_individual_weight ? mesh_value(*plan.mesh1, ii)[index_value1.start_individual_weight] : 1.);
     const V cull_s2 = hn::Set(d, plan.cull_s2);
     const V cull_ct_min = hn::Set(d, plan.cull_ct_min), cull_ct_max = hn::Set(d, plan.cull_ct_max);
 
@@ -533,7 +533,7 @@ GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, s
     return axis;
 }
 
-GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1, const ScalarMesh& mesh2,
+GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
                               const Count2PoleLayout& layout) {
     constexpr double kInfinity = std::numeric_limits<double>::infinity();
     constexpr double kGuard = kGenericGuard;
@@ -576,7 +576,7 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
                          !index_value1.size_spin && !index_value2.size_spin;
     if (plan.plain_weights && index_value2.size_individual_weight) {
         plan.w.resize(mesh2.total_nparticles);
-        for (size_t j = 0; j < mesh2.total_nparticles; j++) plan.w[j] = mesh2.value(j)[index_value2.start_individual_weight];
+        for (size_t j = 0; j < mesh2.total_nparticles; j++) plan.w[j] = mesh_value(mesh2, j)[index_value2.start_individual_weight];
     }
     if (plan.tail == GenericTail::KPole) {
         const size_t ik_dim = plan.nbinned;
@@ -641,17 +641,17 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
     if (plan.with_positions) {
         for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total_nparticles);
         for (size_t j = 0; j < mesh2.total_nparticles; j++) {
-            plan.x[j] = mesh2.position(j)[0];
-            plan.y[j] = mesh2.position(j)[1];
-            plan.z[j] = mesh2.position(j)[2];
+            plan.x[j] = mesh_position(mesh2, j)[0];
+            plan.y[j] = mesh_position(mesh2, j)[1];
+            plan.z[j] = mesh_position(mesh2, j)[2];
         }
     }
     if (plan.with_spositions) {
         for (auto* coordinate : {&plan.sx, &plan.sy, &plan.sz}) coordinate->resize(mesh2.total_nparticles);
         for (size_t j = 0; j < mesh2.total_nparticles; j++) {
-            plan.sx[j] = mesh2.sposition(j)[0];
-            plan.sy[j] = mesh2.sposition(j)[1];
-            plan.sz[j] = mesh2.sposition(j)[2];
+            plan.sx[j] = mesh_sposition(mesh2, j)[0];
+            plan.sy[j] = mesh_sposition(mesh2, j)[1];
+            plan.sz[j] = mesh_sposition(mesh2, j)[2];
         }
     }
     return plan;
@@ -659,20 +659,20 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
 
 void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, size_t nbinned,
                    size_t nambiguous, double* counts) {
-    const ScalarMesh& mesh1 = *plan.mesh1;
-    const ScalarMesh& mesh2 = *plan.mesh2;
+    const Mesh& mesh1 = *plan.mesh1;
+    const Mesh& mesh2 = *plan.mesh2;
     const Count2Attrs& attrs = *plan.attrs;
-    const double* position1 = mesh1.position(ii);
-    const double* sposition1 = mesh1.sposition(ii);
-    const double* value1 = mesh1.value(ii);
+    const double* position1 = mesh_position(mesh1, ii);
+    const double* sposition1 = mesh_sposition(mesh1, ii);
+    const double* value1 = mesh_value(mesh1, ii);
 
     for (size_t ipair = 0; ipair < nambiguous; ipair++) {
         const size_t jj = static_cast<size_t>(scratch.ambiguous[ipair]);
-        if (!is_selected_pair(sposition1, mesh2.sposition(jj), position1, mesh2.position(jj),
+        if (!is_selected_pair(sposition1, mesh_sposition(mesh2, jj), position1, mesh_position(mesh2, jj),
                               attrs.sattrs, attrs.mattrs))
             continue;
-        add_weight2(counts, sposition1, mesh2.sposition(jj), position1, mesh2.position(jj),
-                    value1, mesh2.value(jj), plan, scratch);
+        add_weight2(counts, sposition1, mesh_sposition(mesh2, jj), position1, mesh_position(mesh2, jj),
+                    value1, mesh_value(mesh2, jj), plan, scratch);
     }
 
     if (plan.plain_weights) {
@@ -687,7 +687,7 @@ void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, 
                         plan.tail_s ? scratch.s[ipair] : kDefault,
                         plan.tail_mu ? scratch.mu[ipair] : kDefault,
                         plan.tail_mu2 ? scratch.mu2[ipair] : kDefault,
-                        sposition1, mesh2.sposition(jj), value1, mesh2.value(jj), plan, scratch);
+                        sposition1, mesh_sposition(mesh2, jj), value1, mesh_value(mesh2, jj), plan, scratch);
     }
 }
 
@@ -701,8 +701,10 @@ void count2_generic(const Count2Args& args) {
     const auto t0 = Clock::now();
 
     const MeshAttrs& mattrs = args.attrs.mattrs;
-    const ScalarMesh mesh1 = set_mesh(args.p1, mattrs, args.nthreads);
-    const ScalarMesh mesh2 = set_mesh(args.p2, mattrs, args.nthreads);
+    Mesh mesh1{}, mesh2{};
+    const FreeMeshesAtExit free_meshes{&mesh1, &mesh2};
+    mesh1 = set_mesh(args.p1, mattrs, args.nthreads);
+    mesh2 = set_mesh(args.p2, mattrs, args.nthreads);
 
     const Count2PoleLayout layout =
         make_count2_pole_layout(mesh1.index_value, mesh2.index_value, args.attrs.battrs, args.attrs.spattrs);

@@ -320,12 +320,12 @@ struct LegView {
 };
 
 // A particle's individual weight (1 without) and negative weight (0 without).
-inline double individual_weight(const ScalarMesh& mesh, size_t iparticle) {
-    return mesh.index_value.size_individual_weight ? mesh.value(iparticle)[mesh.index_value.start_individual_weight] : 1.;
+inline double individual_weight(const Mesh& mesh, size_t iparticle) {
+    return mesh.index_value.size_individual_weight ? mesh_value(mesh, iparticle)[mesh.index_value.start_individual_weight] : 1.;
 }
 
-inline double negative_weight(const ScalarMesh& mesh, size_t iparticle) {
-    return mesh.index_value.size_negative_weight ? mesh.value(iparticle)[mesh.index_value.start_negative_weight] : 0.;
+inline double negative_weight(const Mesh& mesh, size_t iparticle) {
+    return mesh.index_value.size_negative_weight ? mesh_value(mesh, iparticle)[mesh.index_value.start_negative_weight] : 0.;
 }
 
 // The legs a walk keeps from the particle it is centred on to the particles
@@ -348,7 +348,7 @@ struct LegList {
         for (auto& end : ends) end.clear();
     }
 
-    void push(size_t iparticle, const ScalarMesh& mesh, int leg_bin, const AngularAxis& leg_angular,
+    void push(size_t iparticle, const Mesh& mesh, int leg_bin, const AngularAxis& leg_angular,
               double leg_x, double leg_y, double leg_rho, const double* leg_pbar) {
         index.push_back(iparticle);
         bin.push_back(leg_bin);
@@ -360,8 +360,8 @@ struct LegList {
         rho.push_back(leg_rho);
         pbar.insert(pbar.end(), leg_pbar, leg_pbar + npbar);
         for (int icoord = 0; icoord < 3; icoord++) {
-            ends[icoord].push_back(mesh.position(iparticle)[icoord]);
-            ends[3 + icoord].push_back(mesh.sposition(iparticle)[icoord]);
+            ends[icoord].push_back(mesh_position(mesh, iparticle)[icoord]);
+            ends[3 + icoord].push_back(mesh_sposition(mesh, iparticle)[icoord]);
         }
     }
 
@@ -478,9 +478,11 @@ void count3close(const Count3Args& args) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
 
-    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
-    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
-    const ScalarMesh mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
+    Mesh mesh1{}, mesh2{}, mesh3{};
+    const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
+    mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
+    mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
+    mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 
@@ -519,16 +521,16 @@ void count3close(const Count3Args& args) {
     const CosThetaBins cos_bins12(at.battrs12, true), cos_bins13(at.battrs13, true), cos_bins23(at.battrs23, has_third);
     const SeparationBins separation_bins12(at.battrs12), separation_bins13(at.battrs13), separation_bins23(at.battrs23);
     const AngularWeight& angular = at.wattrs.angular;
-    auto leg12 = [&](size_t i1, size_t i2) { return make_leg(at.battrs12, true, at.mattrs2, mesh1.sposition(i1), mesh2.sposition(i2), mesh1.position(i1), mesh2.position(i2), cos_bins12, separation_bins12, angular, 0); };
-    auto leg13 = [&](size_t i1, size_t i3) { return make_leg(at.battrs13, true, at.mattrs3, mesh1.sposition(i1), mesh3.sposition(i3), mesh1.position(i1), mesh3.position(i3), cos_bins13, separation_bins13, angular, 1); };
-    auto leg23 = [&](size_t i2, size_t i3) { return make_leg(at.battrs23, has_third, at.mattrs3, mesh2.sposition(i2), mesh3.sposition(i3), mesh2.position(i2), mesh3.position(i3), cos_bins23, separation_bins23, angular, 2); };
+    auto leg12 = [&](size_t i1, size_t i2) { return make_leg(at.battrs12, true, at.mattrs2, mesh_sposition(mesh1, i1), mesh_sposition(mesh2, i2), mesh_position(mesh1, i1), mesh_position(mesh2, i2), cos_bins12, separation_bins12, angular, 0); };
+    auto leg13 = [&](size_t i1, size_t i3) { return make_leg(at.battrs13, true, at.mattrs3, mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3), cos_bins13, separation_bins13, angular, 1); };
+    auto leg23 = [&](size_t i2, size_t i3) { return make_leg(at.battrs23, has_third, at.mattrs3, mesh_sposition(mesh2, i2), mesh_sposition(mesh3, i3), mesh_position(mesh2, i2), mesh_position(mesh3, i3), cos_bins23, separation_bins23, angular, 2); };
     // Count3Attrs.nearer: the particle outside the close pair must be at least
     // as near the first particle of the pair as the second.
     auto is_nearer = [&](size_t i1, size_t i2, size_t i3) {
         if (!at.nearer) return true;
-        const double* p1 = mesh1.position(i1);
-        const double* p2 = mesh2.position(i2);
-        const double* p3 = mesh3.position(i3);
+        const double* p1 = mesh_position(mesh1, i1);
+        const double* p2 = mesh_position(mesh2, i2);
+        const double* p3 = mesh_position(mesh3, i3);
         double diff_first[NDIM], diff_second[NDIM];
         if (args.close_pair == 12) {
             difference(diff_first, p3, p1, at.mattrs3);
@@ -587,11 +589,11 @@ void count3close(const Count3Args& args) {
     }
     const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
     auto pole_leg12 = [&](double* pbar, const double local_frame[3][3], size_t i1, size_t i2) {
-        return pole_leg(pbar, at.battrs12, at.mattrs2, mesh1.sposition(i1), mesh2.sposition(i2), mesh1.position(i1), mesh2.position(i2),
+        return pole_leg(pbar, at.battrs12, at.mattrs2, mesh_sposition(mesh1, i1), mesh_sposition(mesh2, i2), mesh_position(mesh1, i1), mesh_position(mesh2, i2),
                         local_frame, layout.ellmax1, ell_offsets1, global_mmax, pbar_recursion, separation_bins12, angular, 0);
     };
     auto pole_leg13 = [&](double* pbar, const double local_frame[3][3], size_t i1, size_t i3) {
-        return pole_leg(pbar, at.battrs13, at.mattrs3, mesh1.sposition(i1), mesh3.sposition(i3), mesh1.position(i1), mesh3.position(i3),
+        return pole_leg(pbar, at.battrs13, at.mattrs3, mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3),
                         local_frame, layout.ellmax2, ell_offsets2, global_mmax, pbar_recursion, separation_bins13, angular, 1);
     };
     // Adds the multipoles of a triplet of weight weight to its bin's, which
@@ -621,7 +623,7 @@ void count3close(const Count3Args& args) {
     // Adds a triplet, from its three legs: one bin without multipoles, else its multipoles.
     auto add_triplet = [&](double* local, const LegView& l12, const LegView& l13, const LegView& l23, size_t i1, size_t i2, size_t i3) {
         if (!is_nearer(i1, i2, i3)) return;
-        const double weight = get_triplet_weight(mesh1.value(i1), mesh2.value(i2), mesh3.value(i3), mesh1.index_value, mesh2.index_value, mesh3.index_value, l12.angular, l13.angular, l23.angular, at.wattrs);
+        const double weight = get_triplet_weight(mesh_value(mesh1, i1), mesh_value(mesh2, i2), mesh_value(mesh3, i3), mesh1.index_value, mesh2.index_value, mesh3.index_value, l12.angular, l13.angular, l23.angular, at.wattrs);
         if (fast) local[((static_cast<size_t>(l12.bin) * n13) + static_cast<size_t>(l13.bin)) * n23 + static_cast<size_t>(l23.bin)] += weight;
         else add_poles(local + (static_cast<size_t>(l12.bin) * n13 + static_cast<size_t>(l13.bin)) * layout.nprojs, weight, l12, l13);
     };
@@ -634,7 +636,7 @@ void count3close(const Count3Args& args) {
 #pragma omp parallel for num_threads(args.nthreads) schedule(static)
 #endif
         for (long i1 = 0; i1 < total1; i1++)
-            build_los_frame(mesh1.sposition(i1), los, reinterpret_cast<double (*)[3]>(frames1.data() + 9 * i1));
+            build_los_frame(mesh_sposition(mesh1, i1), los, reinterpret_cast<double (*)[3]>(frames1.data() + 9 * i1));
     }
     auto frame1 = [&](size_t i1) { return reinterpret_cast<const double (*)[3]>(frames1.data() + 9 * i1); };
 
@@ -763,13 +765,13 @@ void count3close(const Count3Args& args) {
             if (third_is_23) {
                 const size_t i2 = (args.close_pair == 12) ? close.index[iclose] : wide.index[iwide];
                 const size_t i3 = (args.close_pair == 12) ? wide.index[iwide] : close.index[iclose];
-                if (!keep23(mesh2.sposition(i2), mesh3.sposition(i3), mesh2.position(i2), mesh3.position(i3))) return false;
+                if (!keep23(mesh_sposition(mesh2, i2), mesh_sposition(mesh3, i3), mesh_position(mesh2, i2), mesh_position(mesh3, i3))) return false;
                 const Leg leg = leg23(i2, i3);
                 view = {leg.bin, leg.angular, 0., 0., 0., nullptr};
                 return leg.bin >= 0;
             }
             const size_t i1 = wide.index[iwide], i3 = close.index[iclose];
-            if (!keep13(mesh1.sposition(i1), mesh3.sposition(i3), mesh1.position(i1), mesh3.position(i3))) return false;
+            if (!keep13(mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3))) return false;
             if (fast) {
                 const Leg leg = leg13(i1, i3);
                 view = {leg.bin, leg.angular, 0., 0., 0., nullptr};
@@ -845,7 +847,7 @@ void count3close(const Count3Args& args) {
                     if (!third_is_23 && layout.ellmax2 > 0) {
                         const size_t i1 = wide.index[iwide], i3 = close.index[iclose];
                         double diff[NDIM];
-                        difference(diff, mesh3.position(i3), mesh1.position(i1), at.mattrs3);
+                        difference(diff, mesh_position(mesh3, i3), mesh_position(mesh1, i1), at.mattrs3);
                         PoleLeg leg;
                         set_pole_direction(leg, pbar_third.data(), diff, std::sqrt(dot3(diff, diff)), frame1(i1),
                                            layout.ellmax2, ell_offsets2, global_mmax, pbar_recursion);
@@ -860,10 +862,10 @@ void count3close(const Count3Args& args) {
             wide.clear();
         };
         // Keeps the leg (1, 2) or (1, 3) from particle 1 to particle i of mesh, as leg or pole_leg gives it, in list.
-        auto keep_leg = [&](LegList& list, size_t i, const ScalarMesh& mesh, const Leg& leg) {
+        auto keep_leg = [&](LegList& list, size_t i, const Mesh& mesh, const Leg& leg) {
             if (leg.bin >= 0) list.push(i, mesh, leg.bin, leg.angular, 0., 0., 0., nullptr);
         };
-        auto keep_pole_leg = [&](LegList& list, size_t i, const ScalarMesh& mesh, const PoleLeg& leg) {
+        auto keep_pole_leg = [&](LegList& list, size_t i, const Mesh& mesh, const PoleLeg& leg) {
             if (leg.bin >= 0) list.push(i, mesh, leg.bin, leg.angular, leg.x, leg.y, leg.rho, pbar.data());
         };
 
@@ -881,12 +883,12 @@ void count3close(const Count3Args& args) {
                 centre = static_cast<size_t>(i2);
                 centre_weight = individual_weight(mesh2, centre);
                 centre_negative = negative_weight(mesh2, centre);
-                const double* position2 = mesh2.position(i2);
-                const double* sposition2 = mesh2.sposition(i2);
+                const double* position2 = mesh_position(mesh2, i2);
+                const double* sposition2 = mesh_sposition(mesh2, i2);
 
                 close.clear();
                 for_each_candidate(at.mattrs3, mesh3, position2, sposition2, [&](size_t i3) {
-                    if (!keep23(sposition2, mesh3.sposition(i3), position2, mesh3.position(i3))) return;
+                    if (!keep23(sposition2, mesh_sposition(mesh3, i3), position2, mesh_position(mesh3, i3))) return;
                     const Leg l23 = leg23(i2, i3);
                     if (fast && l23.bin < 0) return;
                     close.push(i3, mesh3, l23.bin, l23.angular, 0., 0., 0., nullptr);
@@ -894,7 +896,7 @@ void count3close(const Count3Args& args) {
                 if (close.size() == 0) continue;
 
                 for_each_candidate(at.mattrs1, mesh1, position2, sposition2, [&](size_t i1) {
-                    if (!keep12(mesh1.sposition(i1), sposition2, mesh1.position(i1), position2)) return;
+                    if (!keep12(mesh_sposition(mesh1, i1), sposition2, mesh_position(mesh1, i1), position2)) return;
                     if (fast) keep_leg(wide, i1, mesh1, leg12(i1, i2));
                     else keep_pole_leg(wide, i1, mesh1, pole_leg12(pbar.data(), frame1(i1), i1, i2));
                     if (wide.size() == kChunk) flush();
@@ -911,8 +913,8 @@ void count3close(const Count3Args& args) {
                 centre = static_cast<size_t>(i1);
                 centre_weight = individual_weight(mesh1, centre);
                 centre_negative = negative_weight(mesh1, centre);
-                const double* position1 = mesh1.position(i1);
-                const double* sposition1 = mesh1.sposition(i1);
+                const double* position1 = mesh_position(mesh1, i1);
+                const double* sposition1 = mesh_sposition(mesh1, i1);
 
                 double local_frame[3][3] = {};
                 if (!fast) build_los_frame(sposition1, los, local_frame);
@@ -922,7 +924,7 @@ void count3close(const Count3Args& args) {
                 // particle 3, for the close or the wide list.
                 auto sweep2 = [&](LegList& list, bool chunked) {
                     for_each_candidate(at.mattrs2, mesh2, position1, sposition1, [&](size_t i2) {
-                        if (!keep12(sposition1, mesh2.sposition(i2), position1, mesh2.position(i2))) return;
+                        if (!keep12(sposition1, mesh_sposition(mesh2, i2), position1, mesh_position(mesh2, i2))) return;
                         if (fast) keep_leg(list, i2, mesh2, leg12(i1, i2));
                         else keep_pole_leg(list, i2, mesh2, pole_leg12(pbar.data(), local_frame, i1, i2));
                         if (chunked && list.size() == kChunk) flush();
@@ -930,7 +932,7 @@ void count3close(const Count3Args& args) {
                 };
                 auto sweep3 = [&](LegList& list, bool chunked) {
                     for_each_candidate(at.mattrs3, mesh3, position1, sposition1, [&](size_t i3) {
-                        if (!keep13(sposition1, mesh3.sposition(i3), position1, mesh3.position(i3))) return;
+                        if (!keep13(sposition1, mesh_sposition(mesh3, i3), position1, mesh_position(mesh3, i3))) return;
                         if (fast) keep_leg(list, i3, mesh3, leg13(i1, i3));
                         else keep_pole_leg(list, i3, mesh3, pole_leg13(pbar.data(), local_frame, i1, i3));
                         if (chunked && list.size() == kChunk) flush();

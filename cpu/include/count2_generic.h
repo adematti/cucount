@@ -75,8 +75,8 @@ GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, s
 struct GenericPlan {
     const Count2Attrs* attrs = nullptr;
     Count2PoleLayout layout;
-    const ScalarMesh* mesh1 = nullptr;
-    const ScalarMesh* mesh2 = nullptr;
+    const Mesh* mesh1 = nullptr;
+    const Mesh* mesh2 = nullptr;
 
     GenericTail tail = GenericTail::None;
     size_t nbinned = 0;
@@ -125,7 +125,7 @@ struct GenericScratch {
 };
 
 // The plan of a request, over the two catalogues' scalar meshes.
-GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1, const ScalarMesh& mesh2,
+GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
                               const Count2PoleLayout& layout);
 
 // Accumulates the candidates of primary ii in scratch into counts: the first

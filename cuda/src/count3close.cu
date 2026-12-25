@@ -57,7 +57,7 @@ __device__ inline bool is_nearer(
 #define FULL_MASK 0xffffffffu
 
 // The particles of the cells of target_mesh within reach of a centre, in the
-// order for_each_candidate visits them, handed to op(iparticle, valid) one per lane
+// order of for_each_window_cell, handed to op(iparticle, valid) one per lane
 // of the warp, 32 at a time whatever cells they fall in: on a fine mesh a
 // cell holds a particle or two, and a warp walking one cell at a time leaves
 // most of its lanes idle. Lane i reads the cell chunk + i of the window, a
@@ -74,37 +74,15 @@ __device__ inline void for_each_particle(
     Op &op)
 {
     const int lane = threadIdx.x % warpSize;
-    const bool angular = (target_mattrs.type == MESH_ANGULAR);
-    int bounds[2 * NDIM] = {0, 0, 0, 0, 0, 0};
-    if (angular) set_angular_bounds(center_sposition, target_mattrs, bounds);
-    else set_cartesian_bounds(center_position, target_mattrs, bounds);
-    // The window of cells, the last axis running fastest.
-    int shape[NDIM];
-    int ncells = 1;
-    #pragma unroll
-    for (int axis = 0; axis < NDIM; axis++) {
-        shape[axis] = MAX(bounds[2 * axis + 1] - bounds[2 * axis] + 1, 0);
-        ncells *= shape[axis];
-    }
-    for (int chunk = 0; chunk < ncells; chunk += warpSize) {
+    const CellWindow window = get_cell_window(target_mattrs, center_position, center_sposition);
+    for (int chunk = 0; chunk < window.ncells; chunk += warpSize) {
         const int iwindow = chunk + lane;
         int cell_count = 0;
         long long start = 0;
-        if (iwindow < ncells) {
-            int icell;
-            if (angular) {
-                const int icth = bounds[0] + iwindow / shape[1];
-                const int iphi = wrap_periodic_int(bounds[2] + iwindow % shape[1], (int)target_mattrs.meshsize[1]);
-                icell = icth * (int)target_mattrs.meshsize[1] + iphi;
-            }
-            else {
-                const int ix = wrap_periodic_int(bounds[0] + iwindow / (shape[1] * shape[2]), (int)target_mattrs.meshsize[0]);
-                const int iy = wrap_periodic_int(bounds[2] + (iwindow / shape[2]) % shape[1], (int)target_mattrs.meshsize[1]);
-                const int iz = wrap_periodic_int(bounds[4] + iwindow % shape[2], (int)target_mattrs.meshsize[2]);
-                icell = (ix * (int)target_mattrs.meshsize[1] + iy) * (int)target_mattrs.meshsize[2] + iz;
-            }
-            cell_count = (int)target_mesh.nparticles[icell];
+        if (iwindow < window.ncells) {
+            const size_t icell = get_window_cell(target_mattrs, window, iwindow);
             start = (long long)target_mesh.cumnparticles[icell];
+            cell_count = (int)(target_mesh.cumnparticles[icell + 1] - target_mesh.cumnparticles[icell]);
         }
         // Inclusive scan of the counts over the lanes; the particle of
         // flattened index flat, in the cell of lane i, is start_i + flat.

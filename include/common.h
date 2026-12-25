@@ -81,11 +81,14 @@ typedef struct {
 #define MAX_NWEIGHT 4
 #define SIZE_NAME 32
 
+// The particles of one catalogue in the cells of a mesh, on either backend
+// (set_mesh of cuda/src/mesh.cu and cpu/include/mesh.h): those of cell icell
+// are cumnparticles[icell] to cumnparticles[icell + 1], each with its
+// position, its position on the unit sphere and index_value.size values.
 typedef struct {
-    size_t size;
+    size_t size;  // cells
     size_t total_nparticles;
-    size_t *nparticles;
-    size_t *cumnparticles;
+    size_t *cumnparticles;  // size + 1 offsets
     FLOAT *spositions;
     FLOAT *positions;
     FLOAT *values;  // contains spin components, individual weights, bitwise weights in this order
@@ -221,19 +224,13 @@ void* my_malloc(size_t size);
 
 void copy_particles_to_device(Particles particles, Particles *device_particles, int mode);
 
-void copy_mesh_to_device(Mesh mesh, Mesh *device_mesh, int mode);
-
 void free_device_particles(Particles *particles);
 
 void free_device_mesh(Mesh *mesh);
 
 void copy_particles_to_host(Particles particles, Particles *host_particles, int mode);
 
-void copy_mesh_to_host(Mesh mesh, Mesh *host_mesh, int mode);
-
 void free_host_particles(Particles *particles);
-
-void free_host_mesh(Mesh *mesh);
 
 void copy_bin_attrs_to_device(BinAttrs *device_battrs, const BinAttrs *host_battrs, DeviceMemoryBuffer *buffer);
 

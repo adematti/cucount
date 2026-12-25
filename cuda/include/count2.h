@@ -29,12 +29,15 @@ __global__ void reduce_add_kernel(
 // the walk over the mesh cells within reach of a particle. They are defined in
 // this header so that each kernel file inlines its own copy: a call into
 // another file would need relocatable device code, which cannot be inlined.
-// The cell windows and pair geometry are those of the CPU backend too.
+// The cell windows, their walk and the pair geometry are those of the CPU
+// backend too (include/mesh_math.h).
 using cucount::meshmath::wrap_periodic_int;
 using cucount::meshmath::difference;
 using cucount::meshmath::is_selected_pair;
-using cucount::meshmath::set_angular_bounds;
-using cucount::meshmath::set_cartesian_bounds;
+using cucount::meshmath::CellWindow;
+using cucount::meshmath::get_cell_window;
+using cucount::meshmath::get_window_cell;
+using cucount::meshmath::for_each_window_cell;
 
 __device__ inline int get_bin_index(
     const BinAttrs *battrs,
@@ -50,102 +53,29 @@ __device__ inline int get_bin_index(
 }
 
 
+// Call op(iparticle, position, sposition, value) for each particle of
+// target_mesh in the cells within reach of a centre, cell by cell in the order
+// of for_each_window_cell.
 template <typename Op>
-__device__ inline void for_each_candidate_angular(
-    const FLOAT *center_sposition,
-    Mesh target_mesh,
-    const MeshAttrs &target_mattrs,
-    Op &op)
-{
-    int bounds[2 * NDIM];
-    set_angular_bounds(center_sposition, target_mattrs, bounds);
-
-    for (int icth = bounds[0]; icth <= bounds[1]; icth++) {
-        int icth_n = icth * (int)target_mattrs.meshsize[1];
-
-        for (int iphi = bounds[2]; iphi <= bounds[3]; iphi++) {
-            int iphi_true = wrap_periodic_int(iphi, (int)target_mattrs.meshsize[1]);
-            int icell = iphi_true + icth_n;
-
-            size_t np  = (size_t)target_mesh.nparticles[icell];
-            size_t cum = target_mesh.cumnparticles[icell];
-
-            FLOAT *positions  = &(target_mesh.positions[NDIM * cum]);
-            FLOAT *spositions = &(target_mesh.spositions[NDIM * cum]);
-            FLOAT *values     = &(target_mesh.values[
-                target_mesh.index_value.size * cum]);
-
-            for (size_t j = 0; j < np; j++) {
-                op(
-                    cum + j,
-                    &(positions[NDIM * j]),
-                    &(spositions[NDIM * j]),
-                    &(values[target_mesh.index_value.size * j])
-                );
-            }
-        }
-    }
-}
-
-
-template <typename Op>
-__device__ inline void for_each_candidate_cartesian(
-    const FLOAT *center_position,
-    Mesh target_mesh,
-    const MeshAttrs &target_mattrs,
-    Op &op)
-{
-    int bounds[2 * NDIM];
-    set_cartesian_bounds(center_position, target_mattrs, bounds);
-
-    for (int ix = bounds[0]; ix <= bounds[1]; ix++) {
-        int ix_n = wrap_periodic_int(ix, (int)target_mattrs.meshsize[0])
-                 * (int)target_mattrs.meshsize[2]
-                 * (int)target_mattrs.meshsize[1];
-
-        for (int iy = bounds[2]; iy <= bounds[3]; iy++) {
-            int iy_n = wrap_periodic_int(iy, (int)target_mattrs.meshsize[1])
-                     * (int)target_mattrs.meshsize[2];
-
-            for (int iz = bounds[4]; iz <= bounds[5]; iz++) {
-                int iz_n = wrap_periodic_int(iz, (int)target_mattrs.meshsize[2]);
-                int icell = ix_n + iy_n + iz_n;
-
-                size_t np  = (size_t)target_mesh.nparticles[icell];
-                size_t cum = target_mesh.cumnparticles[icell];
-
-                FLOAT *positions  = &(target_mesh.positions[NDIM * cum]);
-                FLOAT *spositions = &(target_mesh.spositions[NDIM * cum]);
-                FLOAT *values     = &(target_mesh.values[
-                    target_mesh.index_value.size * cum]);
-
-                for (size_t j = 0; j < np; j++) {
-                    op(
-                        cum + j,
-                        &(positions[NDIM * j]),
-                        &(spositions[NDIM * j]),
-                        &(values[target_mesh.index_value.size * j])
-                    );
-                }
-            }
-        }
-    }
-}
-
-
-template <MESH_TYPE TARGET_MESH_TYPE, typename Op>
 __device__ inline void for_each_candidate(
     const FLOAT *center_position,
     const FLOAT *center_sposition,
-    Mesh target_mesh,
+    const Mesh &target_mesh,
     const MeshAttrs &target_mattrs,
     Op &op)
 {
-    if constexpr (TARGET_MESH_TYPE == MESH_ANGULAR) {
-        for_each_candidate_angular(center_sposition, target_mesh, target_mattrs, op);
-    } else if constexpr (TARGET_MESH_TYPE == MESH_CARTESIAN) {
-        for_each_candidate_cartesian(center_position, target_mesh, target_mattrs, op);
-    }
+    const CellWindow window = get_cell_window(target_mattrs, center_position, center_sposition);
+    for_each_window_cell(target_mattrs, window, [&](size_t icell) {
+        const size_t end = target_mesh.cumnparticles[icell + 1];
+        for (size_t iparticle = target_mesh.cumnparticles[icell]; iparticle < end; iparticle++) {
+            op(
+                iparticle,
+                &(target_mesh.positions[NDIM * iparticle]),
+                &(target_mesh.spositions[NDIM * iparticle]),
+                &(target_mesh.values[target_mesh.index_value.size * iparticle])
+            );
+        }
+    });
 }
 
 
