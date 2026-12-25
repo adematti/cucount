@@ -117,11 +117,10 @@ __device__ inline void for_each_particle(
 // binning; 0 for a leg with no axis), cos(theta), which the angular weight
 // needs on every leg, and, for a leg with multipoles, the cosine of the
 // separation to the line of sight (mu), its two transverse components (x, y)
-// and their norm (rho) in the frame of particle 1. Its Pbar_ell^m(mu) go to
-// a separate array, ell by ell, m = 0, ..., ell, the ell starting at
-// ell_offsets[ell]; only the orders m <= device_mmax, which couple the two
-// legs, are computed, by the recursions over ell at fixed m (count3's).
-#define COS_GUARD (16. * 2.220446049250313e-16)
+// and their norm (rho) in the frame of particle 1 (get_leg_direction). Its
+// Pbar_ell^m(mu) go to a separate array, ell by ell, m = 0, ..., ell, the ell
+// starting at ell_offsets[ell]; only the orders m <= device_mmax, which
+// couple the two legs, are computed (set_count3_pbar).
 
 struct Leg {
     int bin;
@@ -155,23 +154,8 @@ __device__ inline Leg make_leg(
     FLOAT diff[NDIM];
     FLOAT r = (FLOAT)0.;
     if (cos_edges) {
-        // A theta axis, binned by cos(theta) against the cosines of the edges
-        // (decreasing), without an arccosine; within COS_GUARD of an edge's
-        // cosine, where the two can round apart, the arccosine decides.
-        const int nbins = (int)battrs.shape[0];
-        const FLOAT costheta = leg.costheta;
-        if (costheta > cos_edges[0] + COS_GUARD || costheta < cos_edges[nbins] - COS_GUARD) {
-            leg.bin = -1;
-            return leg;
-        }
-        int lo = 0, hi = nbins;
-        while (lo + 1 < hi) {
-            const int mid = lo + (hi - lo) / 2;
-            if (costheta <= cos_edges[mid]) lo = mid;
-            else hi = mid;
-        }
-        if (fabs(costheta - cos_edges[lo]) <= COS_GUARD || fabs(costheta - cos_edges[lo + 1]) <= COS_GUARD) lo = get_bin_index(&battrs, 0, acos(costheta) / DTORAD);
-        leg.bin = lo;
+        // A theta axis, binned by cos(theta) against the cosines of the edges.
+        leg.bin = cucount::pairmath::get_cos_theta_bin(leg.costheta, cos_edges, battrs.array[0], (int)battrs.shape[0], battrs.bin[0]);
     }
     else {
         const VAR_TYPE var = battrs.var[0];
@@ -191,42 +175,8 @@ __device__ inline Leg make_leg(
         leg.bin = get_bin_index(&battrs, 0, value);
     }
     if (leg.bin < 0 || !with_poles) return leg;
-
-    FLOAT rhat[NDIM];
-    #pragma unroll
-    for (int icoord = 0; icoord < NDIM; icoord++) {
-        rhat[icoord] = (r == (FLOAT)0.) ? local_frame[0][icoord] : diff[icoord] / r;
-    }
-    FLOAT mu = (FLOAT)0.;
-    #pragma unroll
-    for (int icoord = 0; icoord < NDIM; icoord++) mu += rhat[icoord] * local_frame[0][icoord];
-    leg.mu = clamp_unit(mu);
-    #pragma unroll
-    for (int icoord = 0; icoord < NDIM; icoord++) {
-        leg.x += rhat[icoord] * local_frame[1][icoord];
-        leg.y += rhat[icoord] * local_frame[2][icoord];
-    }
-    leg.rho = sqrt(MAX((FLOAT)0., (FLOAT)1. - leg.mu * leg.mu));
-
-    // Pbar_m^m = diagonal[m] rho Pbar_{m-1}^{m-1}, rho being sqrt(1 - mu^2).
-    FLOAT pbar_mm = (FLOAT)1.;
-    for (int m = 0; m <= device_mmax; m++) {
-        if (m > 0) pbar_mm *= device_pbar.diagonal[m] * leg.rho;
-        FLOAT pbar_previous = (FLOAT)0., pbar_ell = pbar_mm;
-        for (int ell = m; ell <= ellmax; ell++) {
-            if (ell == m + 1) {
-                pbar_previous = pbar_ell;
-                pbar_ell = device_pbar.first[m] * leg.mu * pbar_ell;
-            }
-            else if (ell > m + 1) {
-                const FLOAT pbar_next = device_pbar.up[ell][m][0] * leg.mu * pbar_ell - device_pbar.up[ell][m][1] * pbar_previous;
-                pbar_previous = pbar_ell;
-                pbar_ell = pbar_next;
-            }
-            const int offset = ell_offsets[ell];
-            if (offset >= 0) pbar[offset + m] = pbar_ell;
-        }
-    }
+    cucount::pairmath::get_leg_direction(diff, r, local_frame, &leg.mu, &leg.x, &leg.y, &leg.rho);
+    set_count3_pbar(leg.mu, leg.rho, ellmax, device_mmax, ell_offsets, device_pbar, pbar);
     return leg;
 }
 

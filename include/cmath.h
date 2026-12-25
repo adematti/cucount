@@ -53,6 +53,7 @@ using std::atan2;
 using std::log;
 using std::floor;
 using std::fabs;
+using std::acos;
 #endif
 
 // Legendre polynomials P_ell(mu) for ellmin <= ell <= ellmax. The even-only
@@ -425,6 +426,32 @@ CUCOUNT_HOST_DEVICE inline int get_sep_bin_index(
 }
 
 
+// Within this of the cosine of a theta edge, cos(theta) and theta can round
+// to different sides of it (by ~1e-15 at most): get_cos_theta_bin leaves the
+// bin to the arccosine there.
+constexpr double kCosThetaGuard = 16. * 2.220446049250313e-16;
+
+// The bin of cos(theta) along a theta axis of nbins bins, its edges (in
+// degrees, binned bin_type) and their cosines cos_edges (decreasing): by
+// bisection of the cosines, without an arccosine, except within
+// kCosThetaGuard of an edge's cosine, where the arccosine and
+// get_sep_bin_index decide, so that the bin is always the one they give.
+// -1 outside the bins.
+CUCOUNT_HOST_DEVICE inline int get_cos_theta_bin(double costheta, const double *cos_edges, const double *edges, int nbins,
+                                                 BIN_TYPE bin_type) {
+    if (costheta > cos_edges[0] + kCosThetaGuard || costheta < cos_edges[nbins] - kCosThetaGuard) return -1;
+    int lo = 0, hi = nbins;
+    while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (costheta <= cos_edges[mid]) lo = mid;
+        else hi = mid;
+    }
+    if (fabs(costheta - cos_edges[lo]) <= kCosThetaGuard || fabs(costheta - cos_edges[lo + 1]) <= kCosThetaGuard)
+        return get_sep_bin_index(acos(costheta) / DTORAD, edges, nbins, bin_type, true);
+    return lo;
+}
+
+
 CUCOUNT_HOST_DEVICE inline int get_interp_sep_index(
     double x,
     const double *sep,
@@ -676,6 +703,33 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
     else {
         build_local_frame(sposition1, local_frame);
     }
+}
+
+
+// The direction of a separation diff, of norm r, in local_frame (the line of
+// sight, then two transverse axes): the cosine of its angle to the line of
+// sight (mu), its two transverse components (x, y) and their norm (rho,
+// sqrt(1 - mu^2)). A zero separation points along the line of sight.
+template <typename Float>
+CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, const Float local_frame[3][3],
+                                                  Float *mu, Float *x, Float *y, Float *rho) {
+    Float rhat[3];
+    CUCOUNT_UNROLL
+    for (int icoord = 0; icoord < 3; icoord++) rhat[icoord] = (r == (Float)0.) ? local_frame[0][icoord] : diff[icoord] / r;
+    Float cosine = (Float)0.;
+    CUCOUNT_UNROLL
+    for (int icoord = 0; icoord < 3; icoord++) cosine += rhat[icoord] * local_frame[0][icoord];
+    *mu = clamp_unit(cosine);
+    Float transverse_x = (Float)0., transverse_y = (Float)0.;
+    CUCOUNT_UNROLL
+    for (int icoord = 0; icoord < 3; icoord++) {
+        transverse_x += rhat[icoord] * local_frame[1][icoord];
+        transverse_y += rhat[icoord] * local_frame[2][icoord];
+    }
+    *x = transverse_x;
+    *y = transverse_y;
+    const Float sin2 = (Float)1. - (*mu) * (*mu);
+    *rho = sqrt((sin2 > (Float)0.) ? sin2 : (Float)0.);
 }
 
 

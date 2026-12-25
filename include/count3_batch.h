@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "args.h"
+#include "cmath.h"
 #include "layout.h"
 
 
@@ -339,6 +340,32 @@ inline Count3PbarRecursion make_count3_pbar_recursion() {
         }
     }
     return recursion;
+}
+
+
+// Pbar_ell^m(mu) of the orders m = 0, ..., mmax and the degrees ell = m, ...,
+// ellmax, rho being sqrt(1 - mu^2), by the recursions over ell at fixed m,
+// into pbar[ell_offsets[ell] + m] (an ell whose offset is < 0 is skipped).
+CUCOUNT_HOST_DEVICE inline void set_count3_pbar(double mu, double rho, int ellmax, int mmax, const int *ell_offsets,
+                                                const Count3PbarRecursion &recursion, double *pbar) {
+    double pbar_mm = 1.;
+    for (int m = 0; m <= mmax; m++) {
+        if (m > 0) pbar_mm *= recursion.diagonal[m] * rho;
+        double pbar_previous = 0., pbar_ell = pbar_mm;
+        for (int ell = m; ell <= ellmax; ell++) {
+            if (ell == m + 1) {
+                pbar_previous = pbar_ell;
+                pbar_ell = recursion.first[m] * mu * pbar_ell;
+            }
+            else if (ell > m + 1) {
+                const double pbar_next = recursion.up[ell][m][0] * mu * pbar_ell - recursion.up[ell][m][1] * pbar_previous;
+                pbar_previous = pbar_ell;
+                pbar_ell = pbar_next;
+            }
+            const int offset = ell_offsets[ell];
+            if (offset >= 0) pbar[offset + m] = pbar_ell;
+        }
+    }
 }
 
 

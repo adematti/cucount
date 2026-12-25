@@ -254,13 +254,9 @@ struct Leg {
     AngularAxis angular;
 };
 
-// Theta bins looked up from cos(theta) against the cosines of the edges
-// (decreasing), without an arccosine per pair. Where cos(theta) lies within
-// kGuard of an edge's cosine, the arccosine and get_sep_bin_index decide, so
-// the bin is always the one they give: the two can only round apart there,
-// by ~1e-15 at most.
+// The cosines of the edges of a binned theta axis, by which its bins are
+// looked up without an arccosine per pair (pairmath::get_cos_theta_bin).
 struct CosThetaBins {
-    static constexpr double kGuard = 16. * std::numeric_limits<double>::epsilon();
     std::vector<double> cos_edges;
 
     CosThetaBins(const BinAttrs& battrs, bool binned) {
@@ -272,17 +268,8 @@ struct CosThetaBins {
     bool enabled() const { return !cos_edges.empty(); }
 
     int bin(double costheta, const BinAttrs& battrs) const {
-        const int nbins = static_cast<int>(cos_edges.size()) - 1;
-        if (costheta > cos_edges[0] + kGuard || costheta < cos_edges[nbins] - kGuard) return -1;
-        int lo = 0, hi = nbins;
-        while (lo + 1 < hi) {
-            const int mid = lo + (hi - lo) / 2;
-            if (costheta <= cos_edges[mid]) lo = mid;
-            else hi = mid;
-        }
-        if (std::abs(costheta - cos_edges[lo]) <= kGuard || std::abs(costheta - cos_edges[lo + 1]) <= kGuard)
-            return get_sep_bin_index(std::acos(costheta) / DTORAD, battrs.array[0], nbins, battrs.bin[0], true);
-        return lo;
+        return pairmath::get_cos_theta_bin(costheta, cos_edges.data(), battrs.array[0], static_cast<int>(cos_edges.size()) - 1,
+                                           battrs.bin[0]);
     }
 };
 
@@ -365,64 +352,23 @@ inline Leg make_leg(const BinAttrs& battrs, bool binned, const MeshAttrs& mattrs
     return leg;
 }
 
-// The direction of a leg of separation diff, of norm r, in local_frame: mu,
-// its transverse components and their norm (set in leg, whose x and y must
-// still be 0), and its Pbar_ell^m(mu), with the operations of make_leg in
-// cuda/src/count3close.cu, in its order. The Pbar are kept in pbar in the
-// order of the axis's multipoles, ell by ell, m = 0, ..., ell:
-// ell_offsets[ell] gives where each ell starts, -1 for an ell the axis does
-// not have. Only the orders m <= mmax,
-// which couple the two legs, are computed (the others are never read), by the
-// recursions over ell at fixed m, as count3 does; the transverse components
-// only when mmax > 0, and the direction not at all for ellmax = 0, as no
-// multipole reads them then. A leg of zero separation points along the line
-// of sight.
+// The direction of a leg of separation diff, of norm r, in local_frame, and
+// its Pbar_ell^m(mu), as make_leg in cuda/src/count3close.cu: mu, the
+// transverse components and their norm (pairmath::get_leg_direction), and
+// the Pbar of the orders m <= mmax, which couple the two legs (the others are
+// never read), in pbar in the order of the axis's multipoles, ell by ell,
+// m = 0, ..., ell: ell_offsets[ell] gives where each ell starts, -1 for an
+// ell the axis does not have (set_count3_pbar). A monopole leg has
+// Pbar_0^0 = 1 alone, and no direction that a multipole reads.
 inline void set_pole_direction(Leg& leg, double* pbar, const double diff[NDIM], double r,
                                const double local_frame[3][3], int ellmax, const int* ell_offsets,
                                int mmax, const Count3PbarRecursion& pbar_recursion) {
-    // Pbar_0^0 = 1 is all a monopole leg has.
     if (ellmax == 0) {
         pbar[ell_offsets[0]] = 1.;
         return;
     }
-
-    double rhat[NDIM];
-    if (r == 0.) {
-        for (int icoord = 0; icoord < NDIM; icoord++) rhat[icoord] = local_frame[0][icoord];
-    }
-    else {
-        for (int icoord = 0; icoord < NDIM; icoord++) rhat[icoord] = diff[icoord] / r;
-    }
-    double mu = 0.;
-    for (int icoord = 0; icoord < NDIM; icoord++) mu += rhat[icoord] * local_frame[0][icoord];
-    leg.mu = clamp_unit(mu);
-    if (mmax > 0) {
-        for (int icoord = 0; icoord < NDIM; icoord++) {
-            leg.x += rhat[icoord] * local_frame[1][icoord];
-            leg.y += rhat[icoord] * local_frame[2][icoord];
-        }
-        leg.rho = std::sqrt(std::max(0., 1. - leg.mu * leg.mu));
-    }
-
-    // Pbar_m^m = diagonal[m] rho Pbar_{m-1}^{m-1}, rho being sqrt(1 - mu^2).
-    double pbar_mm = 1.;
-    for (int m = 0; m <= mmax; m++) {
-        if (m > 0) pbar_mm *= pbar_recursion.diagonal[m] * leg.rho;
-        double pbar_previous = 0., pbar_ell = pbar_mm;
-        for (int ell = m; ell <= ellmax; ell++) {
-            if (ell == m + 1) {
-                pbar_previous = pbar_ell;
-                pbar_ell = pbar_recursion.first[m] * leg.mu * pbar_ell;
-            }
-            else if (ell > m + 1) {
-                const double pbar_next = pbar_recursion.up[ell][m][0] * leg.mu * pbar_ell - pbar_recursion.up[ell][m][1] * pbar_previous;
-                pbar_previous = pbar_ell;
-                pbar_ell = pbar_next;
-            }
-            const int offset = ell_offsets[ell];
-            if (offset >= 0) pbar[offset + m] = pbar_ell;
-        }
-    }
+    pairmath::get_leg_direction(diff, r, local_frame, &leg.mu, &leg.x, &leg.y, &leg.rho);
+    set_count3_pbar(leg.mu, leg.rho, ellmax, mmax, ell_offsets, pbar_recursion, pbar);
 }
 
 // One leg with multipoles, from its two ends: its bin, cos(theta) and angular
@@ -818,8 +764,8 @@ void count3close(const Count3Args& args) {
             if (var == VAR_THETA && (third_is_23 || fast)) {
                 third.binning = Count3CloseThirdLeg::kTheta;
                 third.cos_edges = (third_is_23 ? cos_bins23 : cos_bins13).cos_edges;
-                third.table = make_cosine_table(third.cos_edges.data(), static_cast<int64_t>(third.cos_edges.size()) - 1, true, CosThetaBins::kGuard);
-                third.guard = CosThetaBins::kGuard;
+                third.table = make_cosine_table(third.cos_edges.data(), static_cast<int64_t>(third.cos_edges.size()) - 1, true, pairmath::kCosThetaGuard);
+                third.guard = pairmath::kCosThetaGuard;
             }
             else if ((var == VAR_S || var == VAR_POLE) && battrs.bin[0] == BIN_LIN) {
                 third.binning = Count3CloseThirdLeg::kLinear;
