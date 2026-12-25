@@ -74,6 +74,18 @@ inline std::vector<bool> count3_needed_blocks(const Count3PoleLayout& layout) {
 }
 
 
+// Whether two meshes of the same particles are the same: the same cells, and
+// the same window around a particle.
+inline bool same_mesh_attrs(const MeshAttrs& mattrs1, const MeshAttrs& mattrs2) {
+    for (int axis = 0; axis < NDIM; axis++) {
+        if (mattrs1.meshsize[axis] != mattrs2.meshsize[axis] || mattrs1.boxsize[axis] != mattrs2.boxsize[axis]
+            || mattrs1.boxcenter[axis] != mattrs2.boxcenter[axis])
+            return false;
+    }
+    return mattrs1.smax == mattrs2.smax && mattrs1.type == mattrs2.type && mattrs1.periodic == mattrs2.periodic;
+}
+
+
 // Whether the two legs histogram the same thing: catalogues 2 and 3 declared
 // the same particles (attrs.symmetric), with the same binning, selection, veto
 // and mesh (which sets the periodic box of the separations).
@@ -99,13 +111,7 @@ inline bool count3_same_legs(const Count3Attrs& attrs) {
         return true;
     };
     if (!same_selection(attrs.sattrs12, attrs.sattrs13) || !same_selection(attrs.veto12, attrs.veto13)) return false;
-    const MeshAttrs &mattrs2 = attrs.mattrs2, &mattrs3 = attrs.mattrs3;
-    for (int axis = 0; axis < NDIM; axis++) {
-        if (mattrs2.meshsize[axis] != mattrs3.meshsize[axis] || mattrs2.boxsize[axis] != mattrs3.boxsize[axis]
-            || mattrs2.boxcenter[axis] != mattrs3.boxcenter[axis])
-            return false;
-    }
-    return mattrs2.smax == mattrs3.smax && mattrs2.type == mattrs3.type && mattrs2.periodic == mattrs3.periodic;
+    return same_mesh_attrs(attrs.mattrs2, attrs.mattrs3);
 }
 
 

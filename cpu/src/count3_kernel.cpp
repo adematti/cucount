@@ -43,7 +43,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     const hn::ScalableTag<double> d;
     const hn::RebindToSigned<decltype(d)> di;
     const size_t lanes = hn::Lanes(d);
-    const VectorMesh<double>& mesh = leg.mesh;
+    const VectorMesh<double>& mesh = *leg.mesh;
     const MeshAttrs& mattrs = leg.mattrs;
     const bool binned_in_theta = (leg.var == VAR_THETA);
 

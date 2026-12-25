@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // Count3PbarRecursion and the histogram layout, shared with the CUDA backend.
@@ -30,12 +31,13 @@ namespace cpu {
 // mesh: binned in s (VAR_S, VAR_POLE) or in theta (VAR_THETA), with
 // selections and vetos on s and theta, the variables is_selected_pair knows.
 // The secondaries are SoA, in the cells of their scalar mesh, each with its
-// weight (and its position on the unit sphere when theta enters); and each
+// weight (and its position on the unit sphere when theta enters), in a mesh
+// the two legs share when they sweep the same particles; and each
 // projection of a pair has its slot, a column of bin 0 in a primary's
 // histogram row and a stride from bin to bin. A leg with no slot, unbinned or
 // binned in another variable, adds nothing.
 struct Count3Leg {
-    VectorMesh<double> mesh;
+    std::shared_ptr<const VectorMesh<double>> mesh;
     MeshAttrs mattrs;
     VAR_TYPE var = VAR_S;
     BIN_TYPE bin = BIN_LIN;

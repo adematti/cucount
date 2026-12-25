@@ -221,42 +221,23 @@ struct PoleLeg {
     double mu = 0., x = 0., y = 0., rho = 0.;
 };
 
-// The Pbar_ell^m(mu) of one leg kept in pbar, in the order of the axis's
-// multipoles, ell by ell, m = 0, ..., ell: ell_offsets[ell] gives where each
-// ell starts, -1 for an ell the axis does not have. Only the orders m <= mmax,
+// The direction of a leg of separation diff, of norm r, in local_frame: mu,
+// its transverse components and their norm, and its Pbar_ell^m(mu), kept in
+// pbar in the order of the axis's multipoles, ell by ell, m = 0, ..., ell:
+// ell_offsets[ell] gives where each ell starts, -1 for an ell the axis does
+// not have. Only the orders m <= mmax,
 // which couple the two legs, are computed (the others are never read), by the
 // recursions over ell at fixed m, as count3 does; the transverse components
 // only when mmax > 0, and the direction not at all for ellmax = 0, as no
-// multipole reads them then. Returns the leg; its bin is -1 outside the
-// binning.
-inline PoleLeg pole_leg(double* pbar, const BinAttrs& battrs, const MeshAttrs& mattrs,
-                        const double* sposition1, const double* sposition2,
-                        const double* position1, const double* position2,
-                        const double local_frame[3][3], int ellmax, const int* ell_offsets,
-                        int mmax, const Count3PbarRecursion& pbar_recursion,
-                        const SeparationBins& separation_bins, const AngularWeight& angular, int angular_idim) {
-    PoleLeg leg;
-    leg.costheta = clamp_unit(dot3(sposition1, sposition2));
-    const VAR_TYPE var = battrs.var[0];
-    double diff[NDIM];
-    double r = 0.;
-    double value;
-    if (var == VAR_S || var == VAR_POLE) {
-        difference(diff, position2, position1, mattrs);
-        r = std::sqrt(dot3(diff, diff));
-        value = r;
-    }
-    else if (var == VAR_THETA) {
-        value = std::acos(leg.costheta) / DTORAD;
-    }
-    else return leg;
-    leg.bin = separation_bins.bin(value);
-    if (leg.bin < 0) return leg;
-    leg.angular = angular_axis(leg.costheta, angular, angular_idim);
+// multipole reads them then. A leg of zero separation points along the line
+// of sight.
+inline void set_pole_direction(PoleLeg& leg, double* pbar, const double diff[NDIM], double r,
+                               const double local_frame[3][3], int ellmax, const int* ell_offsets,
+                               int mmax, const Count3PbarRecursion& pbar_recursion) {
     // Pbar_0^0 = 1 is all a monopole leg has.
     if (ellmax == 0) {
         pbar[ell_offsets[0]] = 1.;
-        return leg;
+        return;
     }
 
     double rhat[NDIM];
@@ -296,6 +277,36 @@ inline PoleLeg pole_leg(double* pbar, const BinAttrs& battrs, const MeshAttrs& m
             if (offset >= 0) pbar[offset + m] = pbar_ell;
         }
     }
+}
+
+// One leg with multipoles, from its two ends: its bin, cos(theta) and angular
+// axis and, within the binning, its direction (set_pole_direction). Returns
+// the leg; its bin is -1 outside the binning.
+inline PoleLeg pole_leg(double* pbar, const BinAttrs& battrs, const MeshAttrs& mattrs,
+                        const double* sposition1, const double* sposition2,
+                        const double* position1, const double* position2,
+                        const double local_frame[3][3], int ellmax, const int* ell_offsets,
+                        int mmax, const Count3PbarRecursion& pbar_recursion,
+                        const SeparationBins& separation_bins, const AngularWeight& angular, int angular_idim) {
+    PoleLeg leg;
+    leg.costheta = clamp_unit(dot3(sposition1, sposition2));
+    const VAR_TYPE var = battrs.var[0];
+    double diff[NDIM];
+    double r = 0.;
+    double value;
+    if (var == VAR_S || var == VAR_POLE) {
+        difference(diff, position2, position1, mattrs);
+        r = std::sqrt(dot3(diff, diff));
+        value = r;
+    }
+    else if (var == VAR_THETA) {
+        value = std::acos(leg.costheta) / DTORAD;
+    }
+    else return leg;
+    leg.bin = separation_bins.bin(value);
+    if (leg.bin < 0) return leg;
+    leg.angular = angular_axis(leg.costheta, angular, angular_idim);
+    set_pole_direction(leg, pbar, diff, r, local_frame, ellmax, ell_offsets, mmax, pbar_recursion);
     return leg;
 }
 
@@ -467,9 +478,9 @@ void count3close(const Count3Args& args) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
 
-    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1);
-    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2);
-    const ScalarMesh mesh3 = set_mesh(args.p3, args.attrs.mattrs3);
+    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
+    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
+    const ScalarMesh mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 
@@ -630,10 +641,11 @@ void count3close(const Count3Args& args) {
     // The third leg: (2, 3), between the close partner and the wide candidate,
     // for the walks from particle 1; (1, 3), between the wide candidate and
     // the close partner, for the walk from particle 2. The kernel bins it
-    // where it can. Where it cannot -- multipoles on it, theta bins in its
-    // pole leg (an arccosine), bins with neither a formula nor a table, an
-    // angular axis without custom edges -- it keeps the pairs selected and
-    // within the range of the bins, and leaves each to the scalar path.
+    // where it can; with multipoles on it, the kept loop then adds its
+    // direction. Where it cannot -- theta bins in its pole leg (an
+    // arccosine), bins with neither a formula nor a table, an angular axis
+    // without custom edges -- it keeps the pairs selected and within the range
+    // of the bins, and leaves each to the scalar path.
     const bool third_is_23 = (args.close_pair != 23);
     Count3CloseThirdLeg third;
     {
@@ -675,7 +687,6 @@ void count3close(const Count3Args& args) {
                 third.recheck_all = true;
             }
         }
-        if (!third_is_23 && !fast && layout.ellmax2 > 0) third.recheck_all = true;
         if (angular.size) {
             if (angular.sep_is_edges[angular_idim] && angular.bin[angular_idim] == BIN_CUSTOM) {
                 third.angular_edges = angular.sep[angular_idim];
@@ -827,8 +838,19 @@ void count3close(const Count3Args& args) {
                         local[ibin] += weight;
                         continue;
                     }
-                    // Multipoles on the legs (1, 2) and (1, 3), the third leg being a monopole when it is one of them.
+                    // Multipoles on the legs (1, 2) and (1, 3). The third leg, when it
+                    // is one of them, the (1, 3) leg of the walk from particle 2, is
+                    // projected in the frame of particle 1, as pole_leg13 does.
                     third_leg = {static_cast<int>(third_bin), {}, 0., 0., 0., unit_pbar};
+                    if (!third_is_23 && layout.ellmax2 > 0) {
+                        const size_t i1 = wide.index[iwide], i3 = close.index[iclose];
+                        double diff[NDIM];
+                        difference(diff, mesh3.position(i3), mesh1.position(i1), at.mattrs3);
+                        PoleLeg leg;
+                        set_pole_direction(leg, pbar_third.data(), diff, std::sqrt(dot3(diff, diff)), frame1(i1),
+                                           layout.ellmax2, ell_offsets2, global_mmax, pbar_recursion);
+                        third_leg = {static_cast<int>(third_bin), {}, leg.x, leg.y, leg.rho, pbar_third.data()};
+                    }
                     const LegView close_leg = close.view(iclose), wide_leg = wide.view(iwide);
                     const LegView& leg12 = (args.close_pair == 12) ? close_leg : wide_leg;
                     const LegView& leg13 = (args.close_pair == 12) ? wide_leg : (args.close_pair == 13) ? close_leg : third_leg;

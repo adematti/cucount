@@ -286,16 +286,25 @@ def test_selection_and_veto_match_triplet_sum(backend):
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
-def test_theta_selection_and_veto_match_triplet_sum(backend):
-    """A theta selection on one leg and a theta veto on the other, both legs binned in s, must change the answer, and match the oracle."""
+@pytest.mark.parametrize('same_catalogue', [False, True])
+@pytest.mark.parametrize('selected', ['both', 'veto13'])
+def test_theta_selection_and_veto_match_triplet_sum(selected, same_catalogue, backend):
+    """A theta selection on one leg and a theta veto on the other, or the veto alone, both legs binned in s, must change the answer,
+    and match the oracle.
+
+    With the same catalogue on both legs, the legs share one mesh, which must carry the positions on the sphere for the veto alone.
+    """
     ells = ([0, 2], [0, 2])
-    particles, kw, cats = _setup(n=200, ells=ells)
+    particles, kw, cats = _setup(n=200, ells=ells, same_catalogue=same_catalogue)
     full = count3(*particles, backend=backend, **kw)['weight']
-    got = count3(*particles, backend=backend, sattrs12=SelectionAttrs(theta=(1., 8.)),
-                 veto13=SelectionAttrs(theta=(0., 4.)), **kw)['weight']
+    selections = dict(veto13=SelectionAttrs(theta=(0., 4.)))
+    keep12 = keep_all
+    if selected == 'both':
+        selections['sattrs12'] = SelectionAttrs(theta=(1., 8.))
+        keep12 = lambda theta: (theta >= 1.) & (theta <= 8.)
+    got = count3(*particles, backend=backend, **selections, **kw)['weight']
     assert not np.allclose(full, got), 'the selection removed nothing'
-    want = triplet_reference(cats, E12, E13, ells=ells, keep_on='theta', keep12=lambda theta: (theta >= 1.) & (theta <= 8.),
-                             keep13=lambda theta: ~(theta <= 4.))
+    want = triplet_reference(cats, E12, E13, ells=ells, keep_on='theta', keep12=keep12, keep13=lambda theta: ~(theta <= 4.))
     assert_matches(got, want)
 
 

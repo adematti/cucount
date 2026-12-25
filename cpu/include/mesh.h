@@ -262,42 +262,54 @@ inline size_t mesh_ncells(const MeshAttrs& mattrs) {
     return ncells;
 }
 
-// A counting pass, then the fill, as set_mesh of cuda/src/mesh.cu.
-inline ScalarMesh set_mesh(const Particles& particles, const MeshAttrs& mattrs) {
+// A counting pass, then the fill, as set_mesh of cuda/src/mesh.cu. The cells
+// and the copies are computed on nthreads threads; the places in the mesh, in
+// one pass over the particles, so that a cell holds its particles in the order
+// they are given, whatever nthreads.
+inline ScalarMesh set_mesh(const Particles& particles, const MeshAttrs& mattrs, int nthreads = 1) {
     ScalarMesh mesh;
     mesh.index_value = particles.index_value;
     mesh.size = mesh_ncells(mattrs);
     mesh.cumnparticles.assign(mesh.size + 1, 0);
     const size_t nvalues = particles.index_value.size;
-
+    const long nparticles = static_cast<long>(particles.size);
+    // A particle of zero individual weight never enters the mesh: its cell is mesh.size.
     std::vector<size_t> index(particles.size);
-    std::vector<char> keep(particles.size, 1);
-    std::vector<double> spositions(3 * particles.size);
-    for (size_t iparticle = 0; iparticle < particles.size; iparticle++) {
-        if (nvalues && particles.index_value.size_individual_weight &&
-            particles.values[iparticle * nvalues + particles.index_value.start_individual_weight] == 0.) {
-            keep[iparticle] = 0;
-            continue;
-        }
-        const double* position = &particles.positions[NDIM * iparticle];
-        const double norm = std::sqrt(pairmath::dot3(position, position));
-        for (size_t axis = 0; axis < NDIM; axis++) spositions[3 * iparticle + axis] = position[axis] / norm;
-        index[iparticle] = cell_index(mattrs, position);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long iparticle = 0; iparticle < nparticles; iparticle++) {
+        const bool keep = !(nvalues && particles.index_value.size_individual_weight &&
+                            particles.values[iparticle * nvalues + particles.index_value.start_individual_weight] == 0.);
+        index[iparticle] = keep ? cell_index(mattrs, &particles.positions[NDIM * iparticle]) : mesh.size;
+    }
+    for (long iparticle = 0; iparticle < nparticles; iparticle++) {
+        if (index[iparticle] == mesh.size) continue;
         ++mesh.cumnparticles[index[iparticle] + 1];
         ++mesh.total_nparticles;
     }
     for (size_t icell = 0; icell < mesh.size; icell++) mesh.cumnparticles[icell + 1] += mesh.cumnparticles[icell];
 
+    // Each particle's place, the next one of its cell, in the order given.
+    std::vector<size_t> fill(mesh.cumnparticles.begin(), mesh.cumnparticles.end() - 1), offsets(particles.size);
+    for (long iparticle = 0; iparticle < nparticles; iparticle++) {
+        if (index[iparticle] != mesh.size) offsets[iparticle] = fill[index[iparticle]]++;
+    }
+
     mesh.positions.resize(3 * mesh.total_nparticles);
     mesh.spositions.resize(3 * mesh.total_nparticles);
     mesh.values.resize(nvalues * mesh.total_nparticles);
-    std::vector<size_t> fill(mesh.cumnparticles.begin(), mesh.cumnparticles.end() - 1);
-    for (size_t iparticle = 0; iparticle < particles.size; iparticle++) {
-        if (!keep[iparticle]) continue;
-        const size_t offset = fill[index[iparticle]]++;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long iparticle = 0; iparticle < nparticles; iparticle++) {
+        if (index[iparticle] == mesh.size) continue;
+        const size_t offset = offsets[iparticle];
+        const double* position = &particles.positions[NDIM * iparticle];
+        const double norm = std::sqrt(pairmath::dot3(position, position));
         for (size_t axis = 0; axis < NDIM; axis++) {
-            mesh.positions[3 * offset + axis] = particles.positions[NDIM * iparticle + axis];
-            mesh.spositions[3 * offset + axis] = spositions[3 * iparticle + axis];
+            mesh.positions[3 * offset + axis] = position[axis];
+            mesh.spositions[3 * offset + axis] = position[axis] / norm;
         }
         for (size_t ivalue = 0; ivalue < nvalues; ivalue++)
             mesh.values[nvalues * offset + ivalue] = particles.values[nvalues * iparticle + ivalue];

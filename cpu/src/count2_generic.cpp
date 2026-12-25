@@ -701,8 +701,8 @@ void count2_generic(const Count2Args& args) {
     const auto t0 = Clock::now();
 
     const MeshAttrs& mattrs = args.attrs.mattrs;
-    const ScalarMesh mesh1 = set_mesh(args.p1, mattrs);
-    const ScalarMesh mesh2 = set_mesh(args.p2, mattrs);
+    const ScalarMesh mesh1 = set_mesh(args.p1, mattrs, args.nthreads);
+    const ScalarMesh mesh2 = set_mesh(args.p2, mattrs, args.nthreads);
 
     const Count2PoleLayout layout =
         make_count2_pole_layout(mesh1.index_value, mesh2.index_value, args.attrs.battrs, args.attrs.spattrs);

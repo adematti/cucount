@@ -35,10 +35,10 @@ namespace {
 using pairmath::build_los_frame;
 using pairmath::get_count3_los;
 
-// The leg (0 for (1, 2), 1 for (1, 3)) as the vectorised fill sweeps it.
-Count3Leg make_leg(const ScalarMesh& mesh, const MeshAttrs& mattrs, const BinAttrs& battrs,
-                   const SelectionAttrs& sattrs, const SelectionAttrs& veto,
-                   const Count3Batch& batch, int leg, size_t nprojs, int ellmax, int nthreads) {
+// The leg (0 for (1, 2), 1 for (1, 3)) as the vectorised fill sweeps it, but
+// for its mesh.
+Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const SelectionAttrs& sattrs, const SelectionAttrs& veto,
+                   const Count3Batch& batch, int leg, size_t nprojs, int ellmax) {
     Count3Leg fill;
     if (battrs.ndim == 0) return fill;
     fill.var = battrs.var[0];
@@ -83,7 +83,6 @@ Count3Leg make_leg(const ScalarMesh& mesh, const MeshAttrs& mattrs, const BinAtt
     fill.with_theta |= (fill.var == VAR_THETA);
     if (fill.selection.with_s) cull_s2 = std::min(cull_s2, fill.selection.s2_max);
     fill.cull_s2 = cull_s2 * (1. + 1e-5);
-    fill.mesh = vector_mesh(mesh, fill.with_theta, nthreads);
     fill.norders = (nprojs == 0) ? 1 : batch.norders;
     fill.ellmax = (nprojs == 0) ? 0 : ellmax;
     for (int ell = 0; ell < MMAX_SIZE; ell++)
@@ -107,9 +106,12 @@ void count3(const Count3Args& args) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
 
-    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1);
-    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2);
-    const ScalarMesh mesh3 = set_mesh(args.p3, args.attrs.mattrs3);
+    // Catalogues 2 and 3 the same particles (attrs.symmetric) on the same mesh:
+    // one mesh serves both legs.
+    const bool same_mesh23 = args.attrs.symmetric && same_mesh_attrs(args.attrs.mattrs2, args.attrs.mattrs3);
+    const ScalarMesh mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
+    const ScalarMesh mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
+    const ScalarMesh mesh3 = same_mesh23 ? ScalarMesh() : set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 
@@ -160,8 +162,19 @@ void count3(const Count3Args& args) {
         // The leg (1, 2) is not swept with the same legs.
         Count3Leg leg12;
         if (!batch.same_legs)
-            leg12 = make_leg(mesh2, args.attrs.mattrs2, args.attrs.battrs12, args.attrs.sattrs12, args.attrs.veto12, batch, 0, layout.nprojs1, layout.ellmax1, args.nthreads);
-        const Count3Leg leg13 = make_leg(mesh3, args.attrs.mattrs3, args.attrs.battrs13, args.attrs.sattrs13, args.attrs.veto13, batch, 1, layout.nprojs2, layout.ellmax2, args.nthreads);
+            leg12 = make_leg(args.attrs.mattrs2, args.attrs.battrs12, args.attrs.sattrs12, args.attrs.veto12, batch, 0, layout.nprojs1, layout.ellmax1);
+        Count3Leg leg13 = make_leg(args.attrs.mattrs3, args.attrs.battrs13, args.attrs.sattrs13, args.attrs.veto13, batch, 1, layout.nprojs2, layout.ellmax2);
+        // The SoA copies of the meshes the legs sweep, one for both on the same
+        // mesh, with the positions on the sphere if either sweeps theta.
+        const bool swept12 = !leg12.slot_column.empty(), swept13 = !leg13.slot_column.empty();
+        if (same_mesh23 && swept12 && swept13) {
+            leg12.mesh = leg13.mesh = std::make_shared<const VectorMesh<double>>(
+                vector_mesh(mesh2, leg12.with_theta || leg13.with_theta, args.nthreads));
+        }
+        else {
+            if (swept12) leg12.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(mesh2, leg12.with_theta, args.nthreads));
+            if (swept13) leg13.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(same_mesh23 ? mesh2 : mesh3, leg13.with_theta, args.nthreads));
+        }
         std::vector<Count3Scratch> scratches(static_cast<size_t>(std::max(args.nthreads, 1)));
         GemmWorkspace workspace;
 
