@@ -283,7 +283,7 @@ def test_irregular_edges_still_served():
 # backend is asked, which is what stops one declining by name while the other
 # quietly computes something else.
 LIMITS = ['spin components', 'angular weights', 'ell above MAX_POLE',
-          'too many ells']
+          'too many ells', 'no line of sight']
 
 
 def _limit_request(feature, n=200):
@@ -312,6 +312,11 @@ def _limit_request(feature, n=200):
         kw['battrs'] = BinAttrs(s=EDGES['lin'],
                                 pole=(np.array([10]), 'firstpoint'))
         match = 'ell'
+    elif feature == 'no line of sight':
+        # mu is taken along a line of sight: an empty name is refused, where
+        # CUDA and the scalar CPU path used to return mu = 0 for every pair.
+        kw['battrs'] = BinAttrs(s=EDGES['lin'], mu=(np.linspace(-1., 1., 11), ''))
+        match = 'line of sight'
     else:
         kw['battrs'] = BinAttrs(s=EDGES['lin'],
                                 pole=(np.arange(0, 12), 'firstpoint'))

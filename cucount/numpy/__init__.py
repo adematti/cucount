@@ -349,6 +349,9 @@ def _pole_values(battrs):
 
 def _check_count2(particles, battrs, wattrs, spattrs):
     """Raise for a count2 request neither kernel can serve."""
+    for name, los in zip(battrs.varnames, battrs.losnames):
+        if name in ['mu', 'rp', 'pi', 'pole'] and not los:
+            raise ValueError(f'the {name} axis needs a line of sight (midpoint, firstpoint, endpoint, x, y or z)')
     ells = _pole_values(battrs)
     if ells is not None and ells.size:
         if ells.size > MAX_POLE + 2:

@@ -27,6 +27,13 @@ inline void validate_count2(const Count2Attrs& attrs, const IndexValue& index_va
     const BinAttrs& battrs = attrs.battrs;
     if (attrs.mattrs.type != MESH_CARTESIAN && attrs.mattrs.type != MESH_ANGULAR)
         throw std::invalid_argument("count2: mesh type not implemented");
+    // mu, rp, pi and the multipoles are taken along a line of sight, which
+    // has to be named.
+    for (size_t idim = 0; idim < battrs.ndim; idim++) {
+        const VAR_TYPE var = battrs.var[idim];
+        if ((var == VAR_MU || var == VAR_RP || var == VAR_PI || var == VAR_POLE) && battrs.los[idim] == LOS_NONE)
+            throw std::invalid_argument("count2: mu, rp, pi and multipole axes need a line of sight");
+    }
     for (size_t idim = 0; idim < battrs.ndim; idim++) {
         if (battrs.var[idim] != VAR_POLE) continue;
         if (battrs.shape[idim] > MAX_POLE + 2)

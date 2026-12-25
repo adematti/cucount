@@ -162,12 +162,7 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     }
 
     a.cfg.ndim = with_mu ? 2 : 1;
-    if (with_mu || with_poles) {
-        // An axis has to be named once mu is binned or projected on.
-        if (battrs.los[1] == LOS_NONE)
-            throw std::invalid_argument("count2: line of sight not implemented");
-        a.cfg.los = battrs.los[1];
-    }
+    if (with_mu || with_poles) a.cfg.los = battrs.los[1];
     if (spattrs.nsplits) {
         a.split1 = columns1.split.data();
         a.split2 = columns2.split.data();
