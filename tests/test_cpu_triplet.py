@@ -630,6 +630,10 @@ def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint'
     bound the leg, and the mesh would be cartesian). Both backends dispatch on
     the mesh's own type. The selection is wide enough to remove nothing, so the
     two setups must give the same answer.
+
+    mattrs3 reaches the (2, 3) leg as well as the (1, 3) one, as close_pair
+    (2, 3) walks catalogue 3 from each particle 2: nothing else bounding it,
+    the (2, 3) leg is as long as the (1, 2) and (1, 3) legs together.
     """
     if cats is None:
         cats = [sky_catalog(seed, n) for seed in seeds]
@@ -645,7 +649,7 @@ def _close_setup(n=35, seeds=(11, 12, 13), ells=None, e23=None, los='firstpoint'
     kw = dict(battrs12=battrs12, battrs13=battrs13, battrs23=battrs23,
               mattrs1=MeshAttrs(*particles, battrs=battrs12, sattrs=sattrs12, **mesh_kw),
               mattrs2=MeshAttrs(*particles, battrs=battrs12, sattrs=sattrs12, **mesh_kw),
-              mattrs3=MeshAttrs(*particles, battrs=battrs13, **mesh_kw))
+              mattrs3=MeshAttrs(*particles, sattrs=SelectionAttrs(**{var: (0., e12[-1] + e13[-1])}), **mesh_kw))
     if sattrs12 is not None:
         kw['sattrs12'] = sattrs12
     return particles, kw, cats
@@ -700,6 +704,25 @@ def test_close_theta_pole_legs_match_triplet_sum(close_pair, backend):
     got = count3close(*particles, backend=backend, close_pair=close_pair, sattrs23=SelectionAttrs(theta=(0., 10.)), **kw)['weight']
     want = close_reference(cats, edges, edges, ells=ells, var='theta', keep23=lambda theta: theta <= 10., keep_on='theta')
     assert_matches(got, want, rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_close_pair_23_with_nothing_bounding_23(backend):
+    """close_pair (2, 3) with neither a binning nor a selection on the (2, 3) leg.
+
+    The (1, 2) and (1, 3) legs bound it together, by the triangle inequality, so the default meshes reach that far.
+    A hand-built mesh3 sized for the (1, 3) leg alone, which the frontend used to accept, dropped the triplets of a
+    wider (2, 3) side and came back 0.4% low; it is refused.
+    """
+    edges = np.linspace(1., 25., 5)
+    ells = ([0], [0])
+    particles, kw, cats = _close_setup(n=80, seeds=(14, 15, 16), e12=edges, e13=edges, ells=ells, var='theta')
+    for name in ['mattrs1', 'mattrs2', 'mattrs3']: kw.pop(name)
+    got = count3close(*particles, backend=backend, close_pair=(2, 3), **kw)['weight']
+    assert_matches(got, close_reference(cats, edges, edges, ells=ells, var='theta'), rtol=1e-8)
+    narrow = MeshAttrs(*particles, battrs=kw['battrs13'])
+    with pytest.raises(ValueError, match='too narrow'):
+        count3close(*particles, backend=backend, close_pair=(2, 3), mattrs3=narrow, **kw)
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

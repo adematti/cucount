@@ -573,35 +573,18 @@ def count3close(
     cpu_module = ffi_module if mode == 'cpu' else None
     mesh_pair = numpy._close_mesh_pair(close_pair, cpu_module)
 
+    mesh_kwargs = numpy._close_mesh_kwargs(mesh_pair, sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
     if mattrs1 is None:
-        mattrs1 = MeshAttrs(
-            particles[0],
-            sattrs=sattrs13 if mesh_pair == (1, 3) else sattrs12,
-            battrs=battrs13 if mesh_pair == (1, 3) else battrs12,
-            backend=backend,
-        )
-
+        mattrs1 = MeshAttrs(particles[0], **mesh_kwargs[0], backend=backend)
     if mattrs2 is None:
-        mattrs2 = MeshAttrs(
-            particles[1],
-            sattrs=sattrs23 if mesh_pair == (2, 3) else sattrs12,
-            battrs=battrs23 if mesh_pair == (2, 3) else battrs12,
-            backend=backend,
-        )
-
+        mattrs2 = MeshAttrs(particles[1], **mesh_kwargs[1], backend=backend)
     if mattrs3 is None:
-        mattrs3 = MeshAttrs(
-            particles[2],
-            sattrs=sattrs23 if mesh_pair == (2, 3) else sattrs13,
-            battrs=battrs23 if mesh_pair == (2, 3) else battrs13,
-            backend=backend,
-        )
+        mattrs3 = MeshAttrs(particles[2], **mesh_kwargs[2], backend=backend)
 
     # The defaults above are already wide enough; this catches a mesh passed
-    # in by hand, which the CPU traversal would otherwise walk too narrowly.
-    if mode == 'cpu':
-        numpy._check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
-                                  battrs12, battrs13, battrs23, cpu_module=cpu_module)
+    # in by hand, which either backend would otherwise walk too narrowly.
+    numpy._check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
+                              battrs12, battrs13, battrs23, cpu_module=cpu_module)
 
     wattrs.check(*particles)
 

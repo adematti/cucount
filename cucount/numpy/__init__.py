@@ -935,31 +935,101 @@ def _check_meshsize(meshsize):
         raise ValueError(f'meshsize must be at least 1 on every axis, got {list(meshsize)}')
 
 
-def _check_mesh_reaches(mattrs, name, leg, sattrs=None, battrs=None):
-    """Raise unless ``mattrs`` sweeps wide enough to bound ``leg``.
+def _leg_reach(sattrs=None, battrs=None):
+    """Return the largest separation and the largest angle (degrees) a leg bounded by these attrs reaches.
+
+    Each is None where nothing here bounds it. The binning and the selection
+    each bound the leg, so on any variable they share the tighter wins; rp and
+    pi together bound the separation.
+    """
+    limits = {}
+    for attrs in [sattrs, battrs]:
+        if attrs is None: continue
+        for name, lim in zip(attrs.varnames, attrs.max):
+            limits[name] = min(limits.get(name, lim), lim)
+    s = limits.get('s', None)
+    if 'rp' in limits and 'pi' in limits:
+        s_rppi = (limits['rp']**2 + limits['pi']**2)**0.5
+        s = s_rppi if s is None else min(s, s_rppi)
+    theta = limits.get('theta', None)
+    if theta is not None and theta >= 180.: theta = None
+    return {'s': s, 'theta': theta}
+
+
+def _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23):
+    """Return, for each leg of a close triplet, the largest separation and angle it reaches.
+
+    A leg is bounded by its own binning and selection, and also by the other
+    two legs together: angles on the sphere and separations, periodic ones
+    included, are distances, so no side of a triangle is longer than the other
+    two. The (2, 3) leg is then bounded even when only (1, 2) and (1, 3) are,
+    which a close_pair (2, 3) walk over it needs.
+    """
+    own = {(1, 2): _leg_reach(sattrs12, battrs12), (1, 3): _leg_reach(sattrs13, battrs13), (2, 3): _leg_reach(sattrs23, battrs23)}
+    reaches = {}
+    for leg in own:
+        others = [own[other] for other in own if other != leg]
+        reaches[leg] = {}
+        for name in ['s', 'theta']:
+            bounds = [own[leg][name]]
+            if all(other[name] is not None for other in others):
+                bounds.append(sum(other[name] for other in others))
+            bounds = [bound for bound in bounds if bound is not None]
+            if name == 'theta': bounds = [bound for bound in bounds if bound < 180.]
+            reaches[leg][name] = min(bounds) if bounds else None
+    return reaches
+
+
+def _close_mesh_kwargs(mesh_pair, sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23):
+    """Return the MeshAttrs keyword arguments of the default mesh of each catalogue, for the mesh_pair strategy.
+
+    Catalogue 1 is sized for the (1, 3) leg when mesh_pair is (1, 3), else for
+    (1, 2); catalogue 2 for (2, 3) when mesh_pair is (2, 3), else for (1, 2);
+    catalogue 3 for (2, 3) when mesh_pair is (2, 3), else for (1, 3). A leg its
+    own binning and selection leave unbounded is sized for the reach the other
+    two legs give it (:func:`_close_leg_reaches`), its separation if known, else its angle.
+    """
+    attrs = {(1, 2): (sattrs12, battrs12), (1, 3): (sattrs13, battrs13), (2, 3): (sattrs23, battrs23)}
+    reaches = _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
+    legs = [(1, 3) if mesh_pair == (1, 3) else (1, 2),
+            (2, 3) if mesh_pair == (2, 3) else (1, 2),
+            (2, 3) if mesh_pair == (2, 3) else (1, 3)]
+    kwargs = []
+    for leg in legs:
+        sattrs, battrs = attrs[leg]
+        reach = reaches[leg]
+        if _mesh_reach(sattrs, battrs)[1] is None and (reach['s'] is not None or reach['theta'] is not None):
+            name = 's' if reach['s'] is not None else 'theta'
+            sattrs, battrs = SelectionAttrs(**{name: (0., reach[name])}), None
+        kwargs.append(dict(sattrs=sattrs, battrs=battrs))
+    return kwargs
+
+
+def _check_mesh_reaches(mattrs, name, leg, reach):
+    """Raise unless ``mattrs`` sweeps wide enough to bound ``leg``, of reach ``reach`` (:func:`_close_leg_reaches`).
 
     A window narrower than the leg it is walked over drops pairs rather than
-    rejecting them, so the count comes back quietly low. The defaults built
-    below are always wide enough; this is for a mesh passed in by hand.
-    Nothing is checked when the leg is unbounded (the mesh spans the box
-    anyway) or when it is bounded in a variable this mesh type cannot express,
-    which leaves the walk complete by being maximally wide.
+    rejecting them, so the count comes back quietly low. An angular mesh has
+    to reach the leg's largest angle, 180 degrees when nothing bounds it; a
+    cartesian mesh its largest separation, or, when nothing bounds that, its
+    whole box, as MeshAttrs builds it then.
     """
-    want_type, want_smax = _mesh_reach(sattrs, battrs)
-    if want_smax is None or want_type != mattrs.type:
-        return
-    # An angular mesh carries cos(theta_max), so there wider means smaller.
-    # The slack is additive on that side: a cosine is bounded, and scaling it
-    # would tighten rather than loosen the whole southern half of the range.
-    wide_enough = (mattrs.smax <= want_smax + 1e-9 if want_type == 'angular'
-                   else mattrs.smax >= want_smax * (1. - 1e-9))
+    if mattrs.type == 'angular':
+        unit = 'cos(theta)'
+        want_smax = np.cos(np.radians(180. if reach['theta'] is None else reach['theta']))
+        # An angular mesh carries cos(theta_max), so there wider means smaller.
+        # The slack is additive on that side: a cosine is bounded, and scaling it
+        # would tighten rather than loosen the whole southern half of the range.
+        wide_enough = mattrs.smax <= want_smax + 1e-9
+    else:
+        unit = 'separation'
+        want_smax = sum(size**2 for size in mattrs.boxsize)**0.5 if reach['s'] is None else reach['s']
+        wide_enough = mattrs.smax >= want_smax * (1. - 1e-9)
     if not wide_enough:
-        unit = 'cos(theta)' if want_type == 'angular' else 'separation'
         raise ValueError(
             f'{name} sweeps to {unit} {mattrs.smax!r}, too narrow for the {leg} leg it is '
             f'walked over, which reaches {want_smax!r}; pairs would be dropped rather than '
-            f'rejected. Pass a mesh built from the {leg} binning and selection, or let '
-            f'{name}=None build one.')
+            f'rejected. Pass a mesh that reaches as far, or let {name}=None build one.')
 
 
 def _close_mesh_pair(close_pair, cpu_module=None):
@@ -982,12 +1052,13 @@ def _close_mesh_pair(close_pair, cpu_module=None):
 def _check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
                         battrs12, battrs13, battrs23, cpu_module=None):
     """Raise unless the meshes reach the legs the close_pair strategy walks over (see :func:`_close_mesh_pair`)."""
+    reaches = _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
     if _close_mesh_pair(close_pair, cpu_module) == (2, 3):
-        _check_mesh_reaches(mattrs3, 'mattrs3', '(2, 3)', sattrs23, battrs23)
-        _check_mesh_reaches(mattrs1, 'mattrs1', '(1, 2)', sattrs12, battrs12)
+        _check_mesh_reaches(mattrs3, 'mattrs3', '(2, 3)', reaches[(2, 3)])
+        _check_mesh_reaches(mattrs1, 'mattrs1', '(1, 2)', reaches[(1, 2)])
     else:
-        _check_mesh_reaches(mattrs2, 'mattrs2', '(1, 2)', sattrs12, battrs12)
-        _check_mesh_reaches(mattrs3, 'mattrs3', '(1, 3)', sattrs13, battrs13)
+        _check_mesh_reaches(mattrs2, 'mattrs2', '(1, 2)', reaches[(1, 2)])
+        _check_mesh_reaches(mattrs3, 'mattrs3', '(1, 3)', reaches[(1, 3)])
 
 
 @dataclass(init=False)
@@ -1698,35 +1769,18 @@ def count3close(*particles: Particles,
     cpu_module = None if mode == 'cuda' else cpulib
     mesh_pair = _close_mesh_pair(close_pair, cpu_module)
 
+    mesh_kwargs = _close_mesh_kwargs(mesh_pair, sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
     if mattrs1 is None:
-        mattrs1 = MeshAttrs(
-            particles[0],
-            sattrs=sattrs13 if mesh_pair == (1, 3) else sattrs12,
-            battrs=battrs13 if mesh_pair == (1, 3) else battrs12,
-            backend=mode,
-        )
-
+        mattrs1 = MeshAttrs(particles[0], **mesh_kwargs[0], backend=mode)
     if mattrs2 is None:
-        mattrs2 = MeshAttrs(
-            particles[1],
-            sattrs=sattrs23 if mesh_pair == (2, 3) else sattrs12,
-            battrs=battrs23 if mesh_pair == (2, 3) else battrs12,
-            backend=mode,
-        )
-
+        mattrs2 = MeshAttrs(particles[1], **mesh_kwargs[1], backend=mode)
     if mattrs3 is None:
-        mattrs3 = MeshAttrs(
-            particles[2],
-            sattrs=sattrs23 if mesh_pair == (2, 3) else sattrs13,
-            battrs=battrs23 if mesh_pair == (2, 3) else battrs13,
-            backend=mode,
-        )
+        mattrs3 = MeshAttrs(particles[2], **mesh_kwargs[2], backend=mode)
 
     # The defaults above are already wide enough; this catches a mesh passed
-    # in by hand, which the CPU traversal would otherwise walk too narrowly.
-    if mode != 'cuda':
-        _check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
-                            battrs12, battrs13, battrs23, cpu_module=cpulib)
+    # in by hand, which either backend would otherwise walk too narrowly.
+    _check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
+                        battrs12, battrs13, battrs23, cpu_module=cpu_module)
 
     cparticles = [_to_c_particles(p) for p in particles]
     mattrs = (mattrs1, mattrs2, mattrs3)
