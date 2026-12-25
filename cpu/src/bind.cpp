@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "count2_driver.h"
+#include "count2.h"
 #include "count3.h"
 #include "count3close.h"
 
@@ -43,7 +43,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         args.out = output.counts;
         args.timings = output.timings;
-        CountPairs(args, tuning);
+        count2(args, tuning);
     });
 }
 
@@ -61,8 +61,8 @@ struct CpuBackend {
         args.timings = output.timings;
         return args;
     }
-    static void count3(const Count3Call& call, const CountOutput& output) { Count3(args(call, output)); }
-    static void count3close(const Count3Call& call, const CountOutput& output) { Count3Close(args(call, output)); }
+    static void count3(const Count3Call& call, const CountOutput& output) { cucount::cpu::count3(args(call, output)); }
+    static void count3close(const Count3Call& call, const CountOutput& output) { cucount::cpu::count3close(args(call, output)); }
 };
 
 }  // namespace
@@ -109,9 +109,9 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
     // set; an older build walked every close pair from particle 1.
     m.attr("count3close_strategies") = true;
 
-    m.def("set_target", &SetTarget, py::arg("name") = "",
+    m.def("set_target", &set_target, py::arg("name") = "",
           "Restrict Highway to one ISA (e.g. 'AVX2'); '' restores automatic "
           "selection. Returns the target now in use, or None if unavailable.");
-    m.def("current_target", &CurrentTarget);
-    m.def("available_targets", &AvailableTargets);
+    m.def("current_target", &current_target);
+    m.def("available_targets", &available_targets);
 }

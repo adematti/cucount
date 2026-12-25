@@ -1,4 +1,4 @@
-// The generic pair counts: what the vectorised sweep of cpu/src/generic.cpp
+// The generic pair counts: what the vectorised sweep of cpu/src/count2_generic.cpp
 // shares with the scalar code beside it.
 //
 // The sweep computes the pair variables (s, mu, theta, rp, pi) and their bins
@@ -68,7 +68,7 @@ struct GenericAxis {
 // libm's, and still so narrow that next to no pair falls within it.
 constexpr double kGenericGuard = 1e-12;
 
-// The axis of a binning variable, with its guards (generic.cpp).
+// The axis of a binning variable, with its guards (count2_generic.cpp).
 GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, size_t nbins);
 
 // A request, as the sweep runs it.
@@ -133,6 +133,10 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
 // scalar add_weight2.
 void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, size_t nbinned,
                    size_t nambiguous, double* counts);
+
+// The counts of any request count2 accepts, a row of primaries at a time through
+// the vectorised sweep; count2 takes it for what count2_kernel does not cover.
+void count2_generic(const Count2Args& args);
 
 }  // namespace cpu
 }  // namespace cucount

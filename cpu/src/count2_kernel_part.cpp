@@ -1,4 +1,4 @@
-// One part of the Highway count2 kernel: Count2Entry (count2-inl.h) for one
+// One part of the Highway count2 kernel: Count2Entry (count2_kernel-inl.h) for one
 // precision, one shape and one s binning, which cpu/CMakeLists.txt sets
 // through CUCOUNT_COUNT2_FLOAT32 (0 or 1), CUCOUNT_COUNT2_SHAPE (0: s,
 // 1: (s, pole), 2: (s, mu)) and CUCOUNT_COUNT2_SBIN (BIN_LIN, BIN_LOG or
@@ -7,21 +7,21 @@
 // scatter) and every SIMD target, thousands of functions in all: in parts,
 // they compile in parallel.
 //
-// Multi-ISA translation unit, as count2.cpp: foreach_target.h re-includes this
-// file once per SIMD target, and Count2KernelPart dispatches to the best one
+// Multi-ISA translation unit, as count2_kernel.cpp: foreach_target.h re-includes this
+// file once per SIMD target, and count2_kernel_part dispatches to the best one
 // the machine supports.
 
 #include <type_traits>
 
-#include "count2.h"
+#include "count2_kernel.h"
 
 #undef HWY_TARGET_INCLUDE
-#define HWY_TARGET_INCLUDE "src/count2_part.cpp"
+#define HWY_TARGET_INCLUDE "src/count2_kernel_part.cpp"
 #include "hwy/foreach_target.h"  // must precede highway.h
 
 #include "hwy/highway.h"
 // Per-target; the toggle guard lets it re-expand on every pass.
-#include "count2-inl.h"
+#include "count2_kernel-inl.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cucount {
@@ -53,7 +53,7 @@ namespace cpu {
 HWY_EXPORT(Count2Part);
 
 template <>
-void Count2KernelPart<CUCOUNT_COUNT2_FLOAT32 != 0, CUCOUNT_COUNT2_SHAPE, CUCOUNT_COUNT2_SBIN>(const Count2KernelArgs& args) {
+void count2_kernel_part<CUCOUNT_COUNT2_FLOAT32 != 0, CUCOUNT_COUNT2_SHAPE, CUCOUNT_COUNT2_SBIN>(const Count2KernelArgs& args) {
     HWY_DYNAMIC_DISPATCH(Count2Part)(args);
 }
 

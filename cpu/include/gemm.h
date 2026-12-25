@@ -15,7 +15,7 @@ constexpr size_t kGemmTileRows = 6;
 
 // One product: C (rows x cols, row-major, leading dimension ldc) +=
 // A^T B, with A (depth x rows, leading dimension lda) and B (depth x cols,
-// leading dimension ldb) both row-major; depth is the GemmTnAccumulate argument.
+// leading dimension ldb) both row-major; depth is the gemm_tn_accumulate argument.
 // With upper (a symmetric product), the blocks of C below its diagonal are
 // left out, and only the entries on and above it are certain to be accumulated.
 struct GemmProblem {
@@ -44,7 +44,7 @@ struct GemmWorkspace {
 };
 
 // Accumulates every product, the threads sharing the blocks of all of them.
-void GemmTnAccumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace);
+void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace);
 
 }  // namespace cpu
 }  // namespace cucount

@@ -1,6 +1,6 @@
-// The vectorised binning of one axis (GenericAxis, cpu/include/generic.h),
-// shared by the generic count2 sweep (generic.cpp) and the triplet fill
-// (count3.cpp): theta from cos(theta), and the bin of a value, with the lanes
+// The vectorised binning of one axis (GenericAxis, cpu/include/count2_generic.h),
+// shared by the generic count2 sweep (count2_generic.cpp) and the triplet fill
+// (count3_kernel.cpp): theta from cos(theta), and the bin of a value, with the lanes
 // near an edge flagged for the scalar code to decide.
 //
 // Per-target code, included by a translation unit once per SIMD target after
@@ -13,7 +13,7 @@
 #define CUCOUNT_BIN_AXIS_INL_H_
 #endif
 
-#include "generic.h"
+#include "count2_generic.h"
 
 #include "hwy/highway.h"
 // Acos and Log, for theta and log bins.

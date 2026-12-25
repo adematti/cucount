@@ -1,6 +1,6 @@
 // Accumulated matrix products C += A^T B: see cpu/include/gemm.h.
 //
-// Multi-ISA translation unit, as count2.cpp: foreach_target.h re-includes
+// Multi-ISA translation unit, as count2_kernel.cpp: foreach_target.h re-includes
 // this file once per SIMD target, and HWY_DYNAMIC_DISPATCH picks the best one
 // the machine supports. Only the kernel (GemmPanel) is per target; the
 // threading lives in the HWY_ONCE part, so no OpenMP region is outlined
@@ -164,7 +164,7 @@ HWY_EXPORT(GemmTileCols);
 HWY_EXPORT(GemmPanel);
 HWY_EXPORT(GemmPack);
 
-void GemmTnAccumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace) {
+void gemm_tn_accumulate(const GemmProblem* problems, size_t nproblems, size_t depth, int nthreads, GemmWorkspace& workspace) {
     if (depth == 0 || nproblems == 0) return;
     nthreads = std::max(nthreads, 1);
     const size_t tile_cols = HWY_DYNAMIC_DISPATCH(GemmTileCols)();

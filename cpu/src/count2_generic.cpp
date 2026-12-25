@@ -1,5 +1,5 @@
-// Generic count2: see cpu/include/count2.h for why this lives beside the
-// Highway kernel rather than inside it, and cpu/include/generic.h for how its
+// Generic count2: see cpu/include/count2_kernel.h for why this lives beside the
+// Highway kernel rather than inside it, and cpu/include/count2_generic.h for how its
 // vectorised sweep and its scalar code share the work.
 //
 // The scalar routines are ports of their CUDA counterparts in
@@ -8,7 +8,7 @@
 // per-pair math itself is not duplicated: it comes from the shared
 // include/cmath.h.
 //
-// Multi-ISA translation unit, as count3.cpp: foreach_target.h re-includes this
+// Multi-ISA translation unit, as count3_kernel.cpp: foreach_target.h re-includes this
 // file once per SIMD target for the sweep of a primary's candidates
 // (Count2GenericRow), and HWY_DYNAMIC_DISPATCH picks the best target the
 // machine supports. The rest, in the HWY_ONCE part, is compiled once: the
@@ -17,7 +17,7 @@
 // add the other does not: the sweep then computes s, mu, rp, pi and cos(theta)
 // bit for bit as add_weight2 does.
 
-#include "generic.h"
+#include "count2_generic.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,7 +31,7 @@
 #endif
 
 #undef HWY_TARGET_INCLUDE
-#define HWY_TARGET_INCLUDE "src/generic.cpp"
+#define HWY_TARGET_INCLUDE "src/count2_generic.cpp"
 #include "hwy/foreach_target.h"  // must precede highway.h
 
 #include "hwy/highway.h"
@@ -62,7 +62,7 @@ HWY_INLINE V WrapPeriodic(D d, V delta, double boxsize, M& outside) {
 }
 
 // Sweeps the candidates of primary ii a vector at a time, and accumulates
-// them into counts through flush_generic: see cpu/include/generic.h.
+// them into counts through flush_generic: see cpu/include/count2_generic.h.
 void Count2GenericRow(const GenericPlan& plan, size_t ii, GenericScratch& scratch, double* counts) {
     const D d;
     const hn::RebindToSigned<D> di;
@@ -74,7 +74,7 @@ void Count2GenericRow(const GenericPlan& plan, size_t ii, GenericScratch& scratc
     const V sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const V zero = hn::Zero(d), unset = hn::Set(d, -1000.);
     // The weight of the primary, as add_weight2 starts the product.
-    const IndexValue& index_value1 = plan.mesh1->iv;
+    const IndexValue& index_value1 = plan.mesh1->index_value;
     const V weight1 = hn::Set(d, index_value1.size_individual_weight ? plan.mesh1->value(ii)[index_value1.start_individual_weight] : 1.);
     const V cull_s2 = hn::Set(d, plan.cull_s2);
     const V cull_ct_min = hn::Set(d, plan.cull_ct_min), cull_ct_max = hn::Set(d, plan.cull_ct_max);
@@ -293,8 +293,8 @@ void accumulate_pair(double* counts, size_t ibin, double s, double mu, double mu
                      const double* sposition1, const double* sposition2,
                      const double* value1, const double* value2,
                      const GenericPlan& plan, GenericScratch& scratch) {
-    const IndexValue& index_value1 = plan.mesh1->iv;
-    const IndexValue& index_value2 = plan.mesh2->iv;
+    const IndexValue& index_value1 = plan.mesh1->index_value;
+    const IndexValue& index_value2 = plan.mesh2->index_value;
     const WeightAttrs& wattrs = plan.attrs->wattrs;
     const SplitAttrs& spattrs = plan.attrs->spattrs;
     const Count2PoleLayout& layout = plan.layout;
@@ -566,8 +566,8 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
     plan.tail_s = (plan.tail == GenericTail::KPole);
     plan.tail_mu = with_poles && plan.required_mu;
     plan.tail_mu2 = with_poles;
-    const IndexValue& index_value1 = mesh1.iv;
-    const IndexValue& index_value2 = mesh2.iv;
+    const IndexValue& index_value1 = mesh1.index_value;
+    const IndexValue& index_value2 = mesh2.index_value;
     const bool with_splits = index_value1.size_split && index_value2.size_split && attrs.spattrs.mode == SPLIT_JACKKNIFE;
     plan.plain_weights = (plan.tail == GenericTail::Plain) && !with_splits &&
                          !(index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) &&
@@ -575,8 +575,8 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
                          !(index_value1.size_negative_weight && index_value2.size_negative_weight) &&
                          !index_value1.size_spin && !index_value2.size_spin;
     if (plan.plain_weights && index_value2.size_individual_weight) {
-        plan.w.resize(mesh2.total);
-        for (size_t j = 0; j < mesh2.total; j++) plan.w[j] = mesh2.value(j)[index_value2.start_individual_weight];
+        plan.w.resize(mesh2.total_nparticles);
+        for (size_t j = 0; j < mesh2.total_nparticles; j++) plan.w[j] = mesh2.value(j)[index_value2.start_individual_weight];
     }
     if (plan.tail == GenericTail::KPole) {
         const size_t ik_dim = plan.nbinned;
@@ -595,7 +595,7 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
         GenericAxis& axis = plan.axes[i];
         axis = make_generic_axis(battrs.var[i], battrs.bin[i], battrs.array[i], battrs.shape[i]);
         with_theta |= (axis.var == VAR_THETA);
-        // No bins, no counts: Count2 does not sweep.
+        // No bins, no counts: count2_generic does not sweep.
         if (axis.nbins == 0 || axis.scalar_only) continue;
         if (axis.var == VAR_S && axis.max > 0.)
             plan.cull_s2 = std::min(plan.cull_s2, axis.max * axis.max * (1. + kCullMargin));
@@ -639,16 +639,16 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const ScalarMesh& mesh1,
     plan.with_positions = plan.required_s || with_mu || plan.select_s;
     plan.with_spositions = with_theta || plan.select_theta || (with_mu && plan.los == LOS_ENDPOINT);
     if (plan.with_positions) {
-        for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total);
-        for (size_t j = 0; j < mesh2.total; j++) {
+        for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total_nparticles);
+        for (size_t j = 0; j < mesh2.total_nparticles; j++) {
             plan.x[j] = mesh2.position(j)[0];
             plan.y[j] = mesh2.position(j)[1];
             plan.z[j] = mesh2.position(j)[2];
         }
     }
     if (plan.with_spositions) {
-        for (auto* coordinate : {&plan.sx, &plan.sy, &plan.sz}) coordinate->resize(mesh2.total);
-        for (size_t j = 0; j < mesh2.total; j++) {
+        for (auto* coordinate : {&plan.sx, &plan.sy, &plan.sz}) coordinate->resize(mesh2.total_nparticles);
+        for (size_t j = 0; j < mesh2.total_nparticles; j++) {
             plan.sx[j] = mesh2.sposition(j)[0];
             plan.sy[j] = mesh2.sposition(j)[1];
             plan.sz[j] = mesh2.sposition(j)[2];
@@ -696,26 +696,26 @@ void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, 
 // Entry point
 // ---------------------------------------------------------------------------
 
-void Count2(const Count2Args& args) {
+void count2_generic(const Count2Args& args) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
 
     const MeshAttrs& mattrs = args.attrs.mattrs;
-    const ScalarMesh m1 = build_mesh(args.p1, mattrs);
-    const ScalarMesh m2 = build_mesh(args.p2, mattrs);
+    const ScalarMesh mesh1 = set_mesh(args.p1, mattrs);
+    const ScalarMesh mesh2 = set_mesh(args.p2, mattrs);
 
     const Count2PoleLayout layout =
-        make_count2_pole_layout(m1.iv, m2.iv, args.attrs.battrs, args.attrs.spattrs);
+        make_count2_pole_layout(mesh1.index_value, mesh2.index_value, args.attrs.battrs, args.attrs.spattrs);
     char raw_names[MAX_NWEIGHT][SIZE_NAME];
-    const size_t nweights = get_count2_weight_names(m1.iv, m2.iv, raw_names);
+    const size_t nweights = get_count2_weight_names(mesh1.index_value, mesh2.index_value, raw_names);
     const size_t csize = nweights * layout.split_size * layout.nbins;
-    const GenericPlan plan = make_generic_plan(args.attrs, m1, m2, layout);
+    const GenericPlan plan = make_generic_plan(args.attrs, mesh1, mesh2, layout);
 
     const auto t1 = Clock::now();
 
     // add_weight2 accumulates nothing for axes it does not serve.
     if (csize && plan.tail != GenericTail::None) {
-        const long total1 = static_cast<long>(m1.total);
+        const long total1 = static_cast<long>(mesh1.total_nparticles);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(args.nthreads)
 #endif

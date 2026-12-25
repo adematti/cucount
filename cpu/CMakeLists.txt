@@ -74,26 +74,26 @@ endfunction()
 # each module still gets its own copy of the module-local state below.
 # ../src/logger.cpp: register_attrs binds setup_logging, which needs the
 # module-local global_log_level.
-# src/generic.cpp serves everything the Highway kernel in the count2 parts does
+# src/count2_generic.cpp serves everything the Highway kernel in the count2 parts does
 # not; a translation unit of its own, so nothing it adds can reach that
 # kernel's inner loop.
-add_library(cucount_cpu_kernels OBJECT src/count2.cpp src/count2_driver.cpp src/generic.cpp src/gemm.cpp src/count3.cpp src/count3_driver.cpp src/count3close.cpp src/count3close_driver.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
+add_library(cucount_cpu_kernels OBJECT src/count2.cpp src/count2_kernel.cpp src/count2_generic.cpp src/gemm.cpp src/count3.cpp src/count3_kernel.cpp src/count3close.cpp src/count3close_kernel.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
 cucount_cpu_objects(cucount_cpu_kernels)
 # The generic sweep computes the pair variables bit for bit as the scalar code
 # beside it does, which a multiply-add fused on one side only would break.
-set_source_files_properties(src/generic.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/count2_generic.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The Highway count2 kernel, by far the most expensive code to build: some 400
 # instantiations per SIMD target. In parts, one per precision, shape (0: s,
 # 1: (s, pole), 2: (s, mu)) and s binning, each a compilation of
-# src/count2_part.cpp, which build in parallel; in one translation unit, they
+# src/count2_kernel_part.cpp, which build in parallel; in one translation unit, they
 # took 28 min on one core (gcc 14, every attainable target).
 set(CUCOUNT_COUNT2_PARTS)
 foreach(float32 0 1)
   foreach(shape 0 1 2)
     foreach(sbin BIN_LIN BIN_LOG BIN_CUSTOM)
-      set(part cucount_count2_part_${float32}_${shape}_${sbin})
-      add_library(${part} OBJECT src/count2_part.cpp)
+      set(part cucount_count2_kernel_part_${float32}_${shape}_${sbin})
+      add_library(${part} OBJECT src/count2_kernel_part.cpp)
       cucount_cpu_objects(${part})
       target_compile_definitions(${part} PRIVATE CUCOUNT_COUNT2_FLOAT32=${float32} CUCOUNT_COUNT2_SHAPE=${shape}
                                  CUCOUNT_COUNT2_SBIN=${sbin})

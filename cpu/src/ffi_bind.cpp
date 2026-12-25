@@ -14,7 +14,7 @@
 
 #include <algorithm>
 
-#include "count2_driver.h"
+#include "count2.h"
 #include "count3.h"
 #include "count3close.h"
 
@@ -43,7 +43,7 @@ ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positio
         std::fill_n(args.out, layout.nweights * layout.size, 0.);
         Count2Tuning tuning;
         tuning.symmetric = request.symmetric;
-        if (layout.size) CountPairs(args, tuning);
+        if (layout.size) count2(args, tuning);
         return ffi::Error::Success();
     });
 }
@@ -75,8 +75,8 @@ ffi::Error count3_handler(F64Buffer positions1, F64Buffer values1, F64Buffer pos
     });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<Count3>, bind_count<3>(ffi::Ffi::Bind()));
-XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<Count3Close>, bind_count<3>(ffi::Ffi::Bind()));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<count3>, bind_count<3>(ffi::Ffi::Bind()));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<count3close>, bind_count<3>(ffi::Ffi::Bind()));
 
 }  // namespace
 

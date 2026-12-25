@@ -127,7 +127,7 @@ shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a
 cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
 `w1 * w2` weighting. Everything else — `theta`, `rp`, `pi`, `k` axes in any
 combination, non-linear `mu` edges, the angular mesh — goes to the scalar
-generic path in [src/generic.cpp](src/generic.cpp),
+generic path in [src/count2_generic.cpp](src/count2_generic.cpp),
 one pair per iteration. The choice is made in the binding and is invisible
 from Python: same call, same result, only slower. `tuning={'isa': ...}`,
 `'scatter'` and `'float32'` are kernel knobs and have no effect on the
@@ -286,7 +286,30 @@ binding flattens the attrs into it. CUDA passes the attrs straight through --
 they are already POD and copy to the device by value.
 
 Three mesh representations, for the same reason: `Mesh` in `common.h` (AoS,
-CUDA), `cpu::ScalarMesh` in `walk.h` (a host port of it, for the scalar paths),
-and `cpu::Mesh<Float>` in `types.h` (SoA), which is the deliberate divergence --
-it is what lets the candidate loop load whole vectors of `x`, then `y`, then
-`z` without a gather.
+CUDA), `cpu::ScalarMesh` in `mesh.h` (a host port of it, with its fields, built
+by `set_mesh` as on CUDA), and `cpu::VectorMesh<Float>` in `mesh.h` (SoA), which
+is the deliberate divergence -- it is what lets the candidate loop load whole
+vectors of `x`, then `y`, then `z` without a gather.
+
+## Layout and names
+
+Each CUDA source has a CPU one of the same name, holding the same entry point:
+
+| entry point | CUDA | CPU | CPU Highway kernel |
+|---|---|---|---|
+| `count2` | `cuda/src/count2.cu` | `src/count2.cpp` | `src/count2_kernel.cpp`, `src/count2_kernel_part.cpp` (`include/count2_kernel-inl.h`); `src/count2_generic.cpp` |
+| `count3` | `cuda/src/count3.cu` | `src/count3.cpp` | `src/count3_kernel.cpp`, `src/gemm.cpp` |
+| `count3close` | `cuda/src/count3close.cu` | `src/count3close.cpp` | `src/count3close_kernel.cpp` |
+| `set_mesh` | `cuda/src/mesh.cu` | `include/mesh.h` | |
+
+`include/X.h` declares the entry point, as `cuda/include/X.h` does, and
+`include/X_kernel.h` what the entry point hands its Highway kernel. The kernels
+are apart because Highway compiles them once per SIMD target: the entry points,
+compiled once, can change without recompiling them.
+
+Functions compiled once per SIMD target, inside `HWY_NAMESPACE`, are CamelCase,
+as Highway's own (`SweepLeg`, `Count3CloseThirdLegs`); every other function is
+snake_case, as on CUDA, and takes the CUDA name where it does the same job
+(`count2`, `count3`, `count3close`, `set_mesh`, `sweep_leg`, `make_leg`,
+`get_triplet_weight`). The meshes of catalogues 1, 2 and 3 are `mesh1`, `mesh2`
+and `mesh3` on both.
