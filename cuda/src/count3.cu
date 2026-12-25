@@ -53,11 +53,7 @@ static __device__ __constant__ Count3PbarRecursion device_pbar;
 
 __device__ inline FLOAT get_primary_weight(const Mesh &mesh1, size_t i1)
 {
-    const FLOAT *value1 = &(mesh1.values[mesh1.index_value.size * i1]);
-    FLOAT w1 = (FLOAT)1.;
-    if (mesh1.index_value.size_individual_weight) w1 *= value1[mesh1.index_value.start_individual_weight];
-    if (mesh1.index_value.size_negative_weight) w1 -= value1[mesh1.index_value.start_negative_weight];
-    return w1;
+    return cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value);
 }
 
 
@@ -177,9 +173,7 @@ __device__ inline void add_pair_weight(
     const int ibin = get_bin_index(&battrs, 0, value);
     if (ibin < 0) return;
 
-    FLOAT weight = (FLOAT)1.;
-    if (index_value2.size_individual_weight) weight *= value2[index_value2.start_individual_weight];
-    if (index_value2.size_negative_weight) weight -= value2[index_value2.start_negative_weight];
+    FLOAT weight = cucount::pairmath::get_particle_weight(value2, index_value2);
     if (weight == (FLOAT)0.) return;
     weight *= weight1;
 

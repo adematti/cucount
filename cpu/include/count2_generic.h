@@ -19,27 +19,10 @@
 #include "count2.h"
 #include "layout.h"
 #include "mesh.h"
+#include "weight2.h"
 
 namespace cucount {
 namespace cpu {
-
-// How a binned pair is accumulated, as add_weight2 reads it off the axes
-// after the binned ones: plainly, onto the multipoles, onto the multipoles
-// times spherical Bessel functions of k s, or, for axes add_weight2 does not
-// serve, not at all.
-enum class GenericTail { None, Plain, Pole, KPole };
-
-// The tail of a request, and the number of leading binned axes, those before
-// the first multipole or k axis.
-inline GenericTail get_generic_tail(const BinAttrs& battrs, size_t* nbinned) {
-    size_t i = 0;
-    while (i < battrs.ndim && battrs.var[i] != VAR_POLE && battrs.var[i] != VAR_K) i++;
-    *nbinned = i;
-    if (i == battrs.ndim) return GenericTail::Plain;
-    if (i == battrs.ndim - 1 && battrs.var[i] == VAR_POLE) return GenericTail::Pole;
-    if (i + 2 == battrs.ndim && battrs.var[i] == VAR_K && battrs.var[i + 1] == VAR_POLE) return GenericTail::KPole;
-    return GenericTail::None;
-}
 
 // A binned axis, as get_sep_bin_index reads it, with the guards of the sweep.
 struct GenericAxis {
@@ -78,13 +61,9 @@ struct GenericPlan {
     const Mesh* mesh1 = nullptr;
     const Mesh* mesh2 = nullptr;
 
-    GenericTail tail = GenericTail::None;
-    size_t nbinned = 0;
+    // The leading binned axes of the layout.
     GenericAxis axes[MAX_NBIN];
 
-    // The variables add_weight2 computes for every pair, and its line of sight.
-    LOS_TYPE los = LOS_NONE;
-    bool required_s = false, required_mu = false, required_mu2 = false;
     // Which of s, mu and mu2 the tail reads.
     bool tail_s = false, tail_mu = false, tail_mu2 = false;
     // Pairs weighted by the product of the individual weights alone, and

@@ -349,10 +349,7 @@ inline VectorMesh<double> vector_mesh(const Mesh& mesh, bool with_spositions = f
             vector.sy[i] = sposition[1];
             vector.sz[i] = sposition[2];
         }
-        double weight = 1.;
-        if (mesh.index_value.size_individual_weight) weight *= value[mesh.index_value.start_individual_weight];
-        if (mesh.index_value.size_negative_weight) weight -= value[mesh.index_value.start_negative_weight];
-        vector.w[i] = weight;
+        vector.w[i] = pairmath::get_particle_weight(value, mesh.index_value);
     }
     // The runs, numbered first, then bounded cell by cell.
     const size_t ncells = mesh.size;

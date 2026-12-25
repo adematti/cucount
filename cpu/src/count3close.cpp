@@ -57,34 +57,21 @@ inline AngularAxis angular_axis(double costheta, const AngularWeight& angular, i
     return axis;
 }
 
-// The weight of a triplet: its individual weights, the 3-dimensional angular
-// upweight, indexed by the triangle's three cos(theta) -- the only place an
-// N-dimensional angular table is used on either backend -- and the negative
-// weights.
+// The weight of a triplet (cmath.h), with the 3-dimensional angular upweight
+// at the table positions of the triangle's three cos(theta) -- the only place
+// an N-dimensional angular table is used on either backend.
 inline double get_triplet_weight(const double* value1, const double* value2, const double* value3,
-                             const IndexValue& index_value1, const IndexValue& index_value2,
-                             const IndexValue& index_value3, const AngularAxis& angular12,
-                             const AngularAxis& angular13, const AngularAxis& angular23,
-                             const WeightAttrs& wattrs) {
-    double weight = 1.;
-    if (index_value1.size_individual_weight)
-        weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight)
-        weight *= value2[index_value2.start_individual_weight];
-    if (index_value3.size_individual_weight)
-        weight *= value3[index_value3.start_individual_weight];
+                                 const IndexValue& index_value1, const IndexValue& index_value2,
+                                 const IndexValue& index_value3, const AngularAxis& angular12,
+                                 const AngularAxis& angular13, const AngularAxis& angular23,
+                                 const WeightAttrs& wattrs) {
+    double angular_weight = 1.;
     if (wattrs.angular.size) {
         const int index[3] = {angular12.index, angular13.index, angular23.index};
         const double frac[3] = {angular12.frac, angular13.frac, angular23.frac};
-        weight *= pairmath::angular_weight_at<3>(index, frac, wattrs.angular);
+        angular_weight = pairmath::angular_weight_at<3>(index, frac, wattrs.angular);
     }
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight &&
-        index_value3.size_negative_weight) {
-        weight -= value1[index_value1.start_negative_weight] *
-                  value2[index_value2.start_negative_weight] *
-                  value3[index_value3.start_negative_weight];
-    }
-    return weight;
+    return pairmath::get_triplet_weight(value1, value2, value3, index_value1, index_value2, index_value3, angular_weight);
 }
 
 // One leg of a triplet: its bin, -1 outside the binning (or for a variable

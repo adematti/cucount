@@ -129,12 +129,7 @@ void count3(const Count3Args& args) {
     std::vector<size_t> primaries;
     std::vector<double> weights1;
     for (size_t i1 = 0; i1 < mesh1.total_nparticles; i1++) {
-        const double* value1 = mesh_value(mesh1, i1);
-        double w1 = 1.;
-        if (mesh1.index_value.size_individual_weight)
-            w1 *= value1[mesh1.index_value.start_individual_weight];
-        if (mesh1.index_value.size_negative_weight)
-            w1 -= value1[mesh1.index_value.start_negative_weight];
+        const double w1 = pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value);
         if (w1 == 0.) continue;
         primaries.push_back(i1);
         weights1.push_back(w1);

@@ -678,6 +678,71 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
     }
 }
 
+
+// The weights of a pair, one per spin channel, from its weight before spin:
+// itself without spin; (plus, cross) for one spinning catalogue; (plus plus,
+// cross plus, cross cross) for two. spin1 and spin2 are the (e1, e2)
+// components of each particle, null for a catalogue without spin; the
+// positions on the unit sphere are read only with one. Returns the number of
+// channels.
+template <typename Float>
+CUCOUNT_HOST_DEVICE inline size_t set_spin_weights(double pair_weight, const Float *sposition1, const Float *sposition2,
+                                                   const Float *spin1, int spin_order1, const Float *spin2, int spin_order2,
+                                                   double *weight) {
+    Float splus1 = 0, scross1 = 0, splus2 = 0, scross2 = 0;
+    if (spin1) compute_spin_projection_cartesian(sposition1, sposition2, spin1, spin_order1, &splus1, &scross1);
+    if (spin2) compute_spin_projection_cartesian(sposition1, sposition2, spin2, spin_order2, &splus2, &scross2);
+    if (spin1 && spin2) {
+        weight[0] = pair_weight * splus1 * splus2;
+        weight[1] = pair_weight * scross1 * splus2;
+        weight[2] = pair_weight * scross1 * scross2;
+        return 3;
+    }
+    if (spin1) {
+        weight[0] = pair_weight * splus1;
+        weight[1] = pair_weight * scross1;
+        return 2;
+    }
+    if (spin2) {
+        weight[0] = pair_weight * splus2;
+        weight[1] = pair_weight * scross2;
+        return 2;
+    }
+    weight[0] = pair_weight;
+    return 1;
+}
+
+
+// The weight of a particle on its own, that of a primary of the triplet
+// counts: its individual weight (1 without) minus its negative weight (0
+// without).
+CUCOUNT_HOST_DEVICE inline double get_particle_weight(const double *value, const IndexValue &index_value) {
+    double weight = 1.;
+    if (index_value.size_individual_weight) weight *= value[index_value.start_individual_weight];
+    if (index_value.size_negative_weight) weight -= value[index_value.start_negative_weight];
+    return weight;
+}
+
+
+// The weight of a triplet: the product of the individual weights, times
+// angular_weight (the angular upweight of its three cos(theta), 1 without),
+// minus the product of the negative weights when all three particles carry
+// one.
+CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double *value1, const double *value2, const double *value3,
+                                                     const IndexValue &index_value1, const IndexValue &index_value2,
+                                                     const IndexValue &index_value3, double angular_weight) {
+    double weight = 1.;
+    if (index_value1.size_individual_weight) weight *= value1[index_value1.start_individual_weight];
+    if (index_value2.size_individual_weight) weight *= value2[index_value2.start_individual_weight];
+    if (index_value3.size_individual_weight) weight *= value3[index_value3.start_individual_weight];
+    weight *= angular_weight;
+    if (index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight) {
+        weight -= value1[index_value1.start_negative_weight] * value2[index_value2.start_negative_weight] *
+                  value3[index_value3.start_negative_weight];
+    }
+    return weight;
+}
+
 }  // namespace pairmath
 }  // namespace cucount
 

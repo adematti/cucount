@@ -2,11 +2,9 @@
 // Highway kernel rather than inside it, and cpu/include/count2_generic.h for how its
 // vectorised sweep and its scalar code share the work.
 //
-// The scalar routines are ports of their CUDA counterparts in
-// cuda/src/count2.cu and cuda/src/mesh.cu, kept line-for-line close so the two
-// backends bucket particles, walk candidates and weight pairs identically. The
-// per-pair math itself is not duplicated: it comes from the shared
-// include/cmath.h.
+// The scalar weighting and accumulation of a pair is that of the CUDA backend,
+// from the shared include/weight2.h; so are the cells and their walk
+// (include/mesh_math.h).
 //
 // Multi-ISA translation unit, as count3_kernel.cpp: foreach_target.h re-includes this
 // file once per SIMD target for the sweep of a primary's candidates
@@ -68,6 +66,7 @@ void Count2GenericRow(const GenericPlan& plan, size_t ii, GenericScratch& scratc
     const hn::RebindToSigned<D> di;
     const size_t lanes = hn::Lanes(d);
     const MeshAttrs& mattrs = plan.attrs->mattrs;
+    const Count2PoleLayout& layout = plan.layout;
     const double* position1 = mesh_position(*plan.mesh1, ii);
     const double* sposition1 = mesh_sposition(*plan.mesh1, ii);
     const V x1 = hn::Set(d, position1[0]), y1 = hn::Set(d, position1[1]), z1 = hn::Set(d, position1[2]);
@@ -147,30 +146,30 @@ void Count2GenericRow(const GenericPlan& plan, size_t ii, GenericScratch& scratc
 
             // s, mu and mu2, as add_weight2 and compute_pair_mu compute them.
             V s = unset, mu = unset, mu2 = unset;
-            if (plan.required_s) s = hn::Sqrt(s2);
-            if (plan.required_mu || plan.required_mu2) {
+            if (layout.required_s) s = hn::Sqrt(s2);
+            if (layout.required_mu || layout.required_mu2) {
                 V dlos = zero;
-                if (plan.los == LOS_FIRSTPOINT) dlos = dx * sx1 + dy * sy1 + dz * sz1;
-                else if (plan.los == LOS_ENDPOINT) dlos = dx * sx2 + dy * sy2 + dz * sz2;
-                else if (plan.los == LOS_X) dlos = dx;
-                else if (plan.los == LOS_Y) dlos = dy;
-                else if (plan.los == LOS_Z) dlos = dz;
-                if (plan.los == LOS_MIDPOINT) {
+                if (layout.los == LOS_FIRSTPOINT) dlos = dx * sx1 + dy * sy1 + dz * sz1;
+                else if (layout.los == LOS_ENDPOINT) dlos = dx * sx2 + dy * sy2 + dz * sz2;
+                else if (layout.los == LOS_X) dlos = dx;
+                else if (layout.los == LOS_Y) dlos = dy;
+                else if (layout.los == LOS_Z) dlos = dz;
+                if (layout.los == LOS_MIDPOINT) {
                     const V vx = x1 + x2, vy = y1 + y2, vz = z1 + z2;
                     dlos = dx * vx + dy * vy + dz * vz;
                     const V norm2 = vx * vx + vy * vy + vz * vz;
-                    if (plan.required_mu) mu = dlos / hn::Sqrt(norm2) / s;
+                    if (layout.required_mu) mu = dlos / hn::Sqrt(norm2) / s;
                     else mu2 = dlos * dlos / norm2 / s2;
                 }
                 else {
-                    if (plan.required_mu) mu = dlos / s;
+                    if (layout.required_mu) mu = dlos / s;
                     else mu2 = (dlos * dlos) / s2;
                 }
-                if (plan.required_mu) mu2 = mu * mu;
+                if (layout.required_mu) mu2 = mu * mu;
             }
 
             V flat = zero;
-            for (size_t iaxis = 0; iaxis < plan.nbinned; iaxis++) {
+            for (size_t iaxis = 0; iaxis < layout.nbinned; iaxis++) {
                 const GenericAxis& axis = plan.axes[iaxis];
                 V value = zero;
                 if (axis.var == VAR_S) value = s;
@@ -256,246 +255,33 @@ HWY_EXPORT(SphericalBessels);
 
 namespace {
 
-using pairmath::compute_pair_mu;
-using pairmath::clamp_unit;
-using pairmath::compute_spin_projection_cartesian;
-using pairmath::dot3;
-using pairmath::get_sep_bin_index;
-using pairmath::lookup_angular_weight;
-using pairmath::pair_bitwise_weight;
-using pairmath::set_legendre;
+// The add of a pair into the thread's histogram.
+struct PlainAdd {
+    double* counts;
+    void operator()(size_t index, double value) const { counts[index] += value; }
+};
 
-
-// ---------------------------------------------------------------------------
-// Per-pair accumulation
-// ---------------------------------------------------------------------------
-
-inline void accumulate_weight2(double* counts, const double* weight, size_t wsize,
-                               size_t bin_loc, int nsplit_targets,
-                               const size_t* split_targets, const Count2PoleLayout& layout,
-                               double factor) {
-    if (nsplit_targets == 0) {
-        for (size_t iweight = 0; iweight < wsize; iweight++)
-            counts[bin_loc + iweight * layout.nbins] += weight[iweight] * factor;
-        return;
+// The spherical Bessel functions of k s, for all k of the plan at once.
+struct Bessel {
+    const GenericPlan& plan;
+    GenericScratch& scratch;
+    void set(int ell, double s) {
+        scratch.bessel.resize(plan.k.size());
+        HWY_DYNAMIC_DISPATCH(SphericalBessels)(ell, s, plan.k.data(), plan.k.size(), scratch.bessel.data());
     }
-    const size_t weight_stride = layout.split_size * layout.nbins;
-    for (int itarget = 0; itarget < nsplit_targets; itarget++) {
-        const size_t offset = split_targets[itarget] * layout.nbins + bin_loc;
-        for (size_t iweight = 0; iweight < wsize; iweight++)
-            counts[offset + iweight * weight_stride] += weight[iweight] * factor;
-    }
-}
+    double operator()(size_t ik) const { return scratch.bessel[ik]; }
+};
 
-// The weighting and accumulation of add_weight2, for a pair in bin ibin of
-// the leading binned axes, with s, mu and mu2 as add_weight2 left them.
-void accumulate_pair(double* counts, size_t ibin, double s, double mu, double mu2,
-                     const double* sposition1, const double* sposition2,
-                     const double* value1, const double* value2,
-                     const GenericPlan& plan, GenericScratch& scratch) {
-    const IndexValue& index_value1 = plan.mesh1->index_value;
-    const IndexValue& index_value2 = plan.mesh2->index_value;
-    const WeightAttrs& wattrs = plan.attrs->wattrs;
-    const SplitAttrs& spattrs = plan.attrs->spattrs;
-    const Count2PoleLayout& layout = plan.layout;
-    const GenericTail tail = plan.tail;
-
-    int nsplit_targets = 0;
-    size_t split_targets[2] = {0, 0};
-
-    if (index_value1.size_split && index_value2.size_split) {
-        if (spattrs.mode == SPLIT_JACKKNIFE) {
-            // The split label rides the double-valued wire format as a
-            // reinterpreted 64-bit integer, like every other packed column.
-            long split1, split2;
-            std::memcpy(&split1, &value1[index_value1.start_split], sizeof(long));
-            std::memcpy(&split2, &value2[index_value2.start_split], sizeof(long));
-
-            if (split2 == split1) {
-                nsplit_targets = 1;
-                split_targets[0] = static_cast<size_t>(split1);
-            }
-            else {
-                nsplit_targets = 2;
-                split_targets[0] = spattrs.nsplits + static_cast<size_t>(split1);
-                split_targets[1] = spattrs.nsplits * 2 + static_cast<size_t>(split2);
-            }
-        }
-    }
-
-    double pair_weight = 1.;
-
-    if (index_value1.size_individual_weight)
-        pair_weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight)
-        pair_weight *= value2[index_value2.start_individual_weight];
-
-    if (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight)
-        pair_weight *= pair_bitwise_weight(value1, value2, index_value1,
-                                           index_value2, wattrs.bitwise);
-
-    if (wattrs.angular.size) {
-        const double ct[1] = {dot3(sposition1, sposition2)};
-        pair_weight *= lookup_angular_weight<1>(ct, wattrs.angular);
-    }
-
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight)
-        pair_weight -= value1[index_value1.start_negative_weight] *
-                       value2[index_value2.start_negative_weight];
-
-    double weight[MAX_NWEIGHT];
-    size_t wsize = 1;
-
-    double splus1 = 0, scross1 = 0, splus2 = 0, scross2 = 0;
-
-    if (index_value1.size_spin)
-        compute_spin_projection_cartesian(sposition1, sposition2,
-                                          &value1[index_value1.start_spin],
-                                          static_cast<int>(wattrs.spin[0]),
-                                          &splus1, &scross1);
-    if (index_value2.size_spin)
-        compute_spin_projection_cartesian(sposition1, sposition2,
-                                          &value2[index_value2.start_spin],
-                                          static_cast<int>(wattrs.spin[1]),
-                                          &splus2, &scross2);
-
-    if (index_value1.size_spin && index_value2.size_spin) {
-        wsize = 3;
-        weight[0] = pair_weight * splus1 * splus2;
-        weight[1] = pair_weight * scross1 * splus2;
-        weight[2] = pair_weight * scross1 * scross2;
-    }
-    else if (index_value1.size_spin) {
-        wsize = 2;
-        weight[0] = pair_weight * splus1;
-        weight[1] = pair_weight * scross1;
-    }
-    else if (index_value2.size_spin) {
-        wsize = 2;
-        weight[0] = pair_weight * splus2;
-        weight[1] = pair_weight * scross2;
-    }
-    else {
-        wsize = 1;
-        weight[0] = pair_weight;
-    }
-
-    const int ellstep_legendre = layout.ells_even ? 2 : 1;
-
-    if (tail == GenericTail::Plain) {
-        accumulate_weight2(counts, weight, wsize, ibin, nsplit_targets,
-                           split_targets, layout, 1.);
-    }
-    else if (tail == GenericTail::Pole) {
-        double legendre_cache[MAX_POLE + 1];
-        set_legendre(legendre_cache, static_cast<int>(layout.ells[0]),
-                     static_cast<int>(layout.ells[layout.nells - 1]),
-                     ellstep_legendre, mu, mu2);
-
-        for (size_t ill = 0; ill < layout.nells; ill++) {
-            const size_t ell = layout.ells[ill];
-            const size_t bin_loc = ibin * layout.nells + ill;
-            const double leg = (2 * ell + 1) * legendre_cache[ell];
-            accumulate_weight2(counts, weight, wsize, bin_loc, nsplit_targets,
-                               split_targets, layout, leg);
-        }
-    }
-    else if (tail == GenericTail::KPole) {
-        double legendre_cache[MAX_POLE + 1];
-        set_legendre(legendre_cache, static_cast<int>(layout.ells[0]),
-                     static_cast<int>(layout.ells[layout.nells - 1]),
-                     ellstep_legendre, mu, mu2);
-
-        const size_t nk = plan.k.size();
-        const size_t npole = layout.nells;
-        scratch.bessel.resize(nk);
-
-        for (size_t ill = 0; ill < npole; ill++) {
-            const int ell = static_cast<int>(layout.ells[ill]);
-            const double leg = (((ell / 2) & 1) ? -1.0 : 1.0) * (2 * ell + 1) *
-                               legendre_cache[ell];
-            HWY_DYNAMIC_DISPATCH(SphericalBessels)(ell, s, plan.k.data(), nk, scratch.bessel.data());
-
-            for (size_t ik = 0; ik < nk; ik++) {
-                const size_t bin_loc = (ibin * nk + ik) * npole + ill;
-                accumulate_weight2(counts, weight, wsize, bin_loc, nsplit_targets,
-                                   split_targets, layout, leg * scratch.bessel[ik]);
-            }
-        }
-    }
-}
-
-// Port of add_weight2. Structure, ordering and every early return follow the
-// CUDA original; only the atomic add becomes a plain add into the caller's
-// thread-local buffer.
+// add_weight2, with the meshes and attributes of the plan.
 void add_weight2(double* counts,
                  const double* sposition1, const double* sposition2,
                  const double* position1, const double* position2,
                  const double* value1, const double* value2,
                  const GenericPlan& plan, GenericScratch& scratch) {
-    const BinAttrs& battrs = plan.attrs->battrs;
-    const Count2PoleLayout& layout = plan.layout;
-
-    double diff[NDIM];
-    difference(diff, position2, position1, plan.attrs->mattrs);
-
-    const double s2 = dot3(diff, diff);
-    const double kDefault = -1000.;
-
-    double s = kDefault, mu = kDefault, mu2 = kDefault;
-
-    LOS_TYPE los = LOS_NONE;
-    VAR_TYPE var = VAR_NONE;
-
-    bool required_s = false, required_mu = false, required_mu2 = false;
-    size_t i = 0;
-
-    for (i = 0; i < battrs.ndim; i++) {
-        var = battrs.var[i];
-        if (var == VAR_S || var == VAR_K) required_s = true;
-        if (var == VAR_MU) { los = battrs.los[i]; required_mu = true; }
-        if (var == VAR_RP) { los = battrs.los[i]; required_mu2 = true; }
-        if (var == VAR_PI) { los = battrs.los[i]; required_mu = true; }
-        if (var == VAR_POLE) {
-            los = battrs.los[i];
-            required_mu2 = true;
-            if (!layout.ells_even) required_mu = true;
-        }
-    }
-
-    required_s |= required_mu;
-    if (required_s) s = std::sqrt(s2);
-
-    if (required_mu2 || required_mu)
-        compute_pair_mu(diff, sposition1, sposition2, position1, position2,
-                        los, s, s2, required_mu, &mu, &mu2);
-
-    size_t ibin = 0;
-
-    for (i = 0; i < battrs.ndim; i++) {
-        var = battrs.var[i];
-        double value = 0.;
-
-        if (var == VAR_S) value = s;
-        else if (var == VAR_MU) value = mu;
-        // Clamped as the triplet counts do: a unit vector dotted with itself
-        // can round above 1, and acos would then return NaN, dropping the
-        // self pairs that cucount.types.count2 later subtracts from theta = 0.
-        else if (var == VAR_THETA) value = std::acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
-        else if (var == VAR_PI) value = mu * s;
-        else if (var == VAR_RP) value = (s2 <= 0.) ? 0. : std::sqrt(s2 - s2 * mu2);
-
-        if (var != VAR_POLE && var != VAR_K) {
-            const int ibin_loc = get_sep_bin_index(
-                value, battrs.array[i], static_cast<int>(battrs.shape[i]),
-                battrs.bin[i], true);
-            if (ibin_loc < 0) return;
-            ibin = ibin * battrs.shape[i] + static_cast<size_t>(ibin_loc);
-        }
-        else break;
-    }
-
-    accumulate_pair(counts, ibin, s, mu, mu2, sposition1, sposition2, value1, value2, plan, scratch);
+    const Count2Attrs& attrs = *plan.attrs;
+    pairmath::add_weight2(PlainAdd{counts}, Bessel{plan, scratch}, sposition1, sposition2, position1, position2, value1, value2,
+                          plan.mesh1->index_value, plan.mesh2->index_value, attrs.battrs, attrs.wattrs, attrs.mattrs,
+                          attrs.spattrs, plan.layout);
 }
 
 }  // namespace
@@ -546,30 +332,15 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     plan.mesh1 = &mesh1;
     plan.mesh2 = &mesh2;
     const BinAttrs& battrs = attrs.battrs;
-    plan.tail = get_generic_tail(battrs, &plan.nbinned);
 
-    // The variables and the line of sight, as add_weight2 decides them.
-    for (size_t i = 0; i < battrs.ndim; i++) {
-        const VAR_TYPE var = battrs.var[i];
-        if (var == VAR_S || var == VAR_K) plan.required_s = true;
-        if (var == VAR_MU) { plan.los = battrs.los[i]; plan.required_mu = true; }
-        if (var == VAR_RP) { plan.los = battrs.los[i]; plan.required_mu2 = true; }
-        if (var == VAR_PI) { plan.los = battrs.los[i]; plan.required_mu = true; }
-        if (var == VAR_POLE) {
-            plan.los = battrs.los[i];
-            plan.required_mu2 = true;
-            if (!layout.ells_even) plan.required_mu = true;
-        }
-    }
-    plan.required_s |= plan.required_mu;
-    const bool with_poles = (plan.tail == GenericTail::Pole || plan.tail == GenericTail::KPole);
-    plan.tail_s = (plan.tail == GenericTail::KPole);
-    plan.tail_mu = with_poles && plan.required_mu;
+    const bool with_poles = (layout.tail == Count2Tail::Pole || layout.tail == Count2Tail::KPole);
+    plan.tail_s = (layout.tail == Count2Tail::KPole);
+    plan.tail_mu = with_poles && layout.required_mu;
     plan.tail_mu2 = with_poles;
     const IndexValue& index_value1 = mesh1.index_value;
     const IndexValue& index_value2 = mesh2.index_value;
     const bool with_splits = index_value1.size_split && index_value2.size_split && attrs.spattrs.mode == SPLIT_JACKKNIFE;
-    plan.plain_weights = (plan.tail == GenericTail::Plain) && !with_splits &&
+    plan.plain_weights = (layout.tail == Count2Tail::Plain) && !with_splits &&
                          !(index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) &&
                          !attrs.wattrs.angular.size &&
                          !(index_value1.size_negative_weight && index_value2.size_negative_weight) &&
@@ -578,9 +349,9 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
         plan.w.resize(mesh2.total_nparticles);
         for (size_t j = 0; j < mesh2.total_nparticles; j++) plan.w[j] = mesh_value(mesh2, j)[index_value2.start_individual_weight];
     }
-    if (plan.tail == GenericTail::KPole) {
-        const size_t ik_dim = plan.nbinned;
-        plan.k.resize(battrs.shape[ik_dim]);
+    if (layout.tail == Count2Tail::KPole) {
+        const size_t ik_dim = layout.nbinned;
+        plan.k.resize(layout.nk);
         for (size_t ik = 0; ik < plan.k.size(); ik++)
             plan.k[ik] = (battrs.asize[ik_dim] > 0) ? battrs.array[ik_dim][ik] : ik * battrs.step[ik_dim] + battrs.min[ik_dim];
     }
@@ -591,7 +362,7 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     plan.cull_ct_max = kInfinity;
     double rp_max = -1., pi_max = -1.;
     bool with_theta = false;
-    for (size_t i = 0; i < plan.nbinned; i++) {
+    for (size_t i = 0; i < layout.nbinned; i++) {
         GenericAxis& axis = plan.axes[i];
         axis = make_generic_axis(battrs.var[i], battrs.bin[i], battrs.array[i], battrs.shape[i]);
         with_theta |= (axis.var == VAR_THETA);
@@ -635,9 +406,9 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     plan.s2_guard = kGuard * s2_scale;
 
     // The second catalogue's coordinates, SoA, as far as the sweep reads them.
-    const bool with_mu = plan.required_mu || plan.required_mu2;
-    plan.with_positions = plan.required_s || with_mu || plan.select_s;
-    plan.with_spositions = with_theta || plan.select_theta || (with_mu && plan.los == LOS_ENDPOINT);
+    const bool with_mu = layout.required_mu || layout.required_mu2;
+    plan.with_positions = layout.required_s || with_mu || plan.select_s;
+    plan.with_spositions = with_theta || plan.select_theta || (with_mu && layout.los == LOS_ENDPOINT);
     if (plan.with_positions) {
         for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total_nparticles);
         for (size_t j = 0; j < mesh2.total_nparticles; j++) {
@@ -683,11 +454,12 @@ void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, 
     const double kDefault = -1000.;
     for (size_t ipair = 0; ipair < nbinned; ipair++) {
         const size_t jj = static_cast<size_t>(scratch.index[ipair]);
-        accumulate_pair(counts, static_cast<size_t>(scratch.bin[ipair]),
-                        plan.tail_s ? scratch.s[ipair] : kDefault,
-                        plan.tail_mu ? scratch.mu[ipair] : kDefault,
-                        plan.tail_mu2 ? scratch.mu2[ipair] : kDefault,
-                        sposition1, mesh_sposition(mesh2, jj), value1, mesh_value(mesh2, jj), plan, scratch);
+        pairmath::accumulate_pair(PlainAdd{counts}, Bessel{plan, scratch}, static_cast<size_t>(scratch.bin[ipair]),
+                                  plan.tail_s ? scratch.s[ipair] : kDefault,
+                                  plan.tail_mu ? scratch.mu[ipair] : kDefault,
+                                  plan.tail_mu2 ? scratch.mu2[ipair] : kDefault,
+                                  sposition1, mesh_sposition(mesh2, jj), value1, mesh_value(mesh2, jj),
+                                  mesh1.index_value, mesh2.index_value, attrs.wattrs, attrs.spattrs, plan.layout);
     }
 }
 
@@ -716,7 +488,7 @@ void count2_generic(const Count2Args& args) {
     const auto t1 = Clock::now();
 
     // add_weight2 accumulates nothing for axes it does not serve.
-    if (csize && plan.tail != GenericTail::None) {
+    if (csize && layout.tail != Count2Tail::None) {
         const long total1 = static_cast<long>(mesh1.total_nparticles);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(args.nthreads)

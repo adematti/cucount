@@ -111,9 +111,17 @@ inline size_t fill_ells(const BinAttrs& battrs, int index, size_t* ells) {
 }
 
 
-// Which multipoles a count2 asks for, and where they land. The kernels want
-// this resolved once on the host rather than re-derived per pair: the CUDA
-// backend copies it to constant memory, the CPU backend passes it down.
+// How a binned pair is accumulated, read off the axes after the leading
+// binned ones: plainly, onto the multipoles, onto the multipoles times the
+// spherical Bessel functions of k s, or, for axes no pair count serves, not at
+// all.
+enum class Count2Tail { None, Plain, Pole, KPole };
+
+
+// Which multipoles a count2 asks for, where they land, and what each pair
+// needs computed. The kernels want this resolved once on the host rather than
+// re-derived per pair: the CUDA backend copies it to constant memory, the CPU
+// backend passes it down.
 struct Count2PoleLayout {
     size_t nbins = 0;
     size_t csize = 0;
@@ -121,6 +129,14 @@ struct Count2PoleLayout {
     size_t nells = 0;
     size_t ells[MAX_POLE + 2] = {0};
     bool ells_even = false;
+    // The leading binned axes, those before the first multipole or k axis,
+    // and what follows them; nk is the number of k of a (k, pole) tail.
+    size_t nbinned = 0;
+    Count2Tail tail = Count2Tail::None;
+    size_t nk = 0;
+    // The pair variables the axes need, and their line of sight.
+    LOS_TYPE los = LOS_NONE;
+    bool required_s = false, required_mu = false, required_mu2 = false;
 };
 
 
@@ -151,6 +167,40 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
             }
         }
     }
+
+    size_t nbinned = 0;
+    while (nbinned < battrs.ndim && battrs.var[nbinned] != VAR_POLE && battrs.var[nbinned] != VAR_K) nbinned++;
+    layout.nbinned = nbinned;
+    if (nbinned == battrs.ndim) {
+        layout.tail = Count2Tail::Plain;
+    }
+    else if (nbinned + 1 == battrs.ndim && battrs.var[nbinned] == VAR_POLE) {
+        layout.tail = Count2Tail::Pole;
+    }
+    else if (nbinned + 2 == battrs.ndim && battrs.var[nbinned] == VAR_K && battrs.var[nbinned + 1] == VAR_POLE) {
+        layout.tail = Count2Tail::KPole;
+        layout.nk = battrs.shape[nbinned];
+    }
+
+    for (size_t idim = 0; idim < battrs.ndim; idim++) {
+        const VAR_TYPE var = battrs.var[idim];
+        if (var == VAR_S || var == VAR_K) layout.required_s = true;
+        if (var == VAR_MU || var == VAR_PI) {
+            layout.los = battrs.los[idim];
+            layout.required_mu = true;
+        }
+        if (var == VAR_RP) {
+            layout.los = battrs.los[idim];
+            layout.required_mu2 = true;
+        }
+        // Odd multipoles need the sign of mu.
+        if (var == VAR_POLE) {
+            layout.los = battrs.los[idim];
+            layout.required_mu2 = true;
+            if (!layout.ells_even) layout.required_mu = true;
+        }
+    }
+    layout.required_s |= layout.required_mu;
     return layout;
 }
 

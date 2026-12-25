@@ -641,45 +641,24 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
                                             w -= static_cast<double>(mesh1.nw[i]) *
                                                  static_cast<double>(mesh2.nw[jj]);
                                         }
-                                        // Per-channel pair weights, in
-                                        // the CUDA add_weight2 order
-                                        // (cross*plus included).
+                                        // The spin channels, as add_weight2
+                                        // weights them (cmath.h).
                                         double chan[3] = {w, 0., 0.};
                                         size_t nchan = 1;
                                         if (has_spin) {
                                             const Float r2v[3] = {
                                                 mesh2.sx[jj], mesh2.sy[jj],
                                                 mesh2.sz[jj]};
-                                            Float splus1 = 0, scross1 = 0;
-                                            Float splus2 = 0, scross2 = 0;
-                                            if (sp1) {
-                                                pairmath::compute_spin_projection_cartesian(
-                                                    r1v, r2v, e1v,
-                                                    a.spin_order1,
-                                                    &splus1, &scross1);
-                                            }
+                                            Float e2v[2] = {0, 0};
                                             if (sp2) {
-                                                const Float e2v[2] = {
-                                                    mesh2.e1[jj], mesh2.e2[jj]};
-                                                pairmath::compute_spin_projection_cartesian(
-                                                    r1v, r2v, e2v,
-                                                    a.spin_order2,
-                                                    &splus2, &scross2);
+                                                e2v[0] = mesh2.e1[jj];
+                                                e2v[1] = mesh2.e2[jj];
                                             }
-                                            if (sp1 && sp2) {
-                                                chan[0] = w * splus1 * splus2;
-                                                chan[1] = w * scross1 * splus2;
-                                                chan[2] = w * scross1 * scross2;
-                                                nchan = 3;
-                                            } else if (sp1) {
-                                                chan[0] = w * splus1;
-                                                chan[1] = w * scross1;
-                                                nchan = 2;
-                                            } else {
-                                                chan[0] = w * splus2;
-                                                chan[1] = w * scross2;
-                                                nchan = 2;
-                                            }
+                                            nchan = pairmath::set_spin_weights(
+                                                w, r1v, r2v,
+                                                sp1 ? e1v : nullptr, a.spin_order1,
+                                                sp2 ? e2v : nullptr, a.spin_order2,
+                                                chan);
                                         }
 
                                         if constexpr (!Poles) {

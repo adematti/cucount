@@ -231,24 +231,16 @@ __device__ inline Leg make_leg(
 }
 
 
-// The weight of a triplet: its individual weights, the 3-dimensional angular
-// upweight, indexed by the triangle's three cos(theta), and the negative
-// weights.
+// The weight of a triplet (cmath.h), with the 3-dimensional angular upweight
+// indexed by the triangle's three cos(theta).
 __device__ inline FLOAT get_triplet_weight(
     const FLOAT *value1, const FLOAT *value2, const FLOAT *value3,
     const IndexValue &index_value1, const IndexValue &index_value2, const IndexValue &index_value3,
     const FLOAT (&costheta)[3],
     const WeightAttrs &wattrs)
 {
-    FLOAT weight = (FLOAT)1.;
-    if (index_value1.size_individual_weight) weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight) weight *= value2[index_value2.start_individual_weight];
-    if (index_value3.size_individual_weight) weight *= value3[index_value3.start_individual_weight];
-    if (wattrs.angular.size) weight *= lookup_angular_weight<3>(costheta, wattrs.angular);
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight) {
-        weight -= value1[index_value1.start_negative_weight] * value2[index_value2.start_negative_weight] * value3[index_value3.start_negative_weight];
-    }
-    return weight;
+    const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : (FLOAT)1.;
+    return cucount::pairmath::get_triplet_weight(value1, value2, value3, index_value1, index_value2, index_value3, angular_weight);
 }
 
 
