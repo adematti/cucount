@@ -283,7 +283,7 @@ serves both triplet entry points, because `count3` is `count3close` without a
 
 The one structure with no counterpart is `Count2KernelArgs`: the Highway kernel
 is re-compiled per SIMD target and wants plain pointers and scalars, so the
-binding flattens the attrs into it. CUDA passes the attrs straight through --
+binding flattens the attrs into it, all but the `MeshAttrs`. CUDA passes the attrs straight through --
 they are already POD and copy to the device by value.
 
 One mesh, `Mesh` in `common.h`: `set_mesh` builds it on either backend, in
@@ -292,8 +292,10 @@ the same cells, the particles of cell `icell` being `cumnparticles[icell]` to
 `free_mesh`. Both walk the same window of cells around a particle, in the same
 order. `cpu::VectorMesh<Float>` in `mesh.h` is a working copy of it, SoA, for
 the Highway kernels: it is what lets the candidate loop load whole vectors of
-`x`, then `y`, then `z` without a gather. (The count2 kernel still buckets its
-own, with `set_vector_mesh`, in cells of the same size.)
+`x`, then `y`, then `z` without a gather. The count2 kernel builds its copy
+straight from the catalogue, with `set_vector_mesh`, in the same cells and with
+the same rule that a particle of zero weight stays out, and walks the window of
+each cell (`get_cell_window` of a cell index), cell by cell.
 
 ## Layout and names
 

@@ -35,14 +35,17 @@ using meshmath::mesh_ncells;
 using meshmath::mesh_position;
 using meshmath::mesh_sposition;
 using meshmath::mesh_value;
+using meshmath::CellWindow;
 using meshmath::get_cell_window;
+using meshmath::get_window_cell;
 using meshmath::for_each_window_cell;
 using meshmath::difference;
 using meshmath::is_selected_pair;
 
-// Particles bucketed into cells and stored SoA, so the candidate loop can
-// load whole vectors of x (then y, then z) without a gather: a working copy of
-// the Mesh below, which interleaves xyz as on CUDA, for the Highway kernels.
+// Particles bucketed into the cells of the Mesh below and stored SoA, so the
+// candidate loop can load whole vectors of x (then y, then z) without a
+// gather: a working copy of the Mesh, which interleaves xyz as on CUDA, for
+// the Highway kernels.
 template <class Float>
 struct VectorMesh {
     std::vector<Float> x, y, z, w;
@@ -65,13 +68,6 @@ struct VectorMesh {
     };
     std::vector<Run> runs;
     std::vector<size_t> start;  // ncells + 1 offsets into runs
-    int dims[3] = {1, 1, 1};
-    Float cell[3] = {0, 0, 0};
-    Float origin[3] = {0, 0, 0};  // low corner of the box
-
-    size_t ncells() const {
-        return static_cast<size_t>(dims[0]) * dims[1] * dims[2];
-    }
 };
 
 // Bounds on the squared separation between two boxes, or between a particle
@@ -100,7 +96,10 @@ inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
     return separation2;
 }
 
-// spin: this catalogue's interleaved (e1, e2) components, or null.
+// The VectorMesh of a catalogue, in the cells of mattrs, those of set_mesh,
+// and with its rule that a particle of zero weight never enters the mesh.
+// weights: this catalogue's individual weights, or null.
+// spin: its interleaved (e1, e2) components, or null.
 // with_spositions: fill unit-sphere positions, needed on BOTH meshes whenever either
 // side of the pair count carries spin (the projection frame uses both ends).
 // bitwise_weights, nbitwise: this catalogue's interleaved bitwise (PIP) columns, or null;
@@ -108,41 +107,29 @@ inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
 // split: its jackknife labels, in [0, nsplits), or null.
 template <class Float>
 VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights, size_t nparticles,
-                                  const double boxsize[3], const double origin[3],
-                                  const int dims[3], const double* spin = nullptr,
+                                  const MeshAttrs& mattrs, const double* spin = nullptr,
                                   bool with_spositions = false, const double* bitwise_weights = nullptr,
                                   size_t nbitwise = 0, const double* negative_weights = nullptr,
                                   const size_t* split = nullptr, size_t nsplits = 0,
                                   int nthreads = 1) {
     VectorMesh<Float> mesh;
-    for (int axis = 0; axis < 3; ++axis) {
-        mesh.dims[axis] = dims[axis];
-        mesh.cell[axis] = static_cast<Float>(boxsize[axis] / mesh.dims[axis]);
-        mesh.origin[axis] = static_cast<Float>(origin[axis]);
-    }
-
-    const size_t ncells = mesh.ncells();
+    const size_t ncells = mesh_ncells(mattrs);
+    // A particle of zero weight is in cell ncells, out of the mesh.
     std::vector<size_t> cell_of(nparticles);
-
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(static)
 #endif
-    for (long i = 0; i < static_cast<long>(nparticles); ++i) {
-        size_t icell = 0;
-        for (int axis = 0; axis < 3; ++axis) {
-            const double relative = (positions[3 * i + axis] - origin[axis]) / boxsize[axis];
-            int index = static_cast<int>(std::floor(relative * mesh.dims[axis]));
-            icell = icell * mesh.dims[axis] + wrap_periodic_int(index, mesh.dims[axis]);
-        }
-        cell_of[i] = icell;
-    }
+    for (long i = 0; i < static_cast<long>(nparticles); ++i)
+        cell_of[i] = (weights && weights[i] == 0.) ? ncells : cell_index(mattrs, &positions[3 * i]);
 
     std::vector<size_t> cell_start(ncells + 1, 0);
-    for (size_t i = 0; i < nparticles; ++i) ++cell_start[cell_of[i] + 1];
+    for (size_t i = 0; i < nparticles; ++i)
+        if (cell_of[i] < ncells) ++cell_start[cell_of[i] + 1];
     for (size_t icell = 0; icell < ncells; ++icell) cell_start[icell + 1] += cell_start[icell];
+    const size_t total_nparticles = cell_start[ncells];
 
     // Particles by cell, then by split, then in the input order.
-    std::vector<size_t> by_split(split ? nparticles : 0), order(nparticles);
+    std::vector<size_t> by_split(split ? nparticles : 0), order(total_nparticles);
     if (split) {
         std::vector<size_t> fill(nsplits + 1, 0);
         for (size_t i = 0; i < nparticles; ++i) ++fill[split[i] + 1];
@@ -152,29 +139,29 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
     std::vector<size_t> fill(cell_start.begin(), cell_start.end() - 1);
     for (size_t k = 0; k < nparticles; ++k) {
         const size_t i = split ? by_split[k] : k;
-        order[fill[cell_of[i]]++] = i;
+        if (cell_of[i] < ncells) order[fill[cell_of[i]]++] = i;
     }
 
-    mesh.x.resize(nparticles);
-    mesh.y.resize(nparticles);
-    mesh.z.resize(nparticles);
-    mesh.w.resize(nparticles);
+    mesh.x.resize(total_nparticles);
+    mesh.y.resize(total_nparticles);
+    mesh.z.resize(total_nparticles);
+    mesh.w.resize(total_nparticles);
     if (with_spositions) {
-        mesh.sx.resize(nparticles);
-        mesh.sy.resize(nparticles);
-        mesh.sz.resize(nparticles);
+        mesh.sx.resize(total_nparticles);
+        mesh.sy.resize(total_nparticles);
+        mesh.sz.resize(total_nparticles);
     }
     if (spin) {
-        mesh.e1.resize(nparticles);
-        mesh.e2.resize(nparticles);
+        mesh.e1.resize(total_nparticles);
+        mesh.e2.resize(total_nparticles);
     }
-    if (bitwise_weights && nbitwise) mesh.bw.resize(nparticles * nbitwise);
-    if (negative_weights) mesh.nw.resize(nparticles);
+    if (bitwise_weights && nbitwise) mesh.bw.resize(total_nparticles * nbitwise);
+    if (negative_weights) mesh.nw.resize(total_nparticles);
 
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(static)
 #endif
-    for (long offset = 0; offset < static_cast<long>(nparticles); ++offset) {
+    for (long offset = 0; offset < static_cast<long>(total_nparticles); ++offset) {
         const size_t i = order[offset];
         mesh.x[offset] = static_cast<Float>(positions[3 * i + 0]);
         mesh.y[offset] = static_cast<Float>(positions[3 * i + 1]);

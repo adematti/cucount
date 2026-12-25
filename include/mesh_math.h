@@ -50,14 +50,18 @@ CUCOUNT_HOST_DEVICE inline double wrap_angle(double phi) {
 }
 
 
+// The cell of a position along one axis of a cartesian mesh.
+CUCOUNT_HOST_DEVICE inline int cartesian_axis_index(const MeshAttrs &mattrs, int axis, const double *position) {
+    double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
+    int index = (int)floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
+    return mesh_axis_index(index, (int)mattrs.meshsize[axis], mattrs.periodic);
+}
+
+
+// The cell of a position on a cartesian mesh, the last axis running fastest.
 CUCOUNT_HOST_DEVICE inline size_t cartesian_cell_index(const MeshAttrs &mattrs, const double *position) {
     size_t index = 0;
-    for (size_t axis = 0; axis < NDIM; axis++) {
-        index *= mattrs.meshsize[axis];
-        double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
-        int index_axis = (int)floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
-        index += mesh_axis_index(index_axis, (int)mattrs.meshsize[axis], mattrs.periodic);
-    }
+    for (int axis = 0; axis < NDIM; axis++) index = index * mattrs.meshsize[axis] + cartesian_axis_index(mattrs, axis, position);
     return index;
 }
 
@@ -95,42 +99,39 @@ CUCOUNT_HOST_DEVICE inline size_t cell_index(const MeshAttrs &mattrs, const doub
 }
 
 
-// The cells (bounds[2 * axis], bounds[2 * axis + 1], inclusive, before any
-// periodic wrapping) that can hold a neighbour within smax of position.
-CUCOUNT_HOST_DEVICE inline void set_cartesian_bounds(const double *position, const MeshAttrs &mattrs, int *bounds) {
-    for (int axis = 0; axis < NDIM; axis++) {
-        int meshsize = (int)mattrs.meshsize[axis];
-        double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
-        int index = (int)floor((position[axis] - offset) * meshsize / mattrs.boxsize[axis]);
-        index = mesh_axis_index(index, meshsize, mattrs.periodic);
-        int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);
+// The cells along one axis of a cartesian mesh (bounds[2 * axis],
+// bounds[2 * axis + 1], inclusive, before any periodic wrapping) that can hold
+// a neighbour within smax of a particle of cell index along that axis. A
+// periodic axis that the window wraps all the way round is swept once, else
+// a cell would be visited twice.
+CUCOUNT_HOST_DEVICE inline void set_cartesian_axis_bounds(int axis, int index, const MeshAttrs &mattrs, int *bounds) {
+    int meshsize = (int)mattrs.meshsize[axis];
+    int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);
 
-        bounds[2 * axis] = index - delta;
-        bounds[2 * axis + 1] = index + delta;
+    bounds[2 * axis] = index - delta;
+    bounds[2 * axis + 1] = index + delta;
 
-        if (!mattrs.periodic) {
-            bounds[2 * axis] = (bounds[2 * axis] > 0) ? bounds[2 * axis] : 0;
-            bounds[2 * axis + 1] = (bounds[2 * axis + 1] < meshsize - 1) ? bounds[2 * axis + 1] : meshsize - 1;
-        }
-        else if (2 * delta + 1 >= meshsize) {
-            bounds[2 * axis] = 0;
-            bounds[2 * axis + 1] = meshsize - 1;
-        }
+    if (!mattrs.periodic) {
+        bounds[2 * axis] = (bounds[2 * axis] > 0) ? bounds[2 * axis] : 0;
+        bounds[2 * axis + 1] = (bounds[2 * axis + 1] < meshsize - 1) ? bounds[2 * axis + 1] : meshsize - 1;
+    }
+    else if (2 * delta + 1 >= meshsize) {
+        bounds[2 * axis] = 0;
+        bounds[2 * axis + 1] = meshsize - 1;
     }
 }
 
 
-// The (cos theta, phi) cells that can hold a neighbour within smax of the unit
-// vector sposition: bounds[0..1] in cos theta, bounds[2..3] in phi (before
-// wrapping). On an angular mesh, smax is cos(theta_max).
-CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, const MeshAttrs &mattrs, int *bounds) {
-    double cth = sposition[2];
-    double phi = atan2(sposition[1], sposition[0]);
-    if (phi < 0) phi += 2 * M_PI;
+// The cells that can hold a neighbour within smax of position, along each axis.
+CUCOUNT_HOST_DEVICE inline void set_cartesian_bounds(const double *position, const MeshAttrs &mattrs, int *bounds) {
+    for (int axis = 0; axis < NDIM; axis++) set_cartesian_axis_bounds(axis, cartesian_axis_index(mattrs, axis, position), mattrs, bounds);
+}
 
-    int icth = (cth >= 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
-    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);
 
+// The (cos theta, phi) cells that can hold a neighbour within smax of a
+// particle of the cell (icth, iphi): bounds[0..1] in cos theta, bounds[2..3]
+// in phi (before wrapping). On an angular mesh, smax is cos(theta_max).
+CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, const MeshAttrs &mattrs, int *bounds) {
     double theta = acos(-1.0 + 2.0 * ((double)(icth + 0.5)) / mattrs.meshsize[0]);
     double th_hi = acos(-1.0 + 2.0 * ((double)(icth + 0.0)) / mattrs.meshsize[0]);
     double th_lo = acos(-1.0 + 2.0 * ((double)(icth + 1.0)) / mattrs.meshsize[0]);
@@ -194,6 +195,19 @@ CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, cons
 }
 
 
+// The (cos theta, phi) cells that can hold a neighbour within smax of the unit
+// vector sposition.
+CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, const MeshAttrs &mattrs, int *bounds) {
+    double cth = sposition[2];
+    double phi = atan2(sposition[1], sposition[0]);
+    if (phi < 0) phi += 2 * M_PI;
+
+    int icth = (cth >= 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
+    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);
+    set_angular_cell_bounds(icth, iphi, mattrs, bounds);
+}
+
+
 // The cells of a mesh: meshsize[0] x meshsize[1] on an angular mesh, the
 // three axes on a cartesian one.
 CUCOUNT_HOST_DEVICE inline size_t mesh_ncells(const MeshAttrs &mattrs) {
@@ -228,11 +242,8 @@ struct CellWindow {
     int ncells;
 };
 
-CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, const double *position, const double *sposition) {
-    CellWindow window;
-    window.bounds[4] = window.bounds[5] = 0;
-    if (mattrs.type == MESH_ANGULAR) set_angular_bounds(sposition, mattrs, window.bounds);
-    else set_cartesian_bounds(position, mattrs, window.bounds);
+// The shape and the number of cells of a window from its bounds.
+CUCOUNT_HOST_DEVICE inline void set_window_shape(CellWindow &window) {
     window.ncells = 1;
     CUCOUNT_UNROLL
     for (int axis = 0; axis < NDIM; axis++) {
@@ -240,6 +251,32 @@ CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, c
         window.shape[axis] = (extent > 0) ? extent : 0;
         window.ncells *= window.shape[axis];
     }
+}
+
+// The window of a particle, at position, and sposition on the unit sphere.
+CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, const double *position, const double *sposition) {
+    CellWindow window;
+    window.bounds[4] = window.bounds[5] = 0;
+    if (mattrs.type == MESH_ANGULAR) set_angular_bounds(sposition, mattrs, window.bounds);
+    else set_cartesian_bounds(position, mattrs, window.bounds);
+    set_window_shape(window);
+    return window;
+}
+
+// The window of the particles of cell icell, for a walk cell by cell.
+CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, size_t icell) {
+    CellWindow window;
+    window.bounds[4] = window.bounds[5] = 0;
+    if (mattrs.type == MESH_ANGULAR) {
+        set_angular_cell_bounds((int)(icell / mattrs.meshsize[1]), (int)(icell % mattrs.meshsize[1]), mattrs, window.bounds);
+    }
+    else {
+        for (int axis = NDIM - 1; axis >= 0; axis--) {
+            set_cartesian_axis_bounds(axis, (int)(icell % mattrs.meshsize[axis]), mattrs, window.bounds);
+            icell /= mattrs.meshsize[axis];
+        }
+    }
+    set_window_shape(window);
     return window;
 }
 

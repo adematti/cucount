@@ -49,7 +49,6 @@ struct Config {
     // / LOS_ENDPOINT need spositions carried through the mesh.
     BIN_TYPE sbin = BIN_LIN;
     LOS_TYPE los = LOS_Z;
-    bool periodic = false;
     bool float32 = false;
     ScatterKind scatter = ScatterKind::Scalar;
 };
@@ -166,18 +165,11 @@ struct Count2KernelArgs {
     // ignore it.
     bool symmetric = false;
 
-    double boxsize[3] = {0, 0, 0};
-    double origin[3] = {0, 0, 0};
-
-    // The mesh, from MeshAttrs, exactly as the CUDA backend receives it: the
-    // kernel sweeps ceil(smax / boxsize * meshsize) cells each way, so any
-    // resolution is correct and the caller's choice is honoured. Both are
-    // required -- every entry point has a MeshAttrs to take them from, and
-    // MeshAttrs rejects a meshsize below 1, so the kernel has no heuristic of
-    // its own to fall back to and no way for the two backends to disagree on
-    // which mesh ran.
-    size_t meshsize[3] = {0, 0, 0};
-    double smax = 0.;
+    // The mesh, exactly as the CUDA backend receives it: the kernel buckets the
+    // particles into its cells and sweeps the window of cells of
+    // include/mesh_math.h, so any resolution is correct and the caller's choice
+    // is honoured.
+    MeshAttrs mattrs = {};
 
     Config cfg;
     int nthreads = 1;

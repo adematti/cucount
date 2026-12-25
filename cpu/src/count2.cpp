@@ -174,19 +174,13 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
         a.nsplits = spattrs.nsplits;
     }
     a.symmetric = tuning.symmetric;
-    a.cfg.periodic = mattrs.periodic;
     a.cfg.float32 = tuning.float32;
     a.cfg.scatter = tuning.scatter;
     a.nthreads = args.nthreads;
 
-    // The mesh comes from MeshAttrs, exactly as the CUDA backend receives it,
-    // so meshsize= and refine= mean the same thing on both backends.
-    a.smax = mattrs.smax;
-    for (int axis = 0; axis < 3; ++axis) {
-        a.boxsize[axis] = mattrs.boxsize[axis];
-        a.origin[axis] = mattrs.boxcenter[axis] - 0.5 * mattrs.boxsize[axis];
-        a.meshsize[axis] = mattrs.meshsize[axis];
-    }
+    // The mesh of the CUDA backend, so meshsize= and refine= mean the same
+    // thing on both backends.
+    a.mattrs = mattrs;
 
     a.out = args.out;
     a.timings = args.timings;
