@@ -171,6 +171,11 @@ __device__ inline Leg make_leg(
     leg.costheta = clamp_unit(dot3(sposition1, sposition2));
     leg.mu = leg.x = leg.y = leg.rho = (FLOAT)0.;
     if (!binned) return leg;
+
+    // A leg binned in angle has no direction of its own (r stays 0): with
+    // multipoles, it is projected along the line of sight, as the CPU does.
+    FLOAT diff[NDIM];
+    FLOAT r = (FLOAT)0.;
     if (cos_edges) {
         // A theta axis, binned by cos(theta) against the cosines of the edges
         // (decreasing), without an arccosine; within COS_GUARD of an edge's
@@ -189,26 +194,24 @@ __device__ inline Leg make_leg(
         }
         if (fabs(costheta - cos_edges[lo]) <= COS_GUARD || fabs(costheta - cos_edges[lo + 1]) <= COS_GUARD) lo = get_bin_index(&battrs, 0, acos(costheta) / DTORAD);
         leg.bin = lo;
-        return leg;
-    }
-
-    const VAR_TYPE var = battrs.var[0];
-    FLOAT diff[NDIM];
-    FLOAT r = (FLOAT)0.;
-    FLOAT value;
-    if (var == VAR_S || var == VAR_POLE) {
-        difference(diff, (FLOAT*)position2, (FLOAT*)position1, mattrs);
-        r = sqrt(dot3(diff, diff));
-        value = r;
-    }
-    else if (var == VAR_THETA) {
-        value = acos(leg.costheta) / DTORAD;
     }
     else {
-        leg.bin = -1;
-        return leg;
+        const VAR_TYPE var = battrs.var[0];
+        FLOAT value;
+        if (var == VAR_S || var == VAR_POLE) {
+            difference(diff, (FLOAT*)position2, (FLOAT*)position1, mattrs);
+            r = sqrt(dot3(diff, diff));
+            value = r;
+        }
+        else if (var == VAR_THETA) {
+            value = acos(leg.costheta) / DTORAD;
+        }
+        else {
+            leg.bin = -1;
+            return leg;
+        }
+        leg.bin = get_bin_index(&battrs, 0, value);
     }
-    leg.bin = get_bin_index(&battrs, 0, value);
     if (leg.bin < 0 || !with_poles) return leg;
 
     FLOAT rhat[NDIM];
