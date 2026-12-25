@@ -5,9 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "count2.h"
-#include "count3.h"
-#include "count3close.h"
+#include "cucount.h"
 
 #define CUCOUNT_NO_CUDA
 #include "bind.h"

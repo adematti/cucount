@@ -14,9 +14,7 @@
 
 #include <algorithm>
 
-#include "count2.h"
-#include "count3.h"
-#include "count3close.h"
+#include "cucount.h"
 
 #define CUCOUNT_NO_CUDA
 #include "ffi_handler.h"

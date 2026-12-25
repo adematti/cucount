@@ -1,19 +1,19 @@
-// The vectorised binning of one axis (GenericAxis, cpu/include/count2_generic.h),
-// shared by the generic count2 sweep (count2_generic.cpp) and the triplet fill
-// (count3_kernel.cpp): theta from cos(theta), and the bin of a value, with the lanes
-// near an edge flagged for the scalar code to decide.
+// The vectorised binning of one axis (GenericAxis, cpu/include/count2.h),
+// shared by the generic count2 sweep (cpu/src/count2.cpp) and the triplet fill
+// (cpu/src/count3.cpp): theta from cos(theta), and the bin of a value, with the
+// lanes near an edge flagged for the scalar code to decide.
 //
 // Per-target code, included by a translation unit once per SIMD target after
 // hwy/highway.h, hence the toggling include guard of Highway's -inl.h headers.
 
-#if defined(CUCOUNT_BIN_AXIS_INL_H_) == defined(HWY_TARGET_TOGGLE)
-#ifdef CUCOUNT_BIN_AXIS_INL_H_
-#undef CUCOUNT_BIN_AXIS_INL_H_
+#if defined(CUCOUNT_CPU_COUNT2_INL_H_) == defined(HWY_TARGET_TOGGLE)
+#ifdef CUCOUNT_CPU_COUNT2_INL_H_
+#undef CUCOUNT_CPU_COUNT2_INL_H_
 #else
-#define CUCOUNT_BIN_AXIS_INL_H_
+#define CUCOUNT_CPU_COUNT2_INL_H_
 #endif
 
-#include "count2_generic.h"
+#include "count2.h"
 
 #include "hwy/highway.h"
 // Acos and Log, for theta and log bins.
@@ -93,4 +93,4 @@ HWY_INLINE void BinAxis(D d, const GenericAxis& axis, hn::Vec<D> value, hn::Mask
 }  // namespace cucount
 HWY_AFTER_NAMESPACE();
 
-#endif  // CUCOUNT_BIN_AXIS_INL_H_
+#endif  // CUCOUNT_CPU_COUNT2_INL_H_

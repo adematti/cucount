@@ -126,9 +126,10 @@ Two paths sit behind that one entry point. The Highway kernel serves the
 shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a
 cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
 `w1 * w2` weighting. Everything else — `theta`, `rp`, `pi`, `k` axes in any
-combination, non-linear `mu` edges, the angular mesh — goes to the scalar
-generic path in [src/count2_generic.cpp](src/count2_generic.cpp),
-one pair per iteration. The choice is made in the binding and is invisible
+combination, non-linear `mu` edges, the angular mesh — goes to the generic
+path in [src/count2.cpp](src/count2.cpp): a vectorised sweep bins the pairs,
+and the CUDA backend's own weighting (`include/weight2.h`) weights them, one
+pair at a time. The choice is made in the binding and is invisible
 from Python: same call, same result, only slower. `tuning={'isa': ...}`,
 `'scatter'` and `'float32'` are kernel knobs and have no effect on the
 generic path.
@@ -272,6 +273,8 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 | output layout | `layout.h` — `Count2Layout`, `Count3Layout` | both bindings |
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
+| pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 |
+| checks | `validate.h` — what both backends implement, checked by every binding | all bindings |
 | cell meshes | `mesh_math.h` — cell index, `mesh_ncells`, the particles of a `Mesh` (`mesh_position`, `mesh_sposition`, `mesh_value`), the window of cells around a particle and its walk (`get_cell_window`, `for_each_window_cell`, `get_window_cell`), pair geometry | both |
 
 `Count2Attrs` and `Count3Attrs` are what an entry point is asked to count. Each
@@ -299,19 +302,28 @@ each cell (`get_cell_window` of a cell index), cell by cell.
 
 ## Layout and names
 
-Each CUDA source has a CPU one of the same name, holding the same entry point:
+Each CUDA source and header has a CPU one of the same name, holding the same
+entry point:
 
-| entry point | CUDA | CPU | CPU Highway kernel |
-|---|---|---|---|
-| `count2` | `cuda/src/count2.cu` | `src/count2.cpp` | `src/count2_kernel.cpp`, `src/count2_kernel_part.cpp` (`include/count2_kernel-inl.h`); `src/count2_generic.cpp` |
-| `count3` | `cuda/src/count3.cu` | `src/count3.cpp` | `src/count3_kernel.cpp`, `src/gemm.cpp` |
-| `count3close` | `cuda/src/count3close.cu` | `src/count3close.cpp` | `src/count3close_kernel.cpp` |
-| `set_mesh` | `cuda/src/mesh.cu` | `include/mesh.h` | |
+| CUDA | CPU | what |
+|---|---|---|
+| `cuda/src/bind.cu`, `cuda/src/ffi_bind.cu` | `src/bind.cpp`, `src/ffi_bind.cpp` | the pybind11 and JAX FFI modules |
+| `cuda/src/common.cu` | `src/common.cpp` | `free_mesh`; on the CPU, the SIMD target queries |
+| `cuda/src/mesh.cu`, `cuda/include/mesh.h` | `src/mesh.cpp`, `include/mesh.h` | `set_mesh`; on the CPU, `VectorMesh` and `set_vector_mesh` |
+| `cuda/src/count2.cu`, `cuda/include/count2.h` | `src/count2.cpp`, `include/count2.h` (+ `include/count2-inl.h`) | `count2`, and the walk over the cells within reach of a particle |
+| `cuda/src/count3.cu`, `cuda/include/count3.h` | `src/count3.cpp`, `include/count3.h` | `count3`; on the CPU, `sweep_leg` and the matrix products |
+| `cuda/src/count3close.cu`, `cuda/include/count3close.h` | `src/count3close.cpp`, `include/count3close.h` | `count3close` |
+| `cuda/include/cucount.h` | `include/cucount.h` | what the bindings share on top of the kernels |
 
-`include/X.h` declares the entry point, as `cuda/include/X.h` does, and
-`include/X_kernel.h` what the entry point hands its Highway kernel. The kernels
-are apart because Highway compiles them once per SIMD target: the entry points,
-compiled once, can change without recompiling them.
+A source holds both its entry point, compiled once, and its Highway kernels,
+compiled once per SIMD target: `foreach_target.h` re-includes it per target,
+and the code outside `HWY_NAMESPACE` sits under `#if HWY_ONCE`.
+`src/count2.cpp` is compiled in two roles: with `CUCOUNT_COUNT2_PART`, one part
+of the Highway count2 kernel (one per precision, shape and s binning, so that
+they build in parallel); without, the generic path and `count2`, with
+`-ffp-contract=off` (see `CMakeLists.txt`). `include/count2-inl.h` is the
+vectorised binning of an axis, per target, which the generic count2 sweep and
+the count3 fill share.
 
 Functions compiled once per SIMD target, inside `HWY_NAMESPACE`, are CamelCase,
 as Highway's own (`SweepLeg`, `Count3CloseThirdLegs`); every other function is
