@@ -1,4 +1,4 @@
-// CountPairs: the dispatch between the vectorised kernel and the scalar path,
+// CountPairs: the dispatch between the Highway kernel and the generic path,
 // and the lowering of the shared attrs to the kernel's flattened arguments.
 
 #include <stdexcept>
@@ -65,7 +65,7 @@ void CountPairs(const Count2Args& args, const Count2Tuning& tuning) {
     const SplitAttrs& spattrs = args.attrs.spattrs;
 
     // Anything the vectorised kernel does not cover (theta, rp, pi or k axes,
-    // the angular mesh) goes to the scalar path; the tuning has no effect there.
+    // the angular mesh) goes to the generic path; the tuning has no effect there.
     if (!is_vectorized(p1.index_value, p2.index_value, battrs, wattrs, sattrs, mattrs, spattrs)) {
         Count2(args);
         return;

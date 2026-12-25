@@ -9,8 +9,9 @@
 // partners (a short list) and, a chunk at a time, to the wide candidates (a
 // long one), and forms the triplets close partner by close partner: the third
 // leg, between the two, from each close partner to the whole chunk. That
-// innermost loop is vectorised (count3close_third_legs) where the third leg
-// allows it, else scalar.
+// innermost loop is vectorised (count3close_third_legs): the kernel keeps the
+// pairs selected and bins them, or leaves the ones it cannot bin to the
+// scalar path.
 //
 // The vectorised third legs are in count3close.cpp (count3close_third_legs);
 // this file holds the rest, compiled once.
@@ -628,14 +629,13 @@ void Count3Close(const Count3Args& args) {
 
     // The third leg: (2, 3), between the close partner and the wide candidate,
     // for the walks from particle 1; (1, 3), between the wide candidate and
-    // the close partner, for the walk from particle 2. Vectorised unless the
-    // scalar path is needed: for multipoles on it, nearer, theta bins in its
-    // pole leg (an arccosine), logarithmic bins, an interpolated angular axis
-    // or one without custom edges, or a variable is_selected_pair ignores in
-    // a veto.
+    // the close partner, for the walk from particle 2. The kernel bins it
+    // where it can. Where it cannot -- multipoles on it, theta bins in its
+    // pole leg (an arccosine), bins with neither a formula nor a table, an
+    // angular axis without custom edges -- it keeps the pairs selected and
+    // within the range of the bins, and leaves each to the scalar path.
     const bool third_is_23 = (args.close_pair != 23);
     Count3CloseThirdLeg third;
-    bool vectorised = !at.nearer;
     {
         const SelectionAttrs& selection = third_is_23 ? at.sattrs23 : at.sattrs13;
         const SelectionAttrs& veto = third_is_23 ? at.veto23 : at.veto13;
@@ -647,7 +647,8 @@ void Count3Close(const Count3Args& args) {
             for (size_t idim = 0; idim < sattrs->ndim; idim++) {
                 if (sattrs->var[idim] == VAR_THETA) ranges.push_back({true, sattrs->smin[idim], sattrs->smax[idim]});
                 else if (sattrs->var[idim] == VAR_S) ranges.push_back({false, sattrs->smin[idim] * sattrs->smin[idim], sattrs->smax[idim] * sattrs->smax[idim]});
-                else if (sattrs == &veto) vectorised = false;
+                // is_selected_pair ignores the other variables: a veto on them alone vetoes every pair.
+                else if (sattrs == &veto) ranges.push_back({true, -INFINITY, INFINITY});
             }
         }
         if (binned) {
@@ -671,10 +672,10 @@ void Count3Close(const Count3Args& args) {
                 third.table = make_separation_table(third.edges, third.nbins);
             }
             else {
-                vectorised = false;
+                third.recheck_all = true;
             }
         }
-        if (!third_is_23 && !fast && layout.ellmax2 > 0) vectorised = false;
+        if (!third_is_23 && !fast && layout.ellmax2 > 0) third.recheck_all = true;
         if (angular.size) {
             if (angular.sep_is_edges[angular_idim] && angular.bin[angular_idim] == BIN_CUSTOM) {
                 third.angular_edges = angular.sep[angular_idim];
@@ -682,7 +683,21 @@ void Count3Close(const Count3Args& args) {
                 third.angular_table = make_cosine_table(third.angular_edges, third.angular_nbins, false, 0.);
             }
             else {
-                vectorised = false;
+                third.recheck_all = true;
+            }
+        }
+        if (third.recheck_all) {
+            third.binning = Count3CloseThirdLeg::kUnbinned;
+            third.angular_nbins = 0;
+            // The range of the bins, with margins no rounding crosses, as a selection.
+            if (binned) {
+                const VAR_TYPE var = battrs.var[0];
+                const double edge_min = battrs.array[0][0], edge_max = battrs.array[0][battrs.shape[0]];
+                if (var == VAR_S || var == VAR_POLE)
+                    third.selection.push_back({false, edge_min * edge_min * (1. - 1e-12), edge_max * edge_max * (1. + 1e-12)});
+                else if (var == VAR_THETA)
+                    third.selection.push_back({true, (edge_max < 180.) ? std::cos(edge_max * DTORAD) - 1e-12 : -INFINITY,
+                                               (edge_min > 0.) ? std::cos(edge_min * DTORAD) + 1e-12 : INFINITY});
             }
         }
         third.periodic = at.mattrs3.periodic;
@@ -770,12 +785,6 @@ void Count3Close(const Count3Args& args) {
             for (int iend = 0; iend < 6; iend++) ends[iend] = wide.ends[iend].data();
             for (size_t iclose = 0; iclose < close.size(); iclose++) {
                 LegView third_leg;
-                if (!vectorised) {
-                    for (size_t iwide = 0; iwide < wide.size(); iwide++) {
-                        if (scalar_third_leg(iclose, iwide, third_leg)) add(iclose, iwide, third_leg);
-                    }
-                    continue;
-                }
                 const double position[3] = {close.ends[0][iclose], close.ends[1][iclose], close.ends[2][iclose]};
                 const double sposition[3] = {close.ends[3][iclose], close.ends[4][iclose], close.ends[5][iclose]};
                 const size_t nkept = count3close_third_legs(third, position, sposition, ends, wide.size(), kept);
@@ -795,6 +804,14 @@ void Count3Close(const Count3Args& args) {
                     if (third_bin == Count3CloseKept::kRecheck) {
                         if (scalar_third_leg(iclose, iwide, third_leg)) add(iclose, iwide, third_leg);
                         continue;
+                    }
+                    if (at.nearer) {
+                        // The particles 1, 2 and 3, as add orders them.
+                        const size_t iclose_particle = close.index[iclose], iwide_particle = wide.index[iwide];
+                        const bool nearer = (args.close_pair == 12) ? is_nearer(centre, iclose_particle, iwide_particle)
+                                          : (args.close_pair == 13) ? is_nearer(centre, iwide_particle, iclose_particle)
+                                          : is_nearer(iwide_particle, centre, iclose_particle);
+                        if (!nearer) continue;
                     }
                     double weight = close_second ? centre_close_weight * wide.weight[iwide] : (centre_weight * wide.weight[iwide]) * close_weight;
                     if (angular.size) {

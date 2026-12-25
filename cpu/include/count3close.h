@@ -56,6 +56,9 @@ struct Count3CloseThirdLeg {
     const double* angular_edges = nullptr;
     int64_t angular_nbins = 0;
     Count3CloseEdgeTable angular_table;
+    // The kernel only selects: every pair it keeps goes to the scalar path,
+    // for the third legs it cannot bin.
+    bool recheck_all = false;
     bool periodic = false;
     double boxsize[3] = {};
 };

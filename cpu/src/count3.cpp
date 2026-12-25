@@ -17,6 +17,8 @@
 #include "hwy/foreach_target.h"  // must precede highway.h
 
 #include "hwy/highway.h"
+// Theta and BinAxis, for the legs binned in theta.
+#include "bin_axis-inl.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cucount {
@@ -25,79 +27,140 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-// Adds the secondaries of one leg to a primary's histogram row, as the scalar
-// add_pair_weight does: their weights, times weight1, in their separation
-// bins, or with multipoles their projections onto the harmonics of the
-// primary's local frame. In three passes over the pairs, a vector of them at a
-// time: the sweep of the cells within reach keeps the pairs in range; their
-// separations are binned; and the pairs, sorted by bin, are projected and
-// summed bin by bin, so that each bin's columns are written once.
-void Count3FillRow(const Count3Leg& leg, const double* position1, const double (*local_frame)[3],
-                   double weight1, double* row, Count3Scratch& scratch) {
+// Adds the secondaries of one leg to a primary's histogram row: their
+// weights, times weight1, in their separation bins, or with multipoles their
+// projections onto the harmonics of the primary's local frame. In three passes
+// over the pairs, a vector of them at a time: the sweep of the cells within
+// reach keeps the pairs selected and in range; their separations are binned;
+// and the pairs, sorted by bin, are projected and summed bin by bin, so that
+// each bin's columns are written once. A pair binned in theta has no
+// direction of its own: as the CUDA kernel, it is projected along the frame's
+// own axis, as a coincident pair is.
+void Count3FillRow(const Count3Leg& leg, const double* position1, const double* sposition1,
+                   const double (*local_frame)[3], double weight1, double* row, Count3Scratch& scratch) {
     if (leg.slot_column.empty()) return;
+    if (leg.veto.active && !leg.veto.with_s && !leg.veto.with_theta) return;
     const hn::ScalableTag<double> d;
     const hn::RebindToSigned<decltype(d)> di;
     const size_t lanes = hn::Lanes(d);
     const VectorMesh<double>& mesh = leg.mesh;
     const MeshAttrs& mattrs = leg.mattrs;
+    const bool binned_in_theta = (leg.var == VAR_THETA);
 
-    // The sweep of the cells, as for_each_candidate walks them.
+    // The sweep of the cells, as for_each_candidate walks them. Binned in s,
+    // the pairs kept leave their weight, separation vector and squared
+    // separation; binned in theta, their weight goes to their bin's sum, the
+    // scalar arccosine binning those within the guard of an edge: every pair
+    // of a bin then has the same projections, along the frame's axis.
     const double boxsize[3] = {mattrs.boxsize[0], mattrs.boxsize[1], mattrs.boxsize[2]};
+    const bool cull = std::isfinite(leg.cull_s2);
     const auto x1 = hn::Set(d, position1[0]), y1 = hn::Set(d, position1[1]), z1 = hn::Set(d, position1[2]);
+    const auto sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const auto s2_min = hn::Set(d, leg.s2_min), s2_max = hn::Set(d, leg.s2_max);
     const auto weight1_vector = hn::Set(d, weight1);
-    int bounds[2 * NDIM] = {0};
-    set_cartesian_bounds(position1, mattrs, bounds);
+    const Count3Leg::Ranges& selection = leg.selection;
+    const Count3Leg::Ranges& veto = leg.veto;
+    if (binned_in_theta) scratch.bin_weight.assign(leg.nbins, 0.);
     size_t npairs = 0;
-    for (int i0 = bounds[0]; i0 <= bounds[1]; i0++) {
-        const size_t n0 = static_cast<size_t>(wrap_periodic_int(i0, static_cast<int>(mattrs.meshsize[0]))) * mattrs.meshsize[1] * mattrs.meshsize[2];
-        for (int i1 = bounds[2]; i1 <= bounds[3]; i1++) {
-            const size_t n1 = static_cast<size_t>(wrap_periodic_int(i1, static_cast<int>(mattrs.meshsize[1]))) * mattrs.meshsize[2];
-            for (int i2 = bounds[4]; i2 <= bounds[5]; i2++) {
-                const size_t icell = n0 + n1 + static_cast<size_t>(wrap_periodic_int(i2, static_cast<int>(mattrs.meshsize[2])));
-                for (size_t irun = mesh.start[icell]; irun < mesh.start[icell + 1]; irun++) {
-                    const auto& run = mesh.runs[irun];
-                    if (MinSquaredSeparation(position1, position1, run.lo, run.hi, mattrs.periodic, boxsize) > leg.cull_s2) continue;
-                    for (size_t j = run.begin; j < run.end; j += lanes) {
-                        const size_t n = std::min(lanes, run.end - j);
-                        auto dx = hn::LoadN(d, &mesh.x[j], n) - x1;
-                        auto dy = hn::LoadN(d, &mesh.y[j], n) - y1;
-                        auto dz = hn::LoadN(d, &mesh.z[j], n) - z1;
-                        if (mattrs.periodic) {
-                            // The nearest image, as the scalar wrap_periodic_float.
-                            dx = dx - hn::Set(d, boxsize[0]) * hn::Round(dx / hn::Set(d, boxsize[0]));
-                            dy = dy - hn::Set(d, boxsize[1]) * hn::Round(dy / hn::Set(d, boxsize[1]));
-                            dz = dz - hn::Set(d, boxsize[2]) * hn::Round(dz / hn::Set(d, boxsize[2]));
-                        }
-                        const auto s2 = dx * dx + dy * dy + dz * dz;
-                        auto keep = hn::And(hn::FirstN(d, n), hn::And(hn::Ge(s2, s2_min), hn::Le(s2, s2_max)));
-                        if (leg.selection)
-                            keep = hn::And(keep, hn::And(hn::Ge(s2, hn::Set(d, leg.selection_s2_min)), hn::Le(s2, hn::Set(d, leg.selection_s2_max))));
-                        if (leg.veto)
-                            keep = hn::AndNot(hn::And(hn::Ge(s2, hn::Set(d, leg.veto_s2_min)), hn::Le(s2, hn::Set(d, leg.veto_s2_max))), keep);
-                        if (hn::AllFalse(d, keep)) continue;
-                        // CompressStore may write a whole vector.
-                        if (npairs + lanes > scratch.dx.size()) {
-                            const size_t size = 2 * (npairs + lanes);
-                            for (auto* buffer : {&scratch.dx, &scratch.dy, &scratch.dz, &scratch.separation, &scratch.weight}) buffer->resize(size);
-                        }
-                        const auto weight = hn::LoadN(d, &mesh.w[j], n) * weight1_vector;
-                        hn::CompressStore(dx, keep, d, &scratch.dx[npairs]);
-                        hn::CompressStore(dy, keep, d, &scratch.dy[npairs]);
-                        hn::CompressStore(dz, keep, d, &scratch.dz[npairs]);
-                        hn::CompressStore(s2, keep, d, &scratch.separation[npairs]);
-                        npairs += hn::CompressStore(weight, keep, d, &scratch.weight[npairs]);
+    for_each_candidate_cell(mattrs, position1, sposition1, [&](size_t icell) {
+        for (size_t irun = mesh.start[icell]; irun < mesh.start[icell + 1]; irun++) {
+            const auto& run = mesh.runs[irun];
+            if (cull && MinSquaredSeparation(position1, position1, run.lo, run.hi, mattrs.periodic, boxsize) > leg.cull_s2) continue;
+            for (size_t j = run.begin; j < run.end; j += lanes) {
+                const size_t n = std::min(lanes, run.end - j);
+                auto keep = hn::FirstN(d, n);
+                auto dx = hn::Zero(d), dy = hn::Zero(d), dz = hn::Zero(d), s2 = hn::Zero(d), costheta = hn::Zero(d);
+                if (leg.with_s) {
+                    dx = hn::LoadN(d, &mesh.x[j], n) - x1;
+                    dy = hn::LoadN(d, &mesh.y[j], n) - y1;
+                    dz = hn::LoadN(d, &mesh.z[j], n) - z1;
+                    if (mattrs.periodic) {
+                        // The nearest image, as the scalar wrap_periodic_float.
+                        dx = dx - hn::Set(d, boxsize[0]) * hn::Round(dx / hn::Set(d, boxsize[0]));
+                        dy = dy - hn::Set(d, boxsize[1]) * hn::Round(dy / hn::Set(d, boxsize[1]));
+                        dz = dz - hn::Set(d, boxsize[2]) * hn::Round(dz / hn::Set(d, boxsize[2]));
                     }
+                    s2 = dx * dx + dy * dy + dz * dz;
+                    if (!binned_in_theta) keep = hn::And(keep, hn::And(hn::Ge(s2, s2_min), hn::Le(s2, s2_max)));
                 }
+                if (leg.with_theta)
+                    costheta = sx1 * hn::LoadN(d, &mesh.sx[j], n) + sy1 * hn::LoadN(d, &mesh.sy[j], n) + sz1 * hn::LoadN(d, &mesh.sz[j], n);
+                if (selection.with_s)
+                    keep = hn::And(keep, hn::And(hn::Ge(s2, hn::Set(d, selection.s2_min)), hn::Le(s2, hn::Set(d, selection.s2_max))));
+                if (selection.with_theta)
+                    keep = hn::And(keep, hn::And(hn::Ge(costheta, hn::Set(d, selection.cos_min)), hn::Le(costheta, hn::Set(d, selection.cos_max))));
+                if (veto.active) {
+                    auto vetoed = keep;
+                    if (veto.with_s)
+                        vetoed = hn::And(vetoed, hn::And(hn::Ge(s2, hn::Set(d, veto.s2_min)), hn::Le(s2, hn::Set(d, veto.s2_max))));
+                    if (veto.with_theta)
+                        vetoed = hn::And(vetoed, hn::And(hn::Ge(costheta, hn::Set(d, veto.cos_min)), hn::Le(costheta, hn::Set(d, veto.cos_max))));
+                    keep = hn::AndNot(vetoed, keep);
+                }
+                if (hn::AllFalse(d, keep)) continue;
+                const auto weight = hn::LoadN(d, &mesh.w[j], n) * weight1_vector;
+                if (binned_in_theta) {
+                    auto alive = keep, sure = keep;
+                    auto flat = hn::Zero(d);
+                    BinAxis(d, leg.theta_axis, Theta(d, costheta), alive, sure, flat);
+                    keep = alive;
+                    if (hn::AllFalse(d, keep)) continue;
+                    const auto ibin = hn::IfThenElse(hn::RebindMask(di, sure), hn::ConvertTo(di, hn::IfThenElseZero(sure, flat)),
+                                                     hn::Set(di, Count3Scratch::kRecheck));
+                    // CompressStore may write a whole vector.
+                    HWY_ALIGN int64_t lane_bin[HWY_MAX_BYTES / sizeof(int64_t)];
+                    HWY_ALIGN double lane_weight[HWY_MAX_BYTES / sizeof(double)], lane_costheta[HWY_MAX_BYTES / sizeof(double)];
+                    const size_t nkept = hn::CompressStore(ibin, hn::RebindMask(di, keep), di, lane_bin);
+                    hn::CompressStore(weight, keep, d, lane_weight);
+                    hn::CompressStore(costheta, keep, d, lane_costheta);
+                    for (size_t ikept = 0; ikept < nkept; ikept++) {
+                        int64_t bin = lane_bin[ikept];
+                        if (bin == Count3Scratch::kRecheck) {
+                            const double theta = std::acos(pairmath::clamp_unit(lane_costheta[ikept])) / DTORAD;
+                            bin = pairmath::get_sep_bin_index(theta, leg.edges, static_cast<int>(leg.nbins), leg.bin, true);
+                        }
+                        if (bin >= 0) scratch.bin_weight[static_cast<size_t>(bin)] += lane_weight[ikept];
+                    }
+                    continue;
+                }
+                // CompressStore may write a whole vector.
+                if (npairs + lanes > scratch.dx.size()) {
+                    const size_t size = 2 * (npairs + lanes);
+                    for (auto* buffer : {&scratch.dx, &scratch.dy, &scratch.dz, &scratch.separation, &scratch.weight}) buffer->resize(size);
+                    scratch.bin.resize(size);
+                }
+                hn::CompressStore(dx, keep, d, &scratch.dx[npairs]);
+                hn::CompressStore(dy, keep, d, &scratch.dy[npairs]);
+                hn::CompressStore(dz, keep, d, &scratch.dz[npairs]);
+                hn::CompressStore(s2, keep, d, &scratch.separation[npairs]);
+                npairs += hn::CompressStore(weight, keep, d, &scratch.weight[npairs]);
             }
+        }
+    });
+    // Binned in theta, one pair per bin, of its summed weight and zero
+    // separation, projected as each of its pairs is.
+    if (binned_in_theta) {
+        if (scratch.dx.size() < leg.nbins + lanes) {
+            const size_t size = 2 * (leg.nbins + lanes);
+            for (auto* buffer : {&scratch.dx, &scratch.dy, &scratch.dz, &scratch.separation, &scratch.weight}) buffer->resize(size);
+            scratch.bin.resize(size);
+        }
+        for (size_t ibin = 0; ibin < leg.nbins; ibin++) {
+            if (scratch.bin_weight[ibin] == 0.) continue;
+            scratch.dx[npairs] = scratch.dy[npairs] = scratch.dz[npairs] = scratch.separation[npairs] = 0.;
+            scratch.weight[npairs] = scratch.bin_weight[ibin];
+            scratch.bin[npairs] = static_cast<int64_t>(ibin);
+            npairs++;
         }
     }
     if (npairs == 0) return;
 
-    // The separations, in place of their squares, and their bins, -1 out of
-    // them, as get_sep_bin_index computes them.
-    if (scratch.bin.size() < npairs + lanes) scratch.bin.resize(2 * (npairs + lanes));
-    if (leg.bin == BIN_LIN) {
+    // Binned in s, the separations, in place of their squares, and their
+    // bins, -1 out of them, as get_sep_bin_index computes them.
+    if (binned_in_theta) {
+        // Binned in the sweep.
+    }
+    else if (leg.bin == BIN_LIN) {
         const auto edge_min = hn::Set(d, leg.edges[0]), edge_max = hn::Set(d, leg.edges[leg.nbins]);
         const auto step = hn::Set(d, leg.edges[1] - leg.edges[0]);
         const auto nbins = hn::Set(di, static_cast<int64_t>(leg.nbins));
@@ -234,9 +297,9 @@ namespace cpu {
 
 HWY_EXPORT(Count3FillRow);
 
-void count3_fill_row(const Count3Leg& leg, const double* position1, const double (*local_frame)[3],
-                     double weight1, double* row, Count3Scratch& scratch) {
-    HWY_DYNAMIC_DISPATCH(Count3FillRow)(leg, position1, local_frame, weight1, row, scratch);
+void count3_fill_row(const Count3Leg& leg, const double* position1, const double* sposition1,
+                     const double (*local_frame)[3], double weight1, double* row, Count3Scratch& scratch) {
+    HWY_DYNAMIC_DISPATCH(Count3FillRow)(leg, position1, sposition1, local_frame, weight1, row, scratch);
 }
 
 }  // namespace cpu

@@ -267,43 +267,63 @@ inline ScalarMesh build_mesh(const Particles& p, const MeshAttrs& mattrs) {
 }
 
 // The SoA copy of a scalar mesh, in the same cells and order, one run per
-// nonempty cell, for the vectorised triplet fill. The weight of a particle is
-// its individual weight minus its negative weight, those of the triplet counts.
-inline VectorMesh<double> vector_mesh(const ScalarMesh& mesh) {
+// nonempty cell, for the vectorised triplet fill; with_spositions also copies
+// the positions on the unit sphere. The weight of a particle is its individual
+// weight minus its negative weight, those of the triplet counts.
+inline VectorMesh<double> vector_mesh(const ScalarMesh& mesh, bool with_spositions = false, int nthreads = 1) {
     VectorMesh<double> vector;
     vector.x.resize(mesh.total);
     vector.y.resize(mesh.total);
     vector.z.resize(mesh.total);
     vector.w.resize(mesh.total);
-    for (size_t i = 0; i < mesh.total; i++) {
+    if (with_spositions) {
+        vector.sx.resize(mesh.total);
+        vector.sy.resize(mesh.total);
+        vector.sz.resize(mesh.total);
+    }
+    const long total = static_cast<long>(mesh.total);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long i = 0; i < total; i++) {
         const double* position = mesh.position(i);
         const double* value = mesh.value(i);
         vector.x[i] = position[0];
         vector.y[i] = position[1];
         vector.z[i] = position[2];
+        if (with_spositions) {
+            const double* sposition = mesh.sposition(i);
+            vector.sx[i] = sposition[0];
+            vector.sy[i] = sposition[1];
+            vector.sz[i] = sposition[2];
+        }
         double weight = 1.;
         if (mesh.iv.size_individual_weight) weight *= value[mesh.iv.start_individual_weight];
         if (mesh.iv.size_negative_weight) weight -= value[mesh.iv.start_negative_weight];
         vector.w[i] = weight;
     }
+    // The runs, numbered first, then bounded cell by cell.
     const size_t ncells = mesh.start.size() - 1;
     vector.start.assign(ncells + 1, 0);
-    for (size_t icell = 0; icell < ncells; icell++) {
-        if (mesh.start[icell] < mesh.start[icell + 1]) {
-            VectorMesh<double>::Run run;
-            run.begin = mesh.start[icell];
-            run.end = mesh.start[icell + 1];
-            run.split = 0;
-            for (int axis = 0; axis < 3; axis++) run.lo[axis] = run.hi[axis] = mesh.position(run.begin)[axis];
-            for (size_t i = run.begin; i < run.end; i++) {
-                for (int axis = 0; axis < 3; axis++) {
-                    run.lo[axis] = std::min(run.lo[axis], mesh.position(i)[axis]);
-                    run.hi[axis] = std::max(run.hi[axis], mesh.position(i)[axis]);
-                }
+    for (size_t icell = 0; icell < ncells; icell++)
+        vector.start[icell + 1] = vector.start[icell] + (mesh.start[icell] < mesh.start[icell + 1]);
+    vector.runs.resize(vector.start[ncells]);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 256)
+#endif
+    for (long icell = 0; icell < static_cast<long>(ncells); icell++) {
+        if (vector.start[icell] == vector.start[icell + 1]) continue;
+        VectorMesh<double>::Run& run = vector.runs[vector.start[icell]];
+        run.begin = mesh.start[icell];
+        run.end = mesh.start[icell + 1];
+        run.split = 0;
+        for (int axis = 0; axis < 3; axis++) run.lo[axis] = run.hi[axis] = mesh.position(run.begin)[axis];
+        for (size_t i = run.begin; i < run.end; i++) {
+            for (int axis = 0; axis < 3; axis++) {
+                run.lo[axis] = std::min(run.lo[axis], mesh.position(i)[axis]);
+                run.hi[axis] = std::max(run.hi[axis], mesh.position(i)[axis]);
             }
-            vector.runs.push_back(run);
         }
-        vector.start[icell + 1] = vector.runs.size();
     }
     return vector;
 }
@@ -312,14 +332,14 @@ inline VectorMesh<double> vector_mesh(const ScalarMesh& mesh) {
 // Candidate windows
 // ---------------------------------------------------------------------------
 
-// Call `op(j)` for every particle of `mesh` in a cell the candidate window
-// reaches, where `j` indexes the cell-ordered mesh. One walk for both mesh
-// kinds: the angular mesh is the cartesian one with a single (cos theta, phi)
-// plane, so its third axis collapses to the degenerate range [0, 0].
+// Call `op(icell)` for each cell the candidate window around a primary
+// reaches, in the order of the cell walk and with its multiplicity. One walk
+// for both mesh kinds: the angular mesh is the cartesian one with a single
+// (cos theta, phi) plane, so its third axis collapses to the degenerate range
+// [0, 0].
 template <class Op>
-inline void for_each_candidate(const MeshAttrs& mattrs, const ScalarMesh& mesh,
-                               const double* position1, const double* sposition1,
-                               Op&& op) {
+inline void for_each_candidate_cell(const MeshAttrs& mattrs, const double* position1,
+                                    const double* sposition1, Op&& op) {
     const bool angular = (mattrs.type == MESH_ANGULAR);
 
     int bounds[2 * NDIM] = {0};
@@ -346,12 +366,43 @@ inline void for_each_candidate(const MeshAttrs& mattrs, const ScalarMesh& mesh,
                 const size_t n2 = angular
                     ? 0
                     : static_cast<size_t>(wrap_periodic_int(i2, static_cast<int>(mattrs.meshsize[2])));
-                const size_t icell = n0 + n1 + n2;
-
-                for (size_t j = mesh.start[icell]; j < mesh.start[icell + 1]; j++) op(j);
+                op(n0 + n1 + n2);
             }
         }
     }
+}
+
+// Call `op(begin, end)` for the particles of `mesh` in the cells the candidate
+// window reaches, where [begin, end) indexes the cell-ordered mesh. Cells
+// whose particles follow each other in memory are merged into one range, so
+// the vectorised sweeps load whole vectors across cell boundaries; the
+// particles are visited in the order, and with the multiplicity, of the cell
+// walk itself.
+template <class Op>
+inline void for_each_candidate_range(const MeshAttrs& mattrs, const ScalarMesh& mesh,
+                                     const double* position1, const double* sposition1,
+                                     Op&& op) {
+    size_t begin = 0, end = 0;
+    for_each_candidate_cell(mattrs, position1, sposition1, [&](size_t icell) {
+        if (mesh.start[icell] == mesh.start[icell + 1]) return;
+        if (mesh.start[icell] != end) {
+            if (end > begin) op(begin, end);
+            begin = mesh.start[icell];
+        }
+        end = mesh.start[icell + 1];
+    });
+    if (end > begin) op(begin, end);
+}
+
+// Call `op(j)` for every particle of `mesh` in a cell the candidate window
+// reaches, in the order of for_each_candidate_range.
+template <class Op>
+inline void for_each_candidate(const MeshAttrs& mattrs, const ScalarMesh& mesh,
+                               const double* position1, const double* sposition1,
+                               Op&& op) {
+    for_each_candidate_range(mattrs, mesh, position1, sposition1, [&](size_t begin, size_t end) {
+        for (size_t j = begin; j < end; j++) op(j);
+    });
 }
 
 }  // namespace cpu

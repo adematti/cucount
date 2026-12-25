@@ -74,11 +74,14 @@ endfunction()
 # each module still gets its own copy of the module-local state below.
 # ../src/logger.cpp: register_attrs binds setup_logging, which needs the
 # module-local global_log_level.
-# src/generic.cpp is the scalar path for everything the Highway kernel does
-# not vectorise; it is a plain translation unit, compiled once, so nothing it
-# adds can reach the kernel's inner loop.
+# src/generic.cpp serves everything the Highway kernel in the count2 parts does
+# not; a translation unit of its own, so nothing it adds can reach that
+# kernel's inner loop.
 add_library(cucount_cpu_kernels OBJECT src/count2.cpp src/count2_driver.cpp src/generic.cpp src/gemm.cpp src/count3.cpp src/count3_driver.cpp src/count3close.cpp src/count3close_driver.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
 cucount_cpu_objects(cucount_cpu_kernels)
+# The generic sweep computes the pair variables bit for bit as the scalar code
+# beside it does, which a multiply-add fused on one side only would break.
+set_source_files_properties(src/generic.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The Highway count2 kernel, by far the most expensive code to build: some 400
 # instantiations per SIMD target. In parts, one per precision, shape (0: s,

@@ -156,11 +156,11 @@ def keep_all(distance):
 
 
 def triplet_reference(cats, e12, e13, ells=None, los='firstpoint', var='s', boxsize=None,
-                      keep12=keep_all, keep13=keep_all):
+                      keep12=keep_all, keep13=keep_all, keep_on='s'):
     """Direct sum over every (i1, i2, i3), with no factorization.
 
     ``var`` bins both legs in 's' or 'theta' (degrees); ``keep12`` and ``keep13``
-    select the pairs by their separation.
+    select the pairs by their separation, in ``keep_on``, 's' or 'theta' (degrees).
     """
     (positions1, weights1), (positions2, weights2), (positions3, weights3) = cats
     nbin12, nbin13 = len(e12) - 1, len(e13) - 1
@@ -176,12 +176,11 @@ def triplet_reference(cats, e12, e13, ells=None, los='firstpoint', var='s', boxs
         frame = build_los_frame(r1hat[i1], los)
         r2, mu2, phi2 = leg_geometry(positions1[i1], frame, positions2, boxsize=boxsize)
         r3, mu3, phi3 = leg_geometry(positions1[i1], frame, positions3, boxsize=boxsize)
-        value2 = r2 if var == 's' else angle(positions1[i1], positions2)
-        value3 = r3 if var == 's' else angle(positions1[i1], positions3)
-        bin2, ok2 = bin_index(value2, e12)
-        bin3, ok3 = bin_index(value3, e13)
-        ok2 &= keep12(r2)
-        ok3 &= keep13(r3)
+        angle2, angle3 = angle(positions1[i1], positions2), angle(positions1[i1], positions3)
+        bin2, ok2 = bin_index(r2 if var == 's' else angle2, e12)
+        bin3, ok3 = bin_index(r3 if var == 's' else angle3, e13)
+        ok2 &= keep12(r2 if keep_on == 's' else angle2)
+        ok3 &= keep13(r3 if keep_on == 's' else angle3)
 
         # Every (i2, i3) combination, weighted; no per-leg histogram.
         weights = weights1[i1] * weights2[:, None] * weights3[None, :]
@@ -283,6 +282,20 @@ def test_selection_and_veto_match_triplet_sum(backend):
     assert not np.allclose(full, got), 'the selection removed nothing'
     want = triplet_reference(cats, E12, E13, ells=ells, keep12=lambda distance: (distance >= 10.) & (distance <= 200.),
                              keep13=lambda distance: ~((distance >= 0.) & (distance <= 150.)))
+    assert_matches(got, want)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_theta_selection_and_veto_match_triplet_sum(backend):
+    """A theta selection on one leg and a theta veto on the other, both legs binned in s, must change the answer, and match the oracle."""
+    ells = ([0, 2], [0, 2])
+    particles, kw, cats = _setup(n=200, ells=ells)
+    full = count3(*particles, backend=backend, **kw)['weight']
+    got = count3(*particles, backend=backend, sattrs12=SelectionAttrs(theta=(1., 8.)),
+                 veto13=SelectionAttrs(theta=(0., 4.)), **kw)['weight']
+    assert not np.allclose(full, got), 'the selection removed nothing'
+    want = triplet_reference(cats, E12, E13, ells=ells, keep_on='theta', keep12=lambda theta: (theta >= 1.) & (theta <= 8.),
+                             keep13=lambda theta: ~(theta <= 4.))
     assert_matches(got, want)
 
 
@@ -551,11 +564,12 @@ def test_lsstypes_projection_list():
 
 
 def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='s', angular=None,
-                    keep12=keep_all, keep13=keep_all, keep23=keep_all, nearer=None):
+                    keep12=keep_all, keep13=keep_all, keep23=keep_all, keep_on='s', nearer=None):
     """Direct sum over every (i1, i2, i3), with no search structure at all.
 
     ``var`` bins every leg in 's' or 'theta' (degrees); ``keep12``, ``keep13`` and ``keep23`` select the pairs
-    by their separation; ``nearer`` is the close pair of :func:`count3close`'s ``nearer`` rule, if any.
+    by their separation, in ``keep_on``, 's' or 'theta' (degrees); ``nearer`` is the close pair of
+    :func:`count3close`'s ``nearer`` rule, if any.
     """
     (positions1, weights1), (positions2, weights2), (positions3, weights3) = cats
     nbin12, nbin13 = len(e12) - 1, len(e13) - 1
@@ -570,7 +584,7 @@ def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='
     # The (2, 3) legs, which do not depend on particle 1.
     distance23 = np.linalg.norm(positions3[None, :] - positions2[:, None], axis=-1)
     angle23 = angle(positions2[:, None], positions3[None, :])
-    ok23 = keep23(distance23)
+    ok23 = keep23(distance23 if keep_on == 's' else angle23)
     bin23 = np.zeros(distance23.shape, dtype='i8')
     if e23 is not None:
         bin23, binned23 = bin_index(distance23 if var == 's' else angle23, e23)
@@ -584,7 +598,7 @@ def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='
         angle12, angle13 = angle(positions1[i1], positions2), angle(positions1[i1], positions3)
         bin2, ok2 = bin_index(r2 if var == 's' else angle12, e12)
         bin3, ok3 = bin_index(r3 if var == 's' else angle13, e13)
-        ok = (ok2 & keep12(r2))[:, None] & (ok3 & keep13(r3))[None, :] & ok23
+        ok = (ok2 & keep12(r2 if keep_on == 's' else angle12))[:, None] & (ok3 & keep13(r3 if keep_on == 's' else angle13))[None, :] & ok23
         if nearer == (1, 2): ok &= r3[None, :] <= distance23
         elif nearer == (1, 3): ok &= r2[:, None] <= distance23
         elif nearer == (2, 3): ok &= r2[:, None] <= r3[None, :]
@@ -669,6 +683,23 @@ def test_close_theta_legs_match_triplet_sum(third, backend):
                                        e23=np.linspace(0.5, 40., 4) if third else None, var='theta')
     got = count3close(*particles, backend=backend, **kw)['weight']
     assert_matches(got, close_reference(cats, edges, edges, e23=np.linspace(0.5, 40., 4) if third else None, var='theta'))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_theta_pole_legs_match_triplet_sum(close_pair, backend):
+    """Every leg binned in angle, with a multipole axis: the legs then take an arccosine, in every walk.
+
+    Monopoles only: a leg binned in angle has no direction of its own (the backends project it along the line of sight).
+    The (2, 3) leg is close, as in the pipeline, and the meshes are the frontend's, sized for each walk.
+    """
+    edges = np.linspace(1., 25., 5)
+    ells = ([0], [0])
+    particles, kw, cats = _close_setup(n=80, seeds=(14, 15, 16), e12=edges, e13=edges, ells=ells, var='theta')
+    for name in ['mattrs1', 'mattrs2', 'mattrs3']: kw.pop(name)
+    got = count3close(*particles, backend=backend, close_pair=close_pair, sattrs23=SelectionAttrs(theta=(0., 10.)), **kw)['weight']
+    want = close_reference(cats, edges, edges, ells=ells, var='theta', keep23=lambda theta: theta <= 10., keep_on='theta')
+    assert_matches(got, want, rtol=1e-8)
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

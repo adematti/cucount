@@ -1,10 +1,11 @@
 // The CPU pair counts: both entry points, and the data layout they share.
 //
-// Count2Kernel is the vectorised Highway path, over the shapes worth
-// vectorising -- s, (s, mu) and (s, pole) binning on a cartesian mesh. Count2
-// is the scalar path serving everything else the CUDA backend accepts (theta
-// / rp / pi / k axes in any combination, the angular mesh), one pair at a time
-// over the shared attrs structs. is_vectorized says which one a request takes.
+// Count2Kernel is the Highway kernel for the shapes worth a kernel of their
+// own -- s, (s, mu) and (s, pole) binning on a cartesian mesh. Count2 is the
+// generic path serving everything else the CUDA backend accepts (theta / rp /
+// pi / k axes in any combination, the angular mesh) over the shared attrs
+// structs: a vectorised sweep bins the pairs, and scalar code weights them
+// (cpu/include/generic.h). is_vectorized says which one a request takes.
 //
 // The two are deliberately separate translation units. Folding the generic
 // cases into the kernel would put runtime branches in its inner loop, which
@@ -250,7 +251,7 @@ inline std::vector<size_t> extract_splits(const Particles& p) {
 }
 
 // Whether the vectorised kernel covers a request. Anything outside it is served
-// by the scalar path, which is slower but complete; the result is the same.
+// by the generic path, which is slower but complete; the result is the same.
 inline bool is_vectorized(const IndexValue& index_value1, const IndexValue& index_value2,
                           const BinAttrs& battrs, const WeightAttrs& wattrs,
                           const SelectionAttrs& sattrs, const MeshAttrs& mattrs,
@@ -276,7 +277,7 @@ inline bool is_vectorized(const IndexValue& index_value1, const IndexValue& inde
 }
 
 
-// What the scalar entry point needs: the shared request bundle, plus what
+// What the generic entry point needs: the shared request bundle, plus what
 // this backend runs it with. Plain descriptors holding borrowed pointers into
 // buffers the caller keeps alive for the duration of the call.
 struct Count2Args {

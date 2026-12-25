@@ -21,8 +21,8 @@ struct Count2Tuning {
 };
 
 // Fills args.out, zeroed by the caller, with the counts of the request: the
-// vectorised kernel (Count2Kernel) when it covers the request (is_vectorized),
-// else the scalar path (Count2), which walks the same mesh one pair at a time.
+// Highway kernel (Count2Kernel) when it covers the request (is_vectorized),
+// else the generic path (Count2).
 void CountPairs(const Count2Args& args, const Count2Tuning& tuning = Count2Tuning());
 
 }  // namespace cpu

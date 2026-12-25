@@ -166,6 +166,7 @@ size_t Count3CloseThirdLegs(const Count3CloseThirdLeg& leg, const double* positi
             recheck = hn::Or(recheck, hn::And(inside, ambiguous));
         }
 
+        if (leg.recheck_all) recheck = keep;
         bin = hn::IfThenElse(hn::RebindMask(di, recheck), hn::Set(di, Count3CloseKept::kRecheck), bin);
         const auto keep_index = hn::RebindMask(di, keep);
         hn::CompressStore(hn::Iota(di, static_cast<int64_t>(icandidate)), keep_index, di, &kept.index[nkept]);
