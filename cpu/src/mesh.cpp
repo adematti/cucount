@@ -27,6 +27,41 @@ T* mesh_malloc(size_t count) {
     return array;
 }
 
+// The particles in cell order: the cumulative counts of the particles by cell
+// into cell_start (ncells + 1 entries), and the particles themselves,
+// returned. cell_of gives each particle's cell, ncells or more for none;
+// within a cell, the particles keep the order of visit, the input order if
+// empty.
+std::vector<size_t> sort_by_cell(const size_t* cell_of, size_t nparticles, size_t ncells, size_t* cell_start,
+                                 const std::vector<size_t>& visit = {}) {
+    std::fill(cell_start, cell_start + ncells + 1, size_t(0));
+    for (size_t i = 0; i < nparticles; ++i)
+        if (cell_of[i] < ncells) ++cell_start[cell_of[i] + 1];
+    for (size_t icell = 0; icell < ncells; ++icell) cell_start[icell + 1] += cell_start[icell];
+    std::vector<size_t> fill(cell_start, cell_start + ncells), order(cell_start[ncells]);
+    const size_t nvisits = visit.empty() ? nparticles : visit.size();
+    for (size_t ivisit = 0; ivisit < nvisits; ++ivisit) {
+        const size_t i = visit.empty() ? ivisit : visit[ivisit];
+        if (cell_of[i] < ncells) order[fill[cell_of[i]]++] = i;
+    }
+    return order;
+}
+
+// The box that bounds the positions of the particles of run, in mesh.
+template <class Float>
+void set_run_box(const VectorMesh<Float>& mesh, typename VectorMesh<Float>::Run& run) {
+    run.lo[0] = run.hi[0] = mesh.x[run.begin];
+    run.lo[1] = run.hi[1] = mesh.y[run.begin];
+    run.lo[2] = run.hi[2] = mesh.z[run.begin];
+    for (size_t i = run.begin; i < run.end; ++i) {
+        const Float position[3] = {mesh.x[i], mesh.y[i], mesh.z[i]};
+        for (int axis = 0; axis < 3; ++axis) {
+            run.lo[axis] = std::min(run.lo[axis], position[axis]);
+            run.hi[axis] = std::max(run.hi[axis], position[axis]);
+        }
+    }
+}
+
 }  // namespace
 
 template <class Float>
@@ -44,25 +79,15 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
     for (long i = 0; i < static_cast<long>(nparticles); ++i)
         cell_of[i] = (weights && weights[i] == 0.) ? ncells : cell_index(mattrs, &positions[3 * i]);
 
-    std::vector<size_t> cell_start(ncells + 1, 0);
-    for (size_t i = 0; i < nparticles; ++i)
-        if (cell_of[i] < ncells) ++cell_start[cell_of[i] + 1];
-    for (size_t icell = 0; icell < ncells; ++icell) cell_start[icell + 1] += cell_start[icell];
-    const size_t total_nparticles = cell_start[ncells];
-
     // Particles by cell, then by split, then in the input order.
-    std::vector<size_t> by_split(split ? nparticles : 0), order(total_nparticles);
+    std::vector<size_t> by_split;
     if (split) {
-        std::vector<size_t> fill(nsplits + 1, 0);
-        for (size_t i = 0; i < nparticles; ++i) ++fill[split[i] + 1];
-        for (size_t k = 0; k < nsplits; ++k) fill[k + 1] += fill[k];
-        for (size_t i = 0; i < nparticles; ++i) by_split[fill[split[i]]++] = i;
+        std::vector<size_t> split_start(nsplits + 1);
+        by_split = sort_by_cell(split, nparticles, nsplits, split_start.data());
     }
-    std::vector<size_t> fill(cell_start.begin(), cell_start.end() - 1);
-    for (size_t k = 0; k < nparticles; ++k) {
-        const size_t i = split ? by_split[k] : k;
-        if (cell_of[i] < ncells) order[fill[cell_of[i]]++] = i;
-    }
+    std::vector<size_t> cell_start(ncells + 1);
+    const std::vector<size_t> order = sort_by_cell(cell_of.data(), nparticles, ncells, cell_start.data(), by_split);
+    const size_t total_nparticles = cell_start[ncells];
 
     mesh.x.resize(total_nparticles);
     mesh.y.resize(total_nparticles);
@@ -117,18 +142,9 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
             typename VectorMesh<Float>::Run run;
             run.begin = offset;
             run.split = split ? split[order[offset]] : 0;
-            run.lo[0] = run.hi[0] = mesh.x[offset];
-            run.lo[1] = run.hi[1] = mesh.y[offset];
-            run.lo[2] = run.hi[2] = mesh.z[offset];
-            for (; offset < cell_start[icell + 1]; ++offset) {
-                if (split && split[order[offset]] != run.split) break;
-                const Float position[3] = {mesh.x[offset], mesh.y[offset], mesh.z[offset]};
-                for (int axis = 0; axis < 3; ++axis) {
-                    run.lo[axis] = std::min(run.lo[axis], position[axis]);
-                    run.hi[axis] = std::max(run.hi[axis], position[axis]);
-                }
-            }
+            while (offset < cell_start[icell + 1] && !(split && split[order[offset]] != run.split)) ++offset;
             run.end = offset;
+            set_run_box(mesh, run);
             mesh.runs.push_back(run);
         }
         mesh.start[icell + 1] = mesh.runs.size();
@@ -167,7 +183,10 @@ Mesh set_mesh(const Particles& particles, const MeshAttrs& mattrs, int nthreads)
         }
         for (size_t icell = 0; icell < mesh.size; icell++) mesh.cumnparticles[icell + 1] += mesh.cumnparticles[icell];
 
-        // Each particle's place, the next one of its cell, in the order given.
+        // Each particle's place, the next one of its cell, in the order given:
+        // written in input order, unlike the list of sort_by_cell, so that the
+        // copy below reads the catalogue in order (0.5 s faster for three
+        // catalogues of 7e6 particles).
         std::vector<size_t> fill(mesh.cumnparticles, mesh.cumnparticles + mesh.size), offsets(particles.size);
         for (long iparticle = 0; iparticle < nparticles; iparticle++) {
             if (index[iparticle] != mesh.size) offsets[iparticle] = fill[index[iparticle]]++;
@@ -243,13 +262,7 @@ VectorMesh<double> vector_mesh(const Mesh& mesh, bool with_spositions, int nthre
         run.begin = mesh.cumnparticles[icell];
         run.end = mesh.cumnparticles[icell + 1];
         run.split = 0;
-        for (int axis = 0; axis < 3; axis++) run.lo[axis] = run.hi[axis] = mesh_position(mesh, run.begin)[axis];
-        for (size_t i = run.begin; i < run.end; i++) {
-            for (int axis = 0; axis < 3; axis++) {
-                run.lo[axis] = std::min(run.lo[axis], mesh_position(mesh, i)[axis]);
-                run.hi[axis] = std::max(run.hi[axis], mesh_position(mesh, i)[axis]);
-            }
-        }
+        set_run_box(soa, run);
     }
     return soa;
 }

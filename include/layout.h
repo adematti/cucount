@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,66 +17,34 @@
 #include "common.h"
 
 
-inline size_t get_count2_weight_names(
-    IndexValue index_value1,
-    IndexValue index_value2,
-    char names[][SIZE_NAME])
-{
-    int s1 = (index_value1.size_spin > 0);
-    int s2 = (index_value2.size_spin > 0);
-    size_t n = 1 + s1 + s2;
-
-    if (names == NULL) {
-        return n;
-    }
-
-    for (size_t i = 0; i < MAX_NWEIGHT; ++i) {
-        names[i][0] = '\0';
-    }
-
-    if (s1 && s2) {
-        strncpy(names[0], "weight_plus_plus", SIZE_NAME - 1);
-        strncpy(names[1], "weight_plus_cross", SIZE_NAME - 1);
-        strncpy(names[2], "weight_cross_cross", SIZE_NAME - 1);
-    }
-    else if (s1 ^ s2) {
-        strncpy(names[0], "weight_plus", SIZE_NAME - 1);
-        strncpy(names[1], "weight_cross", SIZE_NAME - 1);
-    }
-    else {
-        strncpy(names[0], "weight", SIZE_NAME - 1);
-    }
-
-    return n;
+// The named weight channels of a pair count: one without spin, (plus, cross)
+// with one spinning catalogue, (plus plus, plus cross, cross cross) with two.
+inline std::vector<std::string> get_count2_weight_names(const IndexValue& index_value1,
+                                                        const IndexValue& index_value2) {
+    const bool with_spin1 = index_value1.size_spin > 0, with_spin2 = index_value2.size_spin > 0;
+    if (with_spin1 && with_spin2) return {"weight_plus_plus", "weight_plus_cross", "weight_cross_cross"};
+    if (with_spin1 || with_spin2) return {"weight_plus", "weight_cross"};
+    return {"weight"};
 }
 
 
-struct Count2Layout {
-    size_t nweights;
+// The named, shaped result of a pair or triplet count: one array of the given
+// shape per weight channel, of size elements each.
+struct CountLayout {
     std::vector<std::string> names;
     std::vector<ssize_t> shape;
     size_t size;
 };
 
 
-inline Count2Layout get_count2_layout(
+// The layout of a pair count: its weight channels, of the split axis, if any,
+// then the bin axes.
+inline CountLayout get_count2_layout(
     const IndexValue index_value1,
     const IndexValue index_value2,
     const BinAttrs& battrs,
     const SplitAttrs& spattrs)
 {
-    char raw_names[MAX_NWEIGHT][SIZE_NAME];
-    const size_t nweights = get_count2_weight_names(
-        index_value1,
-        index_value2,
-        raw_names);
-
-    std::vector<std::string> names;
-    names.reserve(nweights);
-    for (size_t i = 0; i < nweights; ++i) {
-        names.emplace_back(raw_names[i]);
-    }
-
     std::vector<ssize_t> shape;
     if (spattrs.nsplits) {
         shape.push_back(static_cast<ssize_t>(spattrs.size));
@@ -88,11 +55,11 @@ inline Count2Layout get_count2_layout(
     }
 
     size_t size = 1;
-    for (ssize_t s : shape) {
-        size *= static_cast<size_t>(s);
+    for (ssize_t length : shape) {
+        size *= static_cast<size_t>(length);
     }
 
-    return {nweights, std::move(names), std::move(shape), size};
+    return {get_count2_weight_names(index_value1, index_value2), std::move(shape), size};
 }
 
 
@@ -139,8 +106,7 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
     Count2PoleLayout layout;
     layout.nbins = battrs.size;
     layout.split_size = spattrs.size;
-    layout.csize = get_count2_weight_names(index_value1, index_value2, NULL) *
-                   spattrs.size * battrs.size;
+    layout.csize = get_count2_weight_names(index_value1, index_value2).size() * spattrs.size * battrs.size;
 
     if (battrs.ndim > 0 && battrs.var[battrs.ndim - 1] == VAR_POLE) {
         const int ipole = static_cast<int>(battrs.ndim) - 1;
@@ -293,20 +259,12 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
 }
 
 
-// The named, shaped result: one "weight" channel, the non-pole axes of each
-// leg in order, then the flattened projection axis when there is one.
-struct Count3Layout {
-    size_t nweights;
-    std::vector<std::string> names;
-    std::vector<ssize_t> shape;
-    size_t size;
-};
-
-
-inline Count3Layout get_count3_layout(const BinAttrs& battrs12,
-                                          const BinAttrs& battrs13,
-                                          const BinAttrs& battrs23,
-                                          const std::vector<std::array<int, 3>>& ells = {}) {
+// The layout of a triplet count: one "weight" channel, the non-pole axes of
+// each leg in order, then the flattened projection axis when there is one.
+inline CountLayout get_count3_layout(const BinAttrs& battrs12,
+                                     const BinAttrs& battrs13,
+                                     const BinAttrs& battrs23,
+                                     const std::vector<std::array<int, 3>>& ells = {}) {
     const Count3PoleLayout pole_layout = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
 
     std::vector<ssize_t> shape;
@@ -319,9 +277,9 @@ inline Count3Layout get_count3_layout(const BinAttrs& battrs12,
     if (pole_layout.nprojs >= 1) shape.push_back(static_cast<ssize_t>(pole_layout.nprojs));
 
     size_t size = 1;
-    for (ssize_t s : shape) size *= static_cast<size_t>(s);
+    for (ssize_t length : shape) size *= static_cast<size_t>(length);
 
-    return {1, {"weight"}, std::move(shape), size};
+    return {{"weight"}, std::move(shape), size};
 }
 
 #endif  // _CUCOUNT_LAYOUT_

@@ -262,7 +262,7 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 |---|---|---|
 | descriptors | `common.h` — `Particles`, `Mesh`, `BinAttrs`, `MeshAttrs`, `WeightAttrs`, `SelectionAttrs`, `SplitAttrs`, `IndexValue` | both |
 | request | `args.h` — `Count2Attrs`, `Count3Attrs` | both |
-| output layout | `layout.h` — `Count2Layout`, `Count3Layout` | both bindings |
+| output layout | `layout.h` — `CountLayout` | both bindings |
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
 | pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 |

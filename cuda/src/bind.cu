@@ -104,7 +104,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     // Before the first CUDA call, so that a malformed request is refused the
     // same way on a machine without a GPU.
     validate_count2(attrs, particles[0].index_value, particles[1].index_value);
-    const Count2Layout layout = get_count2_layout(particles[0].index_value, particles[1].index_value,
+    const CountLayout layout = get_count2_layout(particles[0].index_value, particles[1].index_value,
                                                   attrs.battrs, attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         const MeshAttrs list_mattrs[2] = {attrs.mattrs, attrs.mattrs};

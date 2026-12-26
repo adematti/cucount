@@ -27,7 +27,6 @@
 // read from memory once per product.
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -87,8 +86,8 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     const auto sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const auto s2_min = hn::Set(d, leg.s2_min), s2_max = hn::Set(d, leg.s2_max);
     const auto weight1_vector = hn::Set(d, weight1);
-    const Count3Leg::Ranges& selection = leg.selection;
-    const Count3Leg::Ranges& veto = leg.veto;
+    const SelectionRanges& selection = leg.selection;
+    const SelectionRanges& veto = leg.veto;
     if (binned_in_theta) scratch.bin_weight.assign(leg.nbins, 0.);
     size_t npairs = 0;
     for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), [&](size_t icell) {
@@ -104,10 +103,9 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     dy = hn::LoadN(d, &mesh.y[j], n) - y1;
                     dz = hn::LoadN(d, &mesh.z[j], n) - z1;
                     if (mattrs.periodic) {
-                        // The nearest image.
-                        dx = dx - hn::Set(d, boxsize[0]) * hn::Round(dx / hn::Set(d, boxsize[0]));
-                        dy = dy - hn::Set(d, boxsize[1]) * hn::Round(dy / hn::Set(d, boxsize[1]));
-                        dz = dz - hn::Set(d, boxsize[2]) * hn::Round(dz / hn::Set(d, boxsize[2]));
+                        dx = NearestImage(d, dx, boxsize[0]);
+                        dy = NearestImage(d, dy, boxsize[1]);
+                        dz = NearestImage(d, dz, boxsize[2]);
                     }
                     s2 = dx * dx + dy * dy + dz * dz;
                     if (!binned_in_theta) keep = hn::And(keep, hn::And(hn::Ge(s2, s2_min), hn::Le(s2, s2_max)));
@@ -117,13 +115,13 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                 if (selection.with_s)
                     keep = hn::And(keep, hn::And(hn::Ge(s2, hn::Set(d, selection.s2_min)), hn::Le(s2, hn::Set(d, selection.s2_max))));
                 if (selection.with_theta)
-                    keep = hn::And(keep, hn::And(hn::Ge(costheta, hn::Set(d, selection.cos_min)), hn::Le(costheta, hn::Set(d, selection.cos_max))));
+                    keep = hn::And(keep, hn::And(hn::Ge(costheta, hn::Set(d, selection.costheta_min)), hn::Le(costheta, hn::Set(d, selection.costheta_max))));
                 if (veto.active) {
                     auto vetoed = keep;
                     if (veto.with_s)
                         vetoed = hn::And(vetoed, hn::And(hn::Ge(s2, hn::Set(d, veto.s2_min)), hn::Le(s2, hn::Set(d, veto.s2_max))));
                     if (veto.with_theta)
-                        vetoed = hn::And(vetoed, hn::And(hn::Ge(costheta, hn::Set(d, veto.cos_min)), hn::Le(costheta, hn::Set(d, veto.cos_max))));
+                        vetoed = hn::And(vetoed, hn::And(hn::Ge(costheta, hn::Set(d, veto.costheta_min)), hn::Le(costheta, hn::Set(d, veto.costheta_max))));
                     keep = hn::AndNot(vetoed, keep);
                 }
                 if (hn::AllFalse(d, keep)) continue;
@@ -135,7 +133,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     keep = alive;
                     if (hn::AllFalse(d, keep)) continue;
                     const auto ibin = hn::IfThenElse(hn::RebindMask(di, sure), hn::ConvertTo(di, hn::IfThenElseZero(sure, flat)),
-                                                     hn::Set(di, Count3Scratch::kRecheck));
+                                                     hn::Set(di, kRecheckBin));
                     // CompressStore may write a whole vector.
                     HWY_ALIGN int64_t lane_bin[HWY_MAX_BYTES / sizeof(int64_t)];
                     HWY_ALIGN double lane_weight[HWY_MAX_BYTES / sizeof(double)], lane_costheta[HWY_MAX_BYTES / sizeof(double)];
@@ -144,7 +142,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     hn::CompressStore(costheta, keep, d, lane_costheta);
                     for (size_t ikept = 0; ikept < nkept; ikept++) {
                         int64_t bin = lane_bin[ikept];
-                        if (bin == Count3Scratch::kRecheck) {
+                        if (bin == kRecheckBin) {
                             const double theta = std::acos(pairmath::clamp_unit(lane_costheta[ikept])) / DTORAD;
                             bin = pairmath::get_sep_bin_index(theta, leg.edges, static_cast<int>(leg.nbins), leg.bin, true);
                         }
@@ -567,25 +565,11 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
         leg.with_s = true;
         cull_s2 = smax * smax;
     }
-    // The ranges of the selection and the veto, with is_selected_pair's
-    // squares, intersected variable by variable.
-    for (const auto* attrs : {&sattrs, &veto}) {
-        Count3Leg::Ranges& ranges = (attrs == &sattrs) ? leg.selection : leg.veto;
-        ranges.active = (attrs->ndim > 0);
-        for (size_t idim = 0; idim < attrs->ndim; idim++) {
-            if (attrs->var[idim] == VAR_S) {
-                ranges.with_s = true;
-                ranges.s2_min = std::max(ranges.s2_min, attrs->smin[idim] * attrs->smin[idim]);
-                ranges.s2_max = std::min(ranges.s2_max, attrs->smax[idim] * attrs->smax[idim]);
-            }
-            else if (attrs->var[idim] == VAR_THETA) {
-                ranges.with_theta = true;
-                ranges.cos_min = std::max(ranges.cos_min, static_cast<double>(attrs->smin[idim]));
-                ranges.cos_max = std::min(ranges.cos_max, static_cast<double>(attrs->smax[idim]));
-            }
-        }
-        leg.with_s |= ranges.with_s;
-        leg.with_theta |= ranges.with_theta;
+    leg.selection = get_selection_ranges(sattrs);
+    leg.veto = get_selection_ranges(veto);
+    for (const SelectionRanges* ranges : {&leg.selection, &leg.veto}) {
+        leg.with_s |= ranges->with_s;
+        leg.with_theta |= ranges->with_theta;
     }
     leg.with_theta |= (leg.var == VAR_THETA);
     if (leg.selection.with_s) cull_s2 = std::min(cull_s2, leg.selection.s2_max);
@@ -610,8 +594,7 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
 }  // namespace
 
 void count3(const Count3Args& args) {
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
+    CountTimer timer;
 
     // Catalogues 2 and 3 the same particles (attrs.symmetric) on the same mesh:
     // one mesh serves both legs.
@@ -622,7 +605,7 @@ void count3(const Count3Args& args) {
     mesh2 = set_mesh(args.particles2, args.attrs.mattrs2, args.nthreads);
     if (!same_mesh23) mesh3 = set_mesh(args.particles3, args.attrs.mattrs3, args.nthreads);
 
-    const auto t1 = Clock::now();
+    timer.meshed();
 
     BinAttrs battrs23{};
     const Count3PoleLayout layout =
@@ -705,11 +688,7 @@ void count3(const Count3Args& args) {
         count3_contract(batch, layout, plan, products.data(), args.out);
     }
 
-    if (args.timings) {
-        using Sec = std::chrono::duration<double>;
-        args.timings[0] = Sec(t1 - t0).count();
-        args.timings[1] = Sec(Clock::now() - t1).count();
-    }
+    timer.write(args.timings);
 }
 
 }  // namespace cpu

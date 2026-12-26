@@ -36,9 +36,9 @@ ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positio
         args.attrs = request.attrs;
         args.nthreads = request.nthreads;
         args.out = counts->typed_data();
-        const Count2Layout layout = get_count2_layout(request.index_value[0], request.index_value[1],
+        const CountLayout layout = get_count2_layout(request.index_value[0], request.index_value[1],
                                                       request.attrs.battrs, request.attrs.spattrs);
-        std::fill_n(args.out, layout.nweights * layout.size, 0.);
+        std::fill_n(args.out, layout.names.size() * layout.size, 0.);
         Count2Tuning tuning;
         tuning.symmetric = request.symmetric;
         if (layout.size) count2(args, tuning);
@@ -65,9 +65,9 @@ ffi::Error count3_handler(F64Buffer positions1, F64Buffer values1, F64Buffer pos
         args.nthreads = request.nthreads;
         args.close_pair = request.close_pair;
         args.out = counts->typed_data();
-        const Count3Layout layout = get_count3_layout(request.attrs.battrs12, request.attrs.battrs13,
+        const CountLayout layout = get_count3_layout(request.attrs.battrs12, request.attrs.battrs13,
                                                       request.attrs.battrs23, request.attrs.ells);
-        std::fill_n(args.out, layout.nweights * layout.size, 0.);
+        std::fill_n(args.out, layout.names.size() * layout.size, 0.);
         if (layout.size) Run(args);
         return ffi::Error::Success();
     });

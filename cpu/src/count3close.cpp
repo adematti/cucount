@@ -19,7 +19,6 @@
 // The rest, in the HWY_ONCE part, is compiled once.
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -38,6 +37,8 @@
 #include "hwy/foreach_target.h"  // must precede highway.h
 
 #include "hwy/highway.h"
+// NearestImage; per target, like this file.
+#include "count2-inl.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace cucount {
@@ -105,9 +106,7 @@ size_t Count3CloseThirdLegs(const Count3CloseThirdLeg& leg, const double* positi
     const auto sx0 = hn::Set(d, sposition[0]), sy0 = hn::Set(d, sposition[1]), sz0 = hn::Set(d, sposition[2]);
     const auto one = hn::Set(d, 1.);
     const bool binned_in_s = (leg.binning == Count3CloseThirdLeg::kLinear || leg.binning == Count3CloseThirdLeg::kTable);
-    bool with_s2 = binned_in_s;
-    for (const auto& range : leg.selection) with_s2 = with_s2 || !range.theta;
-    for (const auto& range : leg.veto) with_s2 = with_s2 || !range.theta;
+    const bool with_s2 = binned_in_s || leg.selection.with_s || leg.veto.with_s;
 
     size_t nkept = 0;
     for (size_t icandidate = 0; icandidate < ncandidates; icandidate += lanes) {
@@ -122,23 +121,24 @@ size_t Count3CloseThirdLegs(const Count3CloseThirdLeg& leg, const double* positi
             auto dy = hn::Sub(hn::LoadN(d, ends[1] + icandidate, n), y0);
             auto dz = hn::Sub(hn::LoadN(d, ends[2] + icandidate, n), z0);
             if (leg.periodic) {
-                // The nearest image.
-                dx = hn::Sub(dx, hn::Mul(hn::Set(d, leg.boxsize[0]), hn::Round(hn::Div(dx, hn::Set(d, leg.boxsize[0])))));
-                dy = hn::Sub(dy, hn::Mul(hn::Set(d, leg.boxsize[1]), hn::Round(hn::Div(dy, hn::Set(d, leg.boxsize[1])))));
-                dz = hn::Sub(dz, hn::Mul(hn::Set(d, leg.boxsize[2]), hn::Round(hn::Div(dz, hn::Set(d, leg.boxsize[2])))));
+                dx = NearestImage(d, dx, leg.boxsize[0]);
+                dy = NearestImage(d, dy, leg.boxsize[1]);
+                dz = NearestImage(d, dz, leg.boxsize[2]);
             }
             s2 = hn::MulAdd(dz, dz, hn::MulAdd(dy, dy, hn::Mul(dx, dx)));
         }
-        for (const auto& range : leg.selection) {
-            const auto value = range.theta ? costheta_raw : s2;
-            keep = hn::And(keep, hn::And(hn::Ge(value, hn::Set(d, range.min)), hn::Le(value, hn::Set(d, range.max))));
-        }
-        if (!leg.veto.empty()) {
-            auto vetoed = hn::FirstN(d, lanes);
-            for (const auto& range : leg.veto) {
-                const auto value = range.theta ? costheta_raw : s2;
-                vetoed = hn::And(vetoed, hn::And(hn::Ge(value, hn::Set(d, range.min)), hn::Le(value, hn::Set(d, range.max))));
-            }
+        const SelectionRanges& selection = leg.selection;
+        const SelectionRanges& veto = leg.veto;
+        if (selection.with_s)
+            keep = hn::And(keep, hn::And(hn::Ge(s2, hn::Set(d, selection.s2_min)), hn::Le(s2, hn::Set(d, selection.s2_max))));
+        if (selection.with_theta)
+            keep = hn::And(keep, hn::And(hn::Ge(costheta_raw, hn::Set(d, selection.costheta_min)), hn::Le(costheta_raw, hn::Set(d, selection.costheta_max))));
+        if (veto.active) {
+            auto vetoed = keep;
+            if (veto.with_s)
+                vetoed = hn::And(vetoed, hn::And(hn::Ge(s2, hn::Set(d, veto.s2_min)), hn::Le(s2, hn::Set(d, veto.s2_max))));
+            if (veto.with_theta)
+                vetoed = hn::And(vetoed, hn::And(hn::Ge(costheta_raw, hn::Set(d, veto.costheta_min)), hn::Le(costheta_raw, hn::Set(d, veto.costheta_max))));
             keep = hn::AndNot(vetoed, keep);
         }
         if (hn::AllFalse(d, keep)) continue;
@@ -189,7 +189,7 @@ size_t Count3CloseThirdLegs(const Count3CloseThirdLeg& leg, const double* positi
         }
 
         if (leg.recheck_all) recheck = keep;
-        bin = hn::IfThenElse(hn::RebindMask(di, recheck), hn::Set(di, Count3CloseKept::kRecheck), bin);
+        bin = hn::IfThenElse(hn::RebindMask(di, recheck), hn::Set(di, kRecheckBin), bin);
         const auto keep_index = hn::RebindMask(di, keep);
         hn::CompressStore(hn::Iota(di, static_cast<int64_t>(icandidate)), keep_index, di, &kept.index[nkept]);
         hn::CompressStore(bin, keep_index, di, &kept.bin[nkept]);
@@ -266,16 +266,29 @@ struct CosThetaBins {
     }
 };
 
+// The most cells of the tables that bin a separation in constant time.
+constexpr size_t kMaxTableCells = 1 << 16;
+
+// The width of the narrowest nonempty bin of nbins bins along increasing
+// edges, or their range if every bin is empty.
+inline double get_narrowest_bin_width(const double* edges, int64_t nbins) {
+    double min_width = edges[nbins] - edges[0];
+    for (int64_t ibin = 0; ibin < nbins; ibin++) {
+        const double width = edges[ibin + 1] - edges[ibin];
+        if (width > 0.) min_width = std::min(min_width, width);
+    }
+    return min_width;
+}
+
 // The bin of a separation (s, or theta in degrees) along a binned axis, as
 // get_sep_bin_index gives it, in constant time for edges of any spacing
 // (BIN_CUSTOM), which get_sep_bin_index bisects, mispredicting most of its
 // branches when the separations are spread over the bins: a uniform grid over
-// the edges' range, its cells no wider than the narrowest bin (kMaxCells at
-// most), holds the bin of each cell's lower end, from which the edges settle
+// the edges' range, its cells no wider than the narrowest bin (kMaxTableCells
+// at most), holds the bin of each cell's lower end, from which the edges settle
 // the bin in a step or two. Linear and logarithmic edges keep
 // get_sep_bin_index's formula, which may round apart from the edges.
 struct SeparationBins {
-    static constexpr size_t kMaxCells = 1 << 16;
     const double* edges = nullptr;
     int nbins = 0;
     BIN_TYPE bin_type = BIN_LIN;
@@ -289,12 +302,8 @@ struct SeparationBins {
         bin_type = battrs.bin[0];
         const double range = (nbins > 0) ? edges[nbins] - edges[0] : 0.;
         if (bin_type != BIN_CUSTOM || !(range > 0.)) return;
-        double min_width = range;
-        for (int ibin = 0; ibin < nbins; ibin++) {
-            const double width = edges[ibin + 1] - edges[ibin];
-            if (width > 0.) min_width = std::min(min_width, width);
-        }
-        const size_t ncells = static_cast<size_t>(std::min(std::ceil(range / min_width), static_cast<double>(kMaxCells)));
+        const size_t ncells = static_cast<size_t>(std::min(std::ceil(range / get_narrowest_bin_width(edges, nbins)),
+                                                           static_cast<double>(kMaxTableCells)));
         inv_cell = static_cast<double>(ncells) / range;
         cell_bins.resize(ncells);
         for (size_t icell = 0; icell < ncells; icell++) {
@@ -457,8 +466,6 @@ struct LegList {
     const double* leg_pbar(size_t ileg) const { return pbar.data() + ileg * npbar; }
 };
 
-constexpr size_t kMaxTableCells = 1 << 16;
-
 // Fills the base and threshold of table (ncells cells, which cell_of gives)
 // for the inner edges of nbins bins: the bins increase with the cells, or
 // decrease if reversed. The cells are monotonic in the value, so that the
@@ -486,12 +493,8 @@ void fill_edge_table(Count3CloseEdgeTable& table, size_t ncells, const double* e
 Count3CloseEdgeTable make_separation_table(const double* edges, int64_t nbins) {
     Count3CloseEdgeTable table;
     const double range = edges[nbins] - edges[0];
-    double min_width = range;
-    for (int64_t ibin = 0; ibin < nbins; ibin++) {
-        const double width = edges[ibin + 1] - edges[ibin];
-        if (width > 0.) min_width = std::min(min_width, width);
-    }
-    const size_t ncells = static_cast<size_t>(std::min(std::ceil(2. * range / min_width), static_cast<double>(kMaxTableCells - 1))) + 1;
+    const size_t ncells = static_cast<size_t>(std::min(std::ceil(2. * range / get_narrowest_bin_width(edges, nbins)),
+                                                       static_cast<double>(kMaxTableCells - 1))) + 1;
     table.origin = edges[0];
     table.inv_cell = static_cast<double>(ncells - 1) / range;
     table.base.resize(ncells);
@@ -557,8 +560,7 @@ Count3CloseEdgeTable make_cosine_table(const double* cos_edges, int64_t nbins, b
 }  // namespace
 
 void count3close(const Count3Args& args) {
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
+    CountTimer timer;
 
     Mesh mesh1{}, mesh2{}, mesh3{};
     const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
@@ -566,7 +568,7 @@ void count3close(const Count3Args& args) {
     mesh2 = set_mesh(args.particles2, args.attrs.mattrs2, args.nthreads);
     mesh3 = set_mesh(args.particles3, args.attrs.mattrs3, args.nthreads);
 
-    const auto t1 = Clock::now();
+    timer.meshed();
 
     const Count3PoleLayout layout =
         make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23, args.attrs.ells);
@@ -631,14 +633,9 @@ void count3close(const Count3Args& args) {
     // walk fixes them too (pole_leg), with their Pbar_ell^m; a triplet then
     // only combines them through the azimuthal angle between them, with the
     // operations of add_triplet in cuda/src/count3close.cu, in its order.
-    // Where each ell's Pbar start in a leg's array (-1 for an ell the leg does
-    // not have), and how many Pbar a leg has.
     int ell_offsets1[MMAX_SIZE], ell_offsets2[MMAX_SIZE];
-    std::fill(ell_offsets1, ell_offsets1 + MMAX_SIZE, -1);
-    std::fill(ell_offsets2, ell_offsets2 + MMAX_SIZE, -1);
-    size_t npbar1 = 0, npbar2 = 0;
-    for (size_t iell = 0; iell < layout.nells1; iell++) { ell_offsets1[layout.ells1[iell]] = static_cast<int>(npbar1); npbar1 += layout.ells1[iell] + 1; }
-    for (size_t iell = 0; iell < layout.nells2; iell++) { ell_offsets2[layout.ells2[iell]] = static_cast<int>(npbar2); npbar2 += layout.ells2[iell] + 1; }
+    const size_t npbar1 = set_count3_ell_offsets(layout.ells1, layout.nells1, ell_offsets1);
+    const size_t npbar2 = set_count3_ell_offsets(layout.ells2, layout.nells2, ell_offsets2);
     // The highest azimuthal order that couples the two legs: no Pbar of a higher order is ever read.
     const int global_mmax = std::min(layout.ellmax1, layout.ellmax2);
     // The (ell1, ell2, m) terms with an output, in the order of the loops of add_triplet in cuda/src/count3close.cu (m, then
@@ -736,15 +733,8 @@ void count3close(const Count3Args& args) {
         const BinAttrs& battrs = third_is_23 ? attrs.battrs23 : attrs.battrs13;
         const bool binned = third_is_23 ? has_third : true;
         const int angular_idim = third_is_23 ? 2 : 1;
-        for (const auto* sattrs : {&selection, &veto}) {
-            auto& ranges = (sattrs == &selection) ? third.selection : third.veto;
-            for (size_t idim = 0; idim < sattrs->ndim; idim++) {
-                if (sattrs->var[idim] == VAR_THETA) ranges.push_back({true, sattrs->smin[idim], sattrs->smax[idim]});
-                else if (sattrs->var[idim] == VAR_S) ranges.push_back({false, sattrs->smin[idim] * sattrs->smin[idim], sattrs->smax[idim] * sattrs->smax[idim]});
-                // is_selected_pair ignores the other variables: a veto on them alone vetoes every pair.
-                else if (sattrs == &veto) ranges.push_back({true, -INFINITY, INFINITY});
-            }
-        }
+        third.selection = get_selection_ranges(selection);
+        third.veto = get_selection_ranges(veto);
         if (binned) {
             const VAR_TYPE var = battrs.var[0];
             const SeparationBins& separation_bins = third_is_23 ? separation_bins23 : separation_bins13;
@@ -786,11 +776,17 @@ void count3close(const Count3Args& args) {
             if (binned) {
                 const VAR_TYPE var = battrs.var[0];
                 const double edge_min = battrs.array[0][0], edge_max = battrs.array[0][battrs.shape[0]];
-                if (var == VAR_S || var == VAR_POLE)
-                    third.selection.push_back({false, edge_min * edge_min * (1. - 1e-12), edge_max * edge_max * (1. + 1e-12)});
-                else if (var == VAR_THETA)
-                    third.selection.push_back({true, (edge_max < 180.) ? std::cos(edge_max * DTORAD) - 1e-12 : -INFINITY,
-                                               (edge_min > 0.) ? std::cos(edge_min * DTORAD) + 1e-12 : INFINITY});
+                SelectionRanges& ranges = third.selection;
+                if (var == VAR_S || var == VAR_POLE) {
+                    ranges.with_s = true;
+                    ranges.s2_min = std::max(ranges.s2_min, edge_min * edge_min * (1. - 1e-12));
+                    ranges.s2_max = std::min(ranges.s2_max, edge_max * edge_max * (1. + 1e-12));
+                }
+                else if (var == VAR_THETA) {
+                    ranges.with_theta = true;
+                    ranges.costheta_min = std::max(ranges.costheta_min, (edge_max < 180.) ? std::cos(edge_max * DTORAD) - 1e-12 : -INFINITY);
+                    ranges.costheta_max = std::min(ranges.costheta_max, (edge_min > 0.) ? std::cos(edge_min * DTORAD) + 1e-12 : INFINITY);
+                }
             }
         }
         third.periodic = attrs.mattrs3.periodic;
@@ -895,7 +891,7 @@ void count3close(const Count3Args& args) {
                     // registers).
                     Leg third_leg;
                     const double* third_pbar = unit_pbar;
-                    const bool recheck = (kept.bin[ikept] == Count3CloseKept::kRecheck);
+                    const bool recheck = (kept.bin[ikept] == kRecheckBin);
                     if (recheck) {
                         Leg rechecked_leg;
                         if (!scalar_third_leg(iclose, iwide, rechecked_leg)) continue;
@@ -1052,11 +1048,7 @@ void count3close(const Count3Args& args) {
         for (size_t b = 0; b < csize; b++) args.out[b] += local[b];
     }
 
-    if (args.timings) {
-        using Sec = std::chrono::duration<double>;
-        args.timings[0] = Sec(t1 - t0).count();
-        args.timings[1] = Sec(Clock::now() - t1).count();
-    }
+    timer.write(args.timings);
 }
 
 }  // namespace cpu

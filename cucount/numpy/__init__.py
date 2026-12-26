@@ -737,20 +737,6 @@ def _mesh_reach(sattrs=None, battrs=None):
     return mesh_type, mesh_smax
 
 
-def _check_meshsize(meshsize):
-    """Raise unless every axis has at least one cell.
-
-    Only a caller-supplied meshsize can be short: both derived branches clamp
-    what they compute. A mesh of no cells is refused rather than repaired, so
-    the two backends meet it the same way -- neither kernel carries a
-    resolution heuristic to fall back on, and the cell size divides by it.
-    Checked before pixel_resolution and cellsize, which would divide by zero
-    first and warn.
-    """
-    if np.any(np.asarray(meshsize) < 1):
-        raise ValueError(f'meshsize must be at least 1 on every axis, got {list(meshsize)}')
-
-
 def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, mesh_cls, backend=None):
     """
     Return the meshes of the three catalogues of a close-triplet count, building those not given.
@@ -890,31 +876,6 @@ class MeshAttrs(object):
         # walks on one thread -- correct counts, ~nthreads x (cells) slower: 37 h instead of seconds at 4e6.
         nparticles = sum(p.shape[0] for p in positions) // len(positions) if len(positions) else None
 
-        def _get_extent(*positions):
-            """Return minimum physical extent (min, max) corresponding to input positions."""
-            if not positions:
-                raise ValueError('positions must be provided if boxsize and boxcenter are not specified, or check is True')
-            nonempty_positions = [pos for pos in positions if pos.size]
-            if not nonempty_positions:
-                raise ValueError('<= 1 particles found; cannot infer boxsize')
-            axis = tuple(range(len(nonempty_positions[0].shape[:-1])))
-
-            def cartesian_to_sphere(pos, np=self._np):
-                """Convert cartesian to spherical coordinates (r, theta, phi)."""
-                r = np.sqrt((pos**2).sum(axis=-1, keepdims=True))
-                pos = pos / r
-                cth = np.clip(pos[..., 2], -1.0, 1.0)  # polar angle
-                phi = np.arctan2(pos[..., 1], pos[..., 0]) % (2. * np.pi)  # azimuthal angle
-                return np.column_stack((cth, phi))
-
-            if mesh_type == 'angular':
-                # angular: compute extent in theta, phi
-                nonempty_positions = [cartesian_to_sphere(pos) for pos in nonempty_positions]
-
-            pos_min = np.array([self._np.min(p, axis=axis) for p in nonempty_positions]).min(axis=0)
-            pos_max = np.array([self._np.max(p, axis=axis) for p in nonempty_positions]).max(axis=0)
-            return pos_min, pos_max
-
         mesh_type, mesh_smax = _mesh_reach(sattrs, battrs)
         assert mesh_type is not None, 'cannot determine mesh type from sattrs or battrs; provide at least one'
         ndim = {'angular': 2, 'cartesian': 3}[mesh_type]
@@ -925,11 +886,24 @@ class MeshAttrs(object):
             boxcenter = 0.
 
         elif boxsize is None or boxcenter is None:
-            extent = _get_extent(*positions)
+            # The extent of the positions, in (cos(theta), phi) for an angular mesh
+            if not positions:
+                raise ValueError('positions must be provided if boxsize and boxcenter are not specified')
+            nonempty_positions = [pos for pos in positions if pos.size]
+            if not nonempty_positions:
+                raise ValueError('<= 1 particles found; cannot infer boxsize')
+            axis = tuple(range(len(nonempty_positions[0].shape[:-1])))
+            if mesh_type == 'angular':
+                xp = self._np
+                nonempty_positions = [pos / xp.sqrt((pos**2).sum(axis=-1, keepdims=True)) for pos in nonempty_positions]
+                nonempty_positions = [xp.column_stack((xp.clip(pos[..., 2], -1., 1.), xp.arctan2(pos[..., 1], pos[..., 0]) % (2. * np.pi)))
+                                      for pos in nonempty_positions]
+            extent_min = np.array([self._np.min(pos, axis=axis) for pos in nonempty_positions]).min(axis=0)
+            extent_max = np.array([self._np.max(pos, axis=axis) for pos in nonempty_positions]).max(axis=0)
             if boxsize is None:
-                boxsize = 1.00001 * (extent[1] - extent[0])
+                boxsize = 1.00001 * (extent_max - extent_min)
             if boxcenter is None:
-                boxcenter = 0.5 * (extent[1] + extent[0])
+                boxcenter = 0.5 * (extent_max + extent_min)
 
         boxsize = np.asarray(boxsize, dtype=np.float64) * np.ones(ndim, dtype=np.float64)
         boxcenter = np.asarray(boxcenter, dtype=np.float64) * np.ones(ndim, dtype=np.float64)
@@ -959,22 +933,16 @@ class MeshAttrs(object):
         cells_per_smax = {'cartesian': {'cuda': 6., 'cpu': 4. if nparticles is not None else 2.},
                           'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][mesh_backend]
 
-        # Now set up resolution meshsize
-        if mesh_type == 'angular':
-            if meshsize is None:
+        # The default meshsize, from the cells per smax, capped by the number of particles
+        if meshsize is None:
+            if mesh_type == 'angular':
                 theta_max = np.arccos(mesh_smax)
                 nside1 = cells_per_smax * (np.pi / theta_max)
                 fsky = boxsize.prod() / (4 * np.pi)
                 nside2 = np.minimum(self._np.sqrt(0.25 * nparticles / fsky), 2048) if nparticles is not None else 2048
                 meshsize = np.maximum(np.minimum(nside1, nside2) * refine, 1).astype(int)
                 meshsize = [meshsize, 2 * meshsize]
-            meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
-            _check_meshsize(meshsize)
-            pixel_resolution = np.degrees(np.sqrt(4 * np.pi / meshsize.prod()))
-            logger.debug("Mesh size is %d = %d x %d.", meshsize.prod(), meshsize[0], meshsize[1])
-            logger.debug("Pixel resolution is %.4lf deg.", pixel_resolution)
-        elif mesh_type == 'cartesian':
-            if meshsize is None:
+            else:
                 if nparticles is not None and mesh_backend == 'cpu':
                     # About 5 particles per cell on average, or more
                     max_cells_per_smax = (0.2 * nparticles / np.maximum(boxsize / mesh_smax, 1. / cells_per_smax).prod())**(1. / 3.)
@@ -984,8 +952,16 @@ class MeshAttrs(object):
                 if nparticles is not None and mesh_backend == 'cuda':
                     nside = np.minimum(nside, (0.5 * nparticles)**(1. / 3.))
                 meshsize = np.maximum(nside * refine, 1).astype(int)
-            meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
-            _check_meshsize(meshsize)
+        meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
+        # Only a meshsize given by the caller can have an axis without cells, as the default is at least 1 on each.
+        # It is refused rather than repaired, so that both backends meet it the same way, and before the cell size divides by it.
+        if np.any(meshsize < 1):
+            raise ValueError(f'meshsize must be at least 1 on every axis, got {meshsize.tolist()}')
+        if mesh_type == 'angular':
+            pixel_resolution = np.degrees(np.sqrt(4 * np.pi / meshsize.prod()))
+            logger.debug("Mesh size is %d = %d x %d.", meshsize.prod(), meshsize[0], meshsize[1])
+            logger.debug("Pixel resolution is %.4lf deg.", pixel_resolution)
+        else:
             cellsize = boxsize / meshsize
             logger.debug("Mesh size is %d = %d x %d x %d.", meshsize.prod(), meshsize[0], meshsize[1], meshsize[2])
             logger.debug("Cell size is (%.4lf, %.4lf, %.4lf).", cellsize[0], cellsize[1], cellsize[2])

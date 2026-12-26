@@ -59,7 +59,7 @@ __global__ void count3_count_primaries_kernel(Mesh mesh1, unsigned int *chunk_co
 {
     const size_t i1 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int selected = (i1 < mesh1.total_nparticles)
-        && (cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value) != (FLOAT)0.);
+        && (cucount::pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value) != (FLOAT)0.);
     const int count = __syncthreads_count(selected);
     if (threadIdx.x == 0) chunk_counts[blockIdx.x] = (unsigned int)count;
 }
@@ -70,7 +70,7 @@ __global__ void count3_list_primaries_kernel(Mesh mesh1, const unsigned int *chu
     __shared__ unsigned int warp_counts[COUNT3_SELECT_THREADS / 32];
     const size_t i1 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const bool selected = (i1 < mesh1.total_nparticles)
-        && (cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value) != (FLOAT)0.);
+        && (cucount::pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value) != (FLOAT)0.);
     const unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned int ballot = __ballot_sync(0xffffffff, selected);
     if (lane == 0) warp_counts[warp] = __popc(ballot);
@@ -102,163 +102,20 @@ struct Count3Legs {
 };
 
 
-// Exclusive scan of one value per thread of the block (blockDim.x a multiple
-// of 32, at most 1024), and the total; warp_sums holds 33 values.
-__device__ inline unsigned long long block_exclusive_scan(unsigned long long value, unsigned long long *warp_sums, unsigned long long *total)
-{
-    const unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nwarps = blockDim.x / 32;
-    unsigned long long inclusive = value;
-    for (unsigned int delta = 1; delta < 32; delta *= 2) {
-        const unsigned long long other = __shfl_up_sync(0xffffffff, inclusive, delta);
-        if (lane >= delta) inclusive += other;
-    }
-    if (lane == 31) warp_sums[warp] = inclusive;
-    __syncthreads();
-    if (warp == 0) {
-        const unsigned long long warp_sum = (lane < nwarps) ? warp_sums[lane] : 0ull;
-        unsigned long long warp_inclusive = warp_sum;
-        for (unsigned int delta = 1; delta < 32; delta *= 2) {
-            const unsigned long long other = __shfl_up_sync(0xffffffff, warp_inclusive, delta);
-            if (lane >= delta) warp_inclusive += other;
-        }
-        if (lane < nwarps) warp_sums[lane] = warp_inclusive - warp_sum;
-        if (lane == 31) warp_sums[32] = warp_inclusive;
-    }
-    __syncthreads();
-    const unsigned long long result = warp_sums[warp] + inclusive - value;
-    *total = warp_sums[32];
-    __syncthreads();
-    return result;
-}
-
-
-// Adds one secondary of leg to a primary's histogram row: its weight, times
-// weight1, in its separation bin, or with multipoles its projections onto the
-// harmonics of the primary's local frame, order by order, in the columns of
-// count3_batch.h of leg ileg (0 for (1, 2), 1 for (1, 3); a literal, so that
-// the columns are constants).
-__device__ inline void add_pair_weight(
-    const Count3Leg &leg,
-    int ileg,
-    FLOAT *position1,
-    FLOAT *sposition1,
-    FLOAT *position2,
-    FLOAT *sposition2,
-    const FLOAT *value2,
-    const FLOAT local_frame[3][NDIM],
-    FLOAT weight1,
-    FLOAT *row)
-{
-    const BinAttrs &battrs = leg.battrs;
-    const MeshAttrs &mattrs = leg.mattrs;
-    if (battrs.ndim == 0) return;
-
-    FLOAT diff[NDIM];
-    FLOAT r = (FLOAT)0.;
-    FLOAT value;
-
-    const VAR_TYPE var = battrs.var[0];
-
-    if (var == VAR_S || var == VAR_POLE) {
-        difference(diff, position2, position1, mattrs);
-        const FLOAT r2 = dot3(diff, diff);
-        // Most candidates of the cells within reach are out of the bins: those
-        // that no rounding can bring into them are left before the square root.
-        const FLOAT smin = battrs.array[0][0], smax = battrs.array[0][battrs.shape[0]];
-        if (r2 > smax * smax * (FLOAT)(1. + 1e-12) || r2 < smin * smin * (FLOAT)(1. - 1e-12)) return;
-        r = sqrt(r2);
-        value = r;
-    }
-    else if (var == VAR_THETA) {
-        value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
-    }
-    else {
-        return;
-    }
-
-    const int ibin = cucount::pairmath::get_sep_bin_index(value, battrs.array[0], (int)battrs.shape[0], battrs.bin[0], true);
-    if (ibin < 0) return;
-
-    FLOAT weight = cucount::pairmath::get_particle_weight(value2, leg.mesh.index_value);
-    if (weight == (FLOAT)0.) return;
-    weight *= weight1;
-
-    if (device_layout.nprojs == 0) {
-        atomicAdd(&row[ibin], weight);
-        return;
-    }
-
-    FLOAT rhat[NDIM];
-    #pragma unroll
-    for (int icoord = 0; icoord < NDIM; icoord++) {
-        rhat[icoord] = (r == (FLOAT)0.) ? local_frame[0][icoord] : diff[icoord] / r;
-    }
-
-    FLOAT mu = (FLOAT)0., x = (FLOAT)0., y = (FLOAT)0.;
-    #pragma unroll
-    for (int icoord = 0; icoord < NDIM; icoord++) {
-        mu += rhat[icoord] * local_frame[0][icoord];
-        x += rhat[icoord] * local_frame[1][icoord];
-        y += rhat[icoord] * local_frame[2][icoord];
-    }
-    mu = clamp_unit(mu);
-
-    const FLOAT rho = sqrt(MAX((FLOAT)0., x * x + y * y));
-    FLOAT cphi = (FLOAT)1., sphi = (FLOAT)0.;
-    if (rho > (FLOAT)1e-12) {
-        cphi = x / rho;
-        sphi = y / rho;
-    }
-
-    // Order by order, Pbar_ell^m(mu) by its recursion in ell and cos(m phi),
-    // sin(m phi) by angle addition: unrolled, every index is a constant and
-    // nothing leaves the registers (arrays indexed at run time would).
-    const int ellmax = ileg ? device_layout.ellmax2 : device_layout.ellmax1;
-    const int mmax = device_batch.norders - 1;
-    const FLOAT sin_theta = sqrt(MAX((FLOAT)0., (FLOAT)1. - mu * mu));
-    FLOAT cos_m = (FLOAT)1., sin_m = (FLOAT)0., pbar_mm = (FLOAT)1.;
-    #pragma unroll
-    for (int m = 0; m < MMAX_SIZE; m++) {
-        if (m > mmax) break;
-        if (m > 0) {
-            const FLOAT cos_next = cos_m * cphi - sin_m * sphi;
-            sin_m = sin_m * cphi + cos_m * sphi;
-            cos_m = cos_next;
-            pbar_mm *= device_pbar.diagonal[m] * sin_theta;
-        }
-        FLOAT *bin_row = row + (size_t)ibin * device_batch.bin_stride[ileg][m];
-        FLOAT pbar_previous = (FLOAT)0., pbar = pbar_mm;
-        #pragma unroll
-        for (int ell = m; ell < MMAX_SIZE; ell++) {
-            if (ell > ellmax) break;
-            if (ell == m + 1) {
-                pbar_previous = pbar;
-                pbar = device_pbar.first[m] * mu * pbar;
-            }
-            else if (ell > m + 1) {
-                const FLOAT pbar_next = device_pbar.up[ell][m][0] * mu * pbar - device_pbar.up[ell][m][1] * pbar_previous;
-                pbar_previous = pbar;
-                pbar = pbar_next;
-            }
-            const int icos = device_batch.column[ileg][ell][m][0];
-            if (icos < 0) continue;
-            const FLOAT amplitude = weight * pbar;
-            atomicAdd(&bin_row[icos], amplitude * cos_m);
-            if (m > 0) atomicAdd(&bin_row[device_batch.column[ileg][ell][m][1]], amplitude * sin_m);
-        }
-    }
-}
-
-
-// Adds the secondaries of leg ileg to a primary's histogram row, as sweep_leg
+// Adds the secondaries of leg ileg (0 for (1, 2), 1 for (1, 3); a literal, so
+// that the columns are constants) to a primary's histogram row, as sweep_leg
 // in cpu/src/count3.cpp, by the whole block: the cells within reach, in the
 // order of for_each_window_cell, a chunk of blockDim.x at a time, their
-// particles flattened and shared between the threads.
+// particles flattened and shared between the threads (warp_sums holds 33
+// values for the scan of their numbers). Each secondary adds its weight, times
+// weight1, in its separation bin, or with multipoles its projections onto the
+// harmonics of the primary's local frame, order by order, in the columns of
+// count3_batch.h.
 __device__ inline void sweep_leg(
     const Count3Leg &leg,
     int ileg,
-    FLOAT *position1,
-    FLOAT *sposition1,
+    const FLOAT *position1,
+    const FLOAT *sposition1,
     const FLOAT local_frame[3][NDIM],
     FLOAT weight1,
     FLOAT *row,
@@ -268,8 +125,14 @@ __device__ inline void sweep_leg(
 {
     const Mesh &mesh = leg.mesh;
     const MeshAttrs &mattrs = leg.mattrs;
+    const BinAttrs &battrs = leg.battrs;
+    if (battrs.ndim == 0) return;
+    const VAR_TYPE var = battrs.var[0];
+    const int ellmax = ileg ? device_layout.ellmax2 : device_layout.ellmax1;
+    const int mmax = device_batch.norders - 1;
     const CellWindow window = get_cell_window(mattrs, position1, sposition1);
     const size_t ncells = (size_t)window.ncells;
+    const unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nwarps = blockDim.x / 32;
 
     for (size_t cell0 = 0; cell0 < ncells; cell0 += blockDim.x) {
         const size_t icell_local = cell0 + threadIdx.x;
@@ -279,9 +142,28 @@ __device__ inline void sweep_leg(
             cell_first_particle = mesh.cumnparticles[icell];
             cell_nparticles = mesh.cumnparticles[icell + 1] - cell_first_particle;
         }
-        unsigned long long total;
-        const unsigned long long start = block_exclusive_scan(cell_nparticles, warp_sums, &total);
-        cell_start[threadIdx.x] = start;
+        // The exclusive scan of the numbers of particles of the chunk's cells,
+        // within each warp, then over the warps, and their total.
+        unsigned long long inclusive = cell_nparticles;
+        for (unsigned int delta = 1; delta < 32; delta *= 2) {
+            const unsigned long long other = __shfl_up_sync(0xffffffff, inclusive, delta);
+            if (lane >= delta) inclusive += other;
+        }
+        if (lane == 31) warp_sums[warp] = inclusive;
+        __syncthreads();
+        if (warp == 0) {
+            const unsigned long long warp_sum = (lane < nwarps) ? warp_sums[lane] : 0ull;
+            unsigned long long warp_inclusive = warp_sum;
+            for (unsigned int delta = 1; delta < 32; delta *= 2) {
+                const unsigned long long other = __shfl_up_sync(0xffffffff, warp_inclusive, delta);
+                if (lane >= delta) warp_inclusive += other;
+            }
+            if (lane < nwarps) warp_sums[lane] = warp_inclusive - warp_sum;
+            if (lane == 31) warp_sums[32] = warp_inclusive;
+        }
+        __syncthreads();
+        cell_start[threadIdx.x] = warp_sums[warp] + inclusive - cell_nparticles;
+        const unsigned long long total = warp_sums[32];
         cell_first[threadIdx.x] = cell_first_particle;
         __syncthreads();
 
@@ -295,14 +177,103 @@ __device__ inline void sweep_leg(
                 else hi = mid;
             }
             const size_t index = (size_t)(cell_first[lo] + (iflat - cell_start[lo]));
-            FLOAT *position = &(mesh.positions[NDIM * index]);
-            FLOAT *sposition = &(mesh.spositions[NDIM * index]);
-            const FLOAT *value = &(mesh.values[mesh.index_value.size * index]);
+            const FLOAT *position2 = mesh_position(mesh, index);
+            const FLOAT *sposition2 = mesh_sposition(mesh, index);
+            const FLOAT *value2 = mesh_value(mesh, index);
 
-            if (!is_selected_pair(sposition1, sposition, position1, position, leg.sattrs, mattrs)) continue;
-            if (leg.veto.ndim && is_selected_pair(sposition1, sposition, position1, position, leg.veto, mattrs)) continue;
+            if (!is_selected_pair(sposition1, sposition2, position1, position2, leg.sattrs, mattrs)) continue;
+            if (leg.veto.ndim && is_selected_pair(sposition1, sposition2, position1, position2, leg.veto, mattrs)) continue;
 
-            add_pair_weight(leg, ileg, position1, sposition1, position, sposition, value, local_frame, weight1, row);
+            FLOAT diff[NDIM];
+            FLOAT r = (FLOAT)0.;
+            FLOAT value;
+
+            if (var == VAR_S || var == VAR_POLE) {
+                difference(diff, position2, position1, mattrs);
+                const FLOAT r2 = dot3(diff, diff);
+                // Most candidates of the cells within reach are out of the bins: those
+                // that no rounding can bring into them are left before the square root.
+                const FLOAT smin = battrs.array[0][0], smax = battrs.array[0][battrs.shape[0]];
+                if (r2 > smax * smax * (FLOAT)(1. + 1e-12) || r2 < smin * smin * (FLOAT)(1. - 1e-12)) continue;
+                r = sqrt(r2);
+                value = r;
+            }
+            else if (var == VAR_THETA) {
+                value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
+            }
+            else {
+                continue;
+            }
+
+            const int ibin = cucount::pairmath::get_sep_bin_index(value, battrs.array[0], (int)battrs.shape[0], battrs.bin[0], true);
+            if (ibin < 0) continue;
+
+            FLOAT weight = cucount::pairmath::get_particle_weight(value2, mesh.index_value);
+            if (weight == (FLOAT)0.) continue;
+            weight *= weight1;
+
+            if (device_layout.nprojs == 0) {
+                atomicAdd(&row[ibin], weight);
+                continue;
+            }
+
+            FLOAT rhat[NDIM];
+            #pragma unroll
+            for (int icoord = 0; icoord < NDIM; icoord++) {
+                rhat[icoord] = (r == (FLOAT)0.) ? local_frame[0][icoord] : diff[icoord] / r;
+            }
+
+            FLOAT mu = (FLOAT)0., x = (FLOAT)0., y = (FLOAT)0.;
+            #pragma unroll
+            for (int icoord = 0; icoord < NDIM; icoord++) {
+                mu += rhat[icoord] * local_frame[0][icoord];
+                x += rhat[icoord] * local_frame[1][icoord];
+                y += rhat[icoord] * local_frame[2][icoord];
+            }
+            mu = clamp_unit(mu);
+
+            const FLOAT rho = sqrt(MAX((FLOAT)0., x * x + y * y));
+            FLOAT cphi = (FLOAT)1., sphi = (FLOAT)0.;
+            if (rho > (FLOAT)1e-12) {
+                cphi = x / rho;
+                sphi = y / rho;
+            }
+
+            // Order by order, Pbar_ell^m(mu) by its recursion in ell and cos(m phi),
+            // sin(m phi) by angle addition: unrolled, every index is a constant and
+            // nothing leaves the registers (arrays indexed at run time would).
+            const FLOAT sin_theta = sqrt(MAX((FLOAT)0., (FLOAT)1. - mu * mu));
+            FLOAT cos_m = (FLOAT)1., sin_m = (FLOAT)0., pbar_mm = (FLOAT)1.;
+            #pragma unroll
+            for (int m = 0; m < MMAX_SIZE; m++) {
+                if (m > mmax) break;
+                if (m > 0) {
+                    const FLOAT cos_next = cos_m * cphi - sin_m * sphi;
+                    sin_m = sin_m * cphi + cos_m * sphi;
+                    cos_m = cos_next;
+                    pbar_mm *= device_pbar.diagonal[m] * sin_theta;
+                }
+                FLOAT *bin_row = row + (size_t)ibin * device_batch.bin_stride[ileg][m];
+                FLOAT pbar_previous = (FLOAT)0., pbar = pbar_mm;
+                #pragma unroll
+                for (int ell = m; ell < MMAX_SIZE; ell++) {
+                    if (ell > ellmax) break;
+                    if (ell == m + 1) {
+                        pbar_previous = pbar;
+                        pbar = device_pbar.first[m] * mu * pbar;
+                    }
+                    else if (ell > m + 1) {
+                        const FLOAT pbar_next = device_pbar.up[ell][m][0] * mu * pbar - device_pbar.up[ell][m][1] * pbar_previous;
+                        pbar_previous = pbar;
+                        pbar = pbar_next;
+                    }
+                    const int icos = device_batch.column[ileg][ell][m][0];
+                    if (icos < 0) continue;
+                    const FLOAT amplitude = weight * pbar;
+                    atomicAdd(&bin_row[icos], amplitude * cos_m);
+                    if (m > 0) atomicAdd(&bin_row[device_batch.column[ileg][ell][m][1]], amplitude * sin_m);
+                }
+            }
         }
         __syncthreads();
     }
@@ -328,20 +299,20 @@ __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_ker
 
     const size_t row = blockIdx.x;
     const size_t i1 = primaries[start + row];
-    FLOAT *position1 = &(legs.mesh1.positions[NDIM * i1]);
-    FLOAT *sposition1 = &(legs.mesh1.spositions[NDIM * i1]);
-    const FLOAT w1 = cucount::pairmath::get_particle_weight(&(legs.mesh1.values[legs.mesh1.index_value.size * i1]), legs.mesh1.index_value);
+    const FLOAT *position1 = mesh_position(legs.mesh1, i1);
+    const FLOAT *sposition1 = mesh_sposition(legs.mesh1, i1);
+    const FLOAT weight1 = cucount::pairmath::get_particle_weight(mesh_value(legs.mesh1, i1), legs.mesh1.index_value);
 
     FLOAT local_frame[3][NDIM];
     build_los_frame(sposition1, get_count3_los(legs.leg12.battrs, legs.leg13.battrs), local_frame);
 
     FLOAT *row2 = hist2 + row * device_batch.ncols[0], *row3 = hist3 + row * device_batch.ncols[1];
     if (!device_batch.same_legs)
-        sweep_leg(legs.leg12, 0, position1, sposition1, local_frame, w1, row2, cell_start, cell_first, warp_sums);
+        sweep_leg(legs.leg12, 0, position1, sposition1, local_frame, weight1, row2, cell_start, cell_first, warp_sums);
     sweep_leg(legs.leg13, 1, position1, sposition1, local_frame, (FLOAT)1., row3, cell_start, cell_first, warp_sums);
     if (device_batch.same_legs) {
         __syncthreads();
-        for (size_t icol = threadIdx.x; icol < device_batch.ncols[1]; icol += blockDim.x) row2[icol] = w1 * row3[icol];
+        for (size_t icol = threadIdx.x; icol < device_batch.ncols[1]; icol += blockDim.x) row2[icol] = weight1 * row3[icol];
     }
 }
 
@@ -511,17 +482,6 @@ size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1)
 }
 
 
-static void launch_count3_histograms(
-    const unsigned int *primaries, size_t start, size_t nbatch, FLOAT *hist2, FLOAT *hist3,
-    const Count3Legs &legs, const Count3Batch &batch, cudaStream_t stream)
-{
-    if (!batch.same_legs) CUDA_CHECK(cudaMemsetAsync(hist2, 0, nbatch * batch.ncols[0] * sizeof(FLOAT), stream));
-    CUDA_CHECK(cudaMemsetAsync(hist3, 0, nbatch * batch.ncols[1] * sizeof(FLOAT), stream));
-    count3_histogram_kernel
-        <<<(unsigned int)nbatch, COUNT3_HISTOGRAM_THREADS, 0, stream>>>(primaries, start, hist2, hist3, legs);
-}
-
-
 void count3(
     FLOAT *counts,
     Mesh mesh1,
@@ -600,7 +560,9 @@ void count3(
         for (size_t start = 0; start < nprimaries; start += nrows) {
             const size_t nbatch = MIN(nrows, nprimaries - start);
 
-            launch_count3_histograms(primaries, start, nbatch, hist2, hist3, legs, batch, stream);
+            if (!batch.same_legs) CUDA_CHECK(cudaMemsetAsync(hist2, 0, nbatch * ncols2 * sizeof(FLOAT), stream));
+            CUDA_CHECK(cudaMemsetAsync(hist3, 0, nbatch * ncols3 * sizeof(FLOAT), stream));
+            count3_histogram_kernel<<<(unsigned int)nbatch, COUNT3_HISTOGRAM_THREADS, 0, stream>>>(primaries, start, hist2, hist3, legs);
             CUDA_CHECK(cudaGetLastError());
 
             size_t nparts = count3_gemm_nparts(ntiles, nbatch);

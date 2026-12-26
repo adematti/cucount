@@ -31,7 +31,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     validate_count2(args.attrs, args.particles1.index_value, args.particles2.index_value);
     if (scatter != "scalar" && scatter != "binmajor") throw std::invalid_argument("scatter must be one of: scalar, binmajor");
     const Count2Tuning tuning{symmetric, float32, (scatter == "binmajor") ? ScatterKind::BinMajor : ScatterKind::Scalar};
-    const Count2Layout layout = get_count2_layout(args.particles1.index_value, args.particles2.index_value,
+    const CountLayout layout = get_count2_layout(args.particles1.index_value, args.particles2.index_value,
                                                   args.attrs.battrs, args.attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         args.out = output.counts;

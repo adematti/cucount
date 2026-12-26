@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -255,7 +256,7 @@ inline py::tuple count2_request_py(MeshAttrs_py mattrs, BinAttrs_py battrs,
     request.symmetric = symmetric;
     request.nthreads = nthreads;
     validate_count2(request.attrs, request.index_value[0], request.index_value[1]);
-    const Count2Layout layout = get_count2_layout(request.index_value[0], request.index_value[1],
+    const CountLayout layout = get_count2_layout(request.index_value[0], request.index_value[1],
                                                   request.attrs.battrs, request.attrs.spattrs);
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
 }
@@ -274,30 +275,18 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
                                    const int nthreads) {
     if (index_values.size() != 3) throw std::invalid_argument("count3: index_values must hold three particle layouts");
 
+    // Held until the request is encoded, so that the (2, 3) edges stay valid.
+    std::optional<BinAttrs_py> battrs23_held;
+    if (!battrs23.is_none()) battrs23_held = py::cast<BinAttrs_py>(battrs23);
     Count3Request request;
-    Count3Attrs& attrs = request.attrs;
-    attrs.mattrs1 = mattrs1.data();
-    attrs.mattrs2 = mattrs2.data();
-    attrs.mattrs3 = mattrs3.data();
-    attrs.battrs12 = battrs12.data();
-    attrs.battrs13 = battrs13.data();
-    std::memset(&attrs.battrs23, 0, sizeof(BinAttrs));
-    if (!battrs23.is_none()) attrs.battrs23 = py::cast<BinAttrs_py>(battrs23).data();
-    attrs.wattrs = wattrs.data();
-    attrs.sattrs12 = sattrs12.data();
-    attrs.sattrs13 = sattrs13.data();
-    attrs.sattrs23 = sattrs23.data();
-    attrs.veto12 = veto12.data();
-    attrs.veto13 = veto13.data();
-    attrs.veto23 = veto23.data();
-    attrs.nearer = nearer;
-    attrs.ells = ells;
-    attrs.symmetric = symmetric;
+    request.attrs = get_count3_attrs(mattrs1, mattrs2, mattrs3, battrs12, battrs13, battrs23_held ? &*battrs23_held : nullptr,
+                                     wattrs, sattrs12, sattrs13, &sattrs23, veto12, veto13, &veto23, nearer, ells, symmetric);
+    const Count3Attrs& attrs = request.attrs;
     for (size_t i = 0; i < 3; i++) request.index_value[i] = index_value_from_dict(index_values[i]);
     request.close_pair = close_pair_code(close_pair);
     request.nthreads = nthreads;
     validate_count3(attrs, !battrs23.is_none());
-    const Count3Layout layout = get_count3_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
+    const CountLayout layout = get_count3_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
 }
 

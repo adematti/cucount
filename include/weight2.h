@@ -20,6 +20,9 @@
 namespace cucount {
 namespace pairmath {
 
+// The value of the pair variables s, mu and mu2 that a count does not compute.
+constexpr double kUnsetPairVariable = -1000.;
+
 // The jackknife label of a particle, a 64-bit integer that rides the
 // double-valued wire format reinterpreted, like every other packed column.
 CUCOUNT_HOST_DEVICE inline long get_split_label(const double *value, const IndexValue &index_value) {
@@ -161,11 +164,30 @@ CUCOUNT_HOST_DEVICE inline void add_weight2(Add &&add, Bessel &&bessel,
     double diff[NDIM];
     meshmath::difference(diff, position2, position1, mattrs);
     const double s2 = dot3(diff, diff);
-    const double kDefault = -1000.;
-    double s = kDefault, mu = kDefault, mu2 = kDefault;
+    double s = kUnsetPairVariable, mu = kUnsetPairVariable, mu2 = kUnsetPairVariable;
     if (layout.required_s) s = sqrt(s2);
-    if (layout.required_mu || layout.required_mu2)
-        compute_pair_mu(diff, sposition1, sposition2, position1, position2, layout.los, s, s2, layout.required_mu, &mu, &mu2);
+    if (layout.required_mu || layout.required_mu2) {
+        // The separation along the line of sight, over the norm of the line of
+        // sight and s: mu, or its square without the sign.
+        double parallel = 0.;
+        if (layout.los == LOS_FIRSTPOINT) parallel = dot3(diff, sposition1);
+        else if (layout.los == LOS_ENDPOINT) parallel = dot3(diff, sposition2);
+        else if (layout.los == LOS_X) parallel = diff[0];
+        else if (layout.los == LOS_Y) parallel = diff[1];
+        else if (layout.los == LOS_Z) parallel = diff[2];
+        if (layout.los == LOS_MIDPOINT) {
+            const double midpoint[3] = {position1[0] + position2[0], position1[1] + position2[1], position1[2] + position2[2]};
+            parallel = dot3(diff, midpoint);
+            const double norm2 = dot3(midpoint, midpoint);
+            if (layout.required_mu) mu = parallel / sqrt(norm2) / s;
+            else mu2 = parallel * parallel / norm2 / s2;
+        }
+        else if (layout.required_mu) mu = parallel / s;
+        else mu2 = (parallel * parallel) / s2;
+        if (layout.required_mu) mu2 = mu * mu;
+        // Coincident points take mu = mu2 = 0.
+        if (s2 == 0.) mu = mu2 = 0.;
+    }
 
     size_t ibin = 0;
     for (size_t idim = 0; idim < layout.nbinned; idim++) {

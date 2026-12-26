@@ -343,6 +343,20 @@ inline Count3PbarRecursion make_count3_pbar_recursion() {
 }
 
 
+// Where the Pbar_ell^m of each ell start in the array of a leg with multipoles
+// ells, ell by ell, m = 0, ..., ell (-1 for an ell the leg does not have); returns
+// the number of Pbar of the leg.
+inline size_t set_count3_ell_offsets(const size_t* ells, size_t nells, int ell_offsets[MMAX_SIZE]) {
+    std::fill(ell_offsets, ell_offsets + MMAX_SIZE, -1);
+    size_t npbar = 0;
+    for (size_t iell = 0; iell < nells; iell++) {
+        ell_offsets[ells[iell]] = static_cast<int>(npbar);
+        npbar += ells[iell] + 1;
+    }
+    return npbar;
+}
+
+
 // Pbar_ell^m(mu) of the orders m = 0, ..., mmax and the degrees ell = m, ...,
 // ellmax, rho being sqrt(1 - mu^2), by the recursions over ell at fixed m,
 // into pbar[ell_offsets[ell] + m] (an ell whose offset is < 0 is skipped).

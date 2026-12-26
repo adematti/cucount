@@ -79,7 +79,6 @@ typedef struct {
 
 
 #define MAX_NWEIGHT 4
-#define SIZE_NAME 32
 
 // The particles of one catalogue in the cells of a mesh, on either backend
 // (set_mesh of cuda/src/mesh.cu and cpu/include/mesh.h): those of cell icell

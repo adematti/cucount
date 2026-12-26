@@ -85,18 +85,9 @@ struct Count3Leg {
     // Binned in s, the squared separations kept: those that rounding may
     // bring into the bins.
     double s2_min = 0., s2_max = 0.;
-    // A pair is selected when it is in every range of the selection, vetoed
-    // when the veto is active and the pair is in every range of it, bounds
-    // included: one range of s^2 and one of cos(theta) each, the
-    // intersections of the attrs' ranges; with_s or with_theta false, that
-    // range does not constrain. A veto with neither vetoes every pair, as
-    // is_selected_pair has it.
-    struct Ranges {
-        bool active = false, with_s = false, with_theta = false;
-        double s2_min = 0., s2_max = INFINITY;
-        double cos_min = -INFINITY, cos_max = INFINITY;
-    };
-    Ranges selection, veto;
+    // A pair is selected when it is in the ranges of the selection, vetoed
+    // when it is in those of an active veto.
+    SelectionRanges selection, veto;
     // Whether the sweep needs the separations, and cos(theta).
     bool with_s = false, with_theta = false;
     // Cells farther than this from the primary hold no pair in range;
@@ -113,9 +104,8 @@ struct Count3Leg {
 
 // A thread's buffers for the vectorised fill, kept from primary to primary:
 // the pairs in range as swept, then sorted by bin. The sweep leaves the bin
-// kRecheck where the scalar code decides it.
+// kRecheckBin where the scalar code decides it.
 struct Count3Scratch {
-    static constexpr int64_t kRecheck = -2;
     std::vector<double> dx, dy, dz, separation, weight;
     std::vector<double> sorted_dx, sorted_dy, sorted_dz, sorted_separation, sorted_weight;
     std::vector<int64_t> bin;

@@ -10,7 +10,9 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <initializer_list>
 #include <vector>
 
@@ -39,6 +41,39 @@ using meshmath::get_window_cell;
 using meshmath::for_each_window_cell;
 using meshmath::difference;
 using meshmath::is_selected_pair;
+
+// The ranges of a selection or a veto as is_selected_pair reads them, each
+// variable's intersected: s^2 in [s2_min, s2_max] with with_s, cos(theta) in
+// [costheta_min, costheta_max] with with_theta, bounds included. Without
+// either, that variable does not constrain; active says whether the attrs
+// constrain at all, and a veto active on neither vetoes every pair.
+struct SelectionRanges {
+    bool active = false, with_s = false, with_theta = false;
+    double s2_min = 0., s2_max = INFINITY;
+    double costheta_min = -INFINITY, costheta_max = INFINITY;
+};
+
+// The ranges of sattrs, whose bounds are s and cos(theta) (SelectionAttrs::data).
+inline SelectionRanges get_selection_ranges(const SelectionAttrs& sattrs) {
+    SelectionRanges ranges;
+    ranges.active = (sattrs.ndim > 0);
+    for (size_t idim = 0; idim < sattrs.ndim; idim++) {
+        if (sattrs.var[idim] == VAR_S) {
+            ranges.with_s = true;
+            ranges.s2_min = std::max(ranges.s2_min, sattrs.smin[idim] * sattrs.smin[idim]);
+            ranges.s2_max = std::min(ranges.s2_max, sattrs.smax[idim] * sattrs.smax[idim]);
+        }
+        else if (sattrs.var[idim] == VAR_THETA) {
+            ranges.with_theta = true;
+            ranges.costheta_min = std::max(ranges.costheta_min, sattrs.smin[idim]);
+            ranges.costheta_max = std::min(ranges.costheta_max, sattrs.smax[idim]);
+        }
+    }
+    return ranges;
+}
+
+// The bin a vectorised sweep gives a pair it leaves to the scalar code.
+constexpr int64_t kRecheckBin = -2;
 
 // Particles bucketed into the cells of the Mesh below and stored SoA, so the
 // candidate loop can load whole vectors of x (then y, then z) without a
@@ -112,6 +147,24 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
                                   size_t nbitwise = 0, const double* negative_weights = nullptr,
                                   const size_t* split = nullptr, size_t nsplits = 0,
                                   int nthreads = 1);
+
+// The [mesh_seconds, count_seconds] of a count: the meshes are built from
+// construction to meshed(), and the count from then to write().
+class CountTimer {
+  public:
+    void meshed() { meshed_ = Clock::now(); }
+    // Writes the two durations into timings, unless it is null.
+    void write(double* timings) const {
+        if (!timings) return;
+        using Seconds = std::chrono::duration<double>;
+        timings[0] = Seconds(meshed_ - start_).count();
+        timings[1] = Seconds(Clock::now() - meshed_).count();
+    }
+
+  private:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start_ = Clock::now(), meshed_ = start_;
+};
 
 // Releases the arrays of a mesh, and leaves it empty.
 void free_mesh(Mesh& mesh);

@@ -310,11 +310,10 @@ struct GenericPlan {
     bool with_positions = false, with_spositions = false;
     std::vector<double> x, y, z, sx, sy, sz;
 
-    // The selections of is_selected_pair, intersected: cos(theta) in
-    // [costheta_min, costheta_max], s^2 in [s2_min, s2_max], each with its guard.
-    bool select_theta = false, select_s = false;
-    double costheta_min = 0., costheta_max = 0., costheta_guard = 0.;
-    double s2_min = 0., s2_max = 0., s2_guard = 0.;
+    // The selections of is_selected_pair, and the guards of their bounds on
+    // cos(theta) and s^2.
+    SelectionRanges selection;
+    double costheta_guard = 0., s2_guard = 0.;
 
     // Bounds no binned pair crosses, with a margin: candidates beyond them
     // are dropped before s, mu or theta are computed.

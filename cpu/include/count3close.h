@@ -57,15 +57,10 @@ struct Count3CloseEdgeTable {
 
 // The third leg of the close triplets, between a close partner and the wide
 // candidates, as the vectorised kernel of cpu/src/count3close.cpp computes it: its
-// selections, all of which a kept pair passes, and vetos, all of which a
-// rejected pair passes, each on cos(theta) or on s^2, bounds included; its
-// bins; and its axis of the angular upweight table.
+// selection and veto (a kept pair is in the ranges of the selection and not in
+// those of an active veto), its bins, and its axis of the angular upweight table.
 struct Count3CloseThirdLeg {
-    struct Range {
-        bool theta = false;
-        double min = 0., max = 0.;
-    };
-    std::vector<Range> selection, veto;
+    SelectionRanges selection, veto;
     // kTheta: the bins of CosThetaBins, along the cosines of the edges
     // (decreasing), from table; within guard of an edge, left to the scalar
     // path. kLinear: get_sep_bin_index's formula on s. kTable: the bins of
@@ -89,11 +84,10 @@ struct Count3CloseThirdLeg {
 };
 
 // What the kernel keeps of the wide candidates for one close partner: where
-// each kept one is in the candidates' arrays, its third leg's bin (kRecheck
-// where the scalar path decides) and its index along the angular axis (-1
-// outside the table).
+// each kept one is in the candidates' arrays, its third leg's bin
+// (kRecheckBin where the scalar path decides) and its index along the angular
+// axis (-1 outside the table).
 struct Count3CloseKept {
-    static constexpr int64_t kRecheck = -2;
     std::vector<int64_t> index, bin, angular;
 };
 

@@ -47,9 +47,9 @@ struct Count3Call {
 // (the counts touch no Python object), and returns one array per channel,
 // named and shaped by the layout, with the timings if asked for. Zero
 // requested bins is the empty result.
-template <typename Layout, typename Count>
-py::object run_counts(const Layout& layout, const bool return_timings, Count count) {
-    const size_t size = layout.nweights * layout.size;
+template <typename Count>
+py::object run_counts(const CountLayout& layout, const bool return_timings, Count count) {
+    const size_t size = layout.names.size() * layout.size;
     py::array_t<double> counts(size);
     std::fill_n(counts.mutable_data(), size, 0.);
     double timings[2] = {0., 0.};
@@ -59,7 +59,7 @@ py::object run_counts(const Layout& layout, const bool return_timings, Count cou
         count(output);
     }
     py::dict result;
-    for (size_t iweight = 0; iweight < layout.nweights; ++iweight) {
+    for (size_t iweight = 0; iweight < layout.names.size(); ++iweight) {
         py::array_t<double> channel({(ssize_t)layout.size}, {(ssize_t)sizeof(double)},
                                     counts.data() + iweight * layout.size, counts);
         result[layout.names[iweight].c_str()] = channel.attr("reshape")(layout.shape);
@@ -77,15 +77,13 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2, Particl
                      const std::vector<std::array<int, 3>>& ells, const bool symmetric,
                      const int nthreads, const bool return_timings) {
     Count3Call call{{particles1.data(), particles2.data(), particles3.data()},
-                    Count3Attrs{mattrs1.data(), mattrs2.data(), mattrs3.data(),
-                                battrs12.data(), battrs13.data(), BinAttrs{}, wattrs.data(),
-                                sattrs12.data(), sattrs13.data(), SelectionAttrs{},
-                                veto12.data(), veto13.data(), SelectionAttrs{}, false, ells, symmetric}};
+                    get_count3_attrs(mattrs1, mattrs2, mattrs3, battrs12, battrs13, nullptr, wattrs, sattrs12, sattrs13,
+                                     nullptr, veto12, veto13, nullptr, false, ells, symmetric)};
     call.nthreads = nthreads;
     // Before any device call, so that a malformed request is refused the same
     // way on a machine without a GPU.
     validate_count3(call.attrs, false);
-    const Count3Layout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
+    const CountLayout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
                                                   call.attrs.ells);
     return run_counts(layout, return_timings, [&](const CountOutput& output) { Backend::count3(call, output); });
 }
@@ -104,14 +102,12 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2, Pa
     std::optional<BinAttrs_py> battrs23_held;
     if (!battrs23.is_none()) battrs23_held = battrs23.cast<BinAttrs_py>();
     Count3Call call{{particles1.data(), particles2.data(), particles3.data()},
-                    Count3Attrs{mattrs1.data(), mattrs2.data(), mattrs3.data(),
-                                battrs12.data(), battrs13.data(), battrs23_held ? battrs23_held->data() : BinAttrs{},
-                                wattrs.data(), sattrs12.data(), sattrs13.data(), sattrs23.data(),
-                                veto12.data(), veto13.data(), veto23.data(), nearer, ells}};
+                    get_count3_attrs(mattrs1, mattrs2, mattrs3, battrs12, battrs13, battrs23_held ? &*battrs23_held : nullptr,
+                                     wattrs, sattrs12, sattrs13, &sattrs23, veto12, veto13, &veto23, nearer, ells, false)};
     call.close_pair = close_pair_code(close_pair);
     call.nthreads = nthreads;
     validate_count3(call.attrs, true);
-    const Count3Layout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
+    const CountLayout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
                                                   call.attrs.ells);
     return run_counts(layout, return_timings, [&](const CountOutput& output) { Backend::count3close(call, output); });
 }

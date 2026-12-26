@@ -336,8 +336,8 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
     const Mesh &center_mesh = (CLOSE == CLOSE_PAIR_23) ? mesh2 : mesh1;
 
     for (size_t icenter = warp_id; icenter < center_mesh.total_nparticles; icenter += nwarps) {
-        FLOAT *position_center = &(center_mesh.positions[NDIM * icenter]);
-        FLOAT *sposition_center = &(center_mesh.spositions[NDIM * icenter]);
+        const FLOAT *position_center = mesh_position(center_mesh, icenter);
+        const FLOAT *sposition_center = mesh_sposition(center_mesh, icenter);
         FLOAT local_frame[3][NDIM];
         if (CLOSE != CLOSE_PAIR_23) build_los_frame(sposition_center, get_count3_los(battrs12, battrs13), local_frame);
 
@@ -350,21 +350,21 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                 FLOAT *pbar = pbar_other;
                 if (valid) {
                     if (CLOSE == CLOSE_PAIR_12) {
-                        FLOAT *position2 = &(mesh2.positions[NDIM * iparticle]), *sposition2 = &(mesh2.spositions[NDIM * iparticle]);
+                        const FLOAT *position2 = mesh_position(mesh2, iparticle), *sposition2 = mesh_sposition(mesh2, iparticle);
                         valid = is_selected_pair(sposition_center, sposition2, position_center, position2, sattrs12, mattrs2)
                                 && !(veto12.ndim && is_selected_pair(sposition_center, sposition2, position_center, position2, veto12, mattrs2));
                         if (valid) leg = make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition_center, sposition2, position_center, position2, local_frame,
                                                   device_layout.ellmax1, device_ell_offsets1, pbar);
                     }
                     else if (CLOSE == CLOSE_PAIR_13) {
-                        FLOAT *position3 = &(mesh3.positions[NDIM * iparticle]), *sposition3 = &(mesh3.spositions[NDIM * iparticle]);
+                        const FLOAT *position3 = mesh_position(mesh3, iparticle), *sposition3 = mesh_sposition(mesh3, iparticle);
                         valid = is_selected_pair(sposition_center, sposition3, position_center, position3, sattrs13, mattrs3)
                                 && !(veto13.ndim && is_selected_pair(sposition_center, sposition3, position_center, position3, veto13, mattrs3));
                         if (valid) leg = make_leg(battrs13, cos_edges13, true, with_poles, mattrs3, sposition_center, sposition3, position_center, position3, local_frame,
                                                   device_layout.ellmax2, device_ell_offsets2, pbar);
                     }
                     else {
-                        FLOAT *position3 = &(mesh3.positions[NDIM * iparticle]), *sposition3 = &(mesh3.spositions[NDIM * iparticle]);
+                        const FLOAT *position3 = mesh_position(mesh3, iparticle), *sposition3 = mesh_sposition(mesh3, iparticle);
                         valid = is_selected_pair(sposition_center, sposition3, position_center, position3, sattrs23, mattrs3)
                                 && !(veto23.ndim && is_selected_pair(sposition_center, sposition3, position_center, position3, veto23, mattrs3));
                         // Leg (2, 3) is binned here only with a (2, 3) axis; it has no multipoles.
@@ -397,7 +397,7 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                     const bool far_is_3 = (CLOSE == CLOSE_PAIR_12);
                     const Mesh &far_mesh = far_is_3 ? mesh3 : mesh2;
                     const MeshAttrs &far_mattrs = far_is_3 ? mattrs3 : mattrs2;
-                    FLOAT *position_far = &(far_mesh.positions[NDIM * iparticle]), *sposition_far = &(far_mesh.spositions[NDIM * iparticle]);
+                    const FLOAT *position_far = mesh_position(far_mesh, iparticle), *sposition_far = mesh_sposition(far_mesh, iparticle);
                     const SelectionAttrs &sattrs_far = far_is_3 ? sattrs13 : sattrs12;
                     const SelectionAttrs &veto_far = far_is_3 ? veto13 : veto12;
                     if (!is_selected_pair(sposition_center, sposition_far, position_center, position_far, sattrs_far, far_mattrs)) return;
@@ -408,15 +408,15 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                         : make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition_center, sposition_far, position_center, position_far, local_frame,
                                    device_layout.ellmax1, device_ell_offsets1, pbar_far);
                     if (leg_far.bin < 0) return;
-                    FLOAT *value1 = &(mesh1.values[mesh1.index_value.size * icenter]);
-                    FLOAT *value_far = &(far_mesh.values[far_mesh.index_value.size * iparticle]);
+                    const FLOAT *value1 = mesh_value(mesh1, icenter);
+                    const FLOAT *value_far = mesh_value(far_mesh, iparticle);
                     for (size_t iclose = 0; iclose < nclose; iclose++) {
                         size_t ilisted = list.index[iclose];
                         const Mesh &close_mesh = far_is_3 ? mesh2 : mesh3;
-                        FLOAT *position_listed = &(close_mesh.positions[NDIM * ilisted]), *sposition_listed = &(close_mesh.spositions[NDIM * ilisted]);
+                        const FLOAT *position_listed = mesh_position(close_mesh, ilisted), *sposition_listed = mesh_sposition(close_mesh, ilisted);
                         // (2, 3): from particle 2 to particle 3.
-                        FLOAT *position2 = far_is_3 ? position_listed : position_far, *sposition2 = far_is_3 ? sposition_listed : sposition_far;
-                        FLOAT *position3 = far_is_3 ? position_far : position_listed, *sposition3 = far_is_3 ? sposition_far : sposition_listed;
+                        const FLOAT *position2 = far_is_3 ? position_listed : position_far, *sposition2 = far_is_3 ? sposition_listed : sposition_far;
+                        const FLOAT *position3 = far_is_3 ? position_far : position_listed, *sposition3 = far_is_3 ? sposition_far : sposition_listed;
                         if (!is_selected_pair(sposition2, sposition3, position2, position3, sattrs23, mattrs3)) continue;
                         if (veto23.ndim && is_selected_pair(sposition2, sposition3, position2, position3, veto23, mattrs3)) continue;
                         Leg leg23 = make_leg(battrs23, cos_edges23, has_third, false, mattrs3, sposition2, sposition3, position2, position3, local_frame,
@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                         const Leg &leg12 = far_is_3 ? list.leg[iclose] : leg_far;
                         const Leg &leg13 = far_is_3 ? leg_far : list.leg[iclose];
                         const FLOAT *pbar_list = list.pbar + iclose * npbar_close;
-                        FLOAT *value_listed = &(close_mesh.values[close_mesh.index_value.size * ilisted]);
+                        const FLOAT *value_listed = mesh_value(close_mesh, ilisted);
                         FLOAT costheta[3] = {leg12.costheta, leg13.costheta, leg23.costheta};
                         // The 3-dimensional angular upweight is indexed by the triangle's three cos(theta).
                         const FLOAT *value2 = far_is_3 ? value_listed : value_far, *value3 = far_is_3 ? value_far : value_listed;
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                 }
                 else {
                     // Particle 1, around particle 2: its frame, its legs to 2 and to each listed 3.
-                    FLOAT *position1 = &(mesh1.positions[NDIM * iparticle]), *sposition1 = &(mesh1.spositions[NDIM * iparticle]);
+                    const FLOAT *position1 = mesh_position(mesh1, iparticle), *sposition1 = mesh_sposition(mesh1, iparticle);
                     if (!is_selected_pair(sposition1, sposition_center, position1, position_center, sattrs12, mattrs2)) return;
                     if (veto12.ndim && is_selected_pair(sposition1, sposition_center, position1, position_center, veto12, mattrs2)) return;
                     FLOAT frame1[3][NDIM];
@@ -448,11 +448,11 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                     Leg leg12 = make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition1, sposition_center, position1, position_center, frame1,
                                          device_layout.ellmax1, device_ell_offsets1, pbar_other);
                     if (leg12.bin < 0) return;
-                    FLOAT *value1 = &(mesh1.values[mesh1.index_value.size * iparticle]);
-                    FLOAT *value2 = &(mesh2.values[mesh2.index_value.size * icenter]);
+                    const FLOAT *value1 = mesh_value(mesh1, iparticle);
+                    const FLOAT *value2 = mesh_value(mesh2, icenter);
                     for (size_t iclose = 0; iclose < nclose; iclose++) {
                         size_t ilisted = list.index[iclose];
-                        FLOAT *position3 = &(mesh3.positions[NDIM * ilisted]), *sposition3 = &(mesh3.spositions[NDIM * ilisted]);
+                        const FLOAT *position3 = mesh_position(mesh3, ilisted), *sposition3 = mesh_sposition(mesh3, ilisted);
                         if (!is_selected_pair(sposition1, sposition3, position1, position3, sattrs13, mattrs3)) continue;
                         if (veto13.ndim && is_selected_pair(sposition1, sposition3, position1, position3, veto13, mattrs3)) continue;
                         Leg leg13 = make_leg(battrs13, cos_edges13, true, with_poles, mattrs3, sposition1, sposition3, position1, position3, frame1,
@@ -460,7 +460,7 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                         if (leg13.bin < 0) continue;
                         // The close pair (2, 3) keeps 1 nearer 2 than 3.
                         if (device_nearer && !is_nearer(position_center, position3, position1, mattrs2, mattrs3)) continue;
-                        FLOAT *value3 = &(mesh3.values[mesh3.index_value.size * ilisted]);
+                        const FLOAT *value3 = mesh_value(mesh3, ilisted);
                         FLOAT costheta[3] = {leg12.costheta, leg13.costheta, list.leg[iclose].costheta};
                         const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : (FLOAT)1.;
                         FLOAT weight = cucount::pairmath::get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, angular_weight);
@@ -567,13 +567,9 @@ void count3close(
         attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
     size_t csize = layout.csize;
 
-    // Where each ell's Pbar start in a leg's array (-1 for an ell the leg does
-    // not have), and how many Pbar a leg has.
     int ell_offsets1[MMAX_SIZE], ell_offsets2[MMAX_SIZE];
-    for (int ell = 0; ell < MMAX_SIZE; ell++) ell_offsets1[ell] = ell_offsets2[ell] = -1;
-    int npbar1 = 0, npbar2 = 0;
-    for (size_t iell = 0; iell < layout.nells1; iell++) { ell_offsets1[layout.ells1[iell]] = npbar1; npbar1 += (int)layout.ells1[iell] + 1; }
-    for (size_t iell = 0; iell < layout.nells2; iell++) { ell_offsets2[layout.ells2[iell]] = npbar2; npbar2 += (int)layout.ells2[iell] + 1; }
+    const size_t npbar1 = set_count3_ell_offsets(layout.ells1, layout.nells1, ell_offsets1);
+    const size_t npbar2 = set_count3_ell_offsets(layout.ells2, layout.nells2, ell_offsets2);
     // Projections in the order of the layout: (ell1, ell2), then cos m = 0..min(ell1, ell2) and sin m = 1..min(ell1, ell2).
     int proj_offsets[MMAX_SIZE][MMAX_SIZE] = {};
     FLOAT ell_norms[MMAX_SIZE][MMAX_SIZE] = {};

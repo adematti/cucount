@@ -972,7 +972,7 @@ def sky_catalog(seed, n=400, rmin=1800., rmax=2200.):
 
 
 def pair_geometry(pos1, pos2, los):
-    """(s, mu, cos theta) per pair, as compute_pair_mu defines them."""
+    """(s, mu, cos theta) per pair, as add_weight2 defines them."""
     d = pos2[None, :, :] - pos1[:, None, :]
     s = np.sqrt((d * d).sum(-1))
     r1 = pos1 / np.linalg.norm(pos1, axis=-1, keepdims=True)

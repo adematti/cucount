@@ -1,7 +1,7 @@
 // The CPU pair counts: see cpu/include/count2.h, as cuda/src/count2.cu.
 //
 // Compiled in two roles (cpu/CMakeLists.txt). With CUCOUNT_COUNT2_PART, a part
-// of the Highway kernel: Count2Entry for one precision, one shape and one s
+// of the Highway kernel: Count2Part for one precision, one shape and one s
 // binning, which CUCOUNT_COUNT2_FLOAT32 (0 or 1), CUCOUNT_COUNT2_SHAPE (0: s,
 // 1: (s, pole), 2: (s, mu)) and CUCOUNT_COUNT2_SBIN (BIN_LIN, BIN_LOG or
 // BIN_CUSTOM) set. The kernel is instantiated for every combination of the
@@ -23,7 +23,6 @@
 // supports.
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -789,34 +788,22 @@ static void DispatchPeriodic(const Count2KernelArgs& args, const VectorMesh<Floa
     }
 }
 
-template <class Float, int NDim, bool Poles, class SBin>
-static void DispatchLos(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
-                        const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
-                        const BinSpec<Float>& mubins) {
-    // Without a mu axis and without multipoles there is no mu at all, so
-    // LOS_Z stands in for every LOS.
-    constexpr bool need_mu = (NDim == 2) || Poles;
-    if (!need_mu || args.config.los == LOS_Z) {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
-    } else if (args.config.los == LOS_X) {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
-    } else if (args.config.los == LOS_Y) {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
-    } else if (args.config.los == LOS_FIRSTPOINT) {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
-    } else if (args.config.los == LOS_ENDPOINT) {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
-    } else {
-        DispatchPeriodic<Float, NDim, Poles, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
-    }
-}
+// Internal: every part defines its own.
+namespace {
 
 // The kernel for one precision, one shape and one s binning: each is compiled
 // in a part of its own, so that the parts compile in parallel. Multipoles ride
 // the s axis only ((s, pole)); count2 sends any other combination to the
-// generic path, so Poles=true is never instantiated for NDim == 2.
-template <class Float, int NDim, bool Poles, class SBin>
-void Count2Entry(const Count2KernelArgs& args) {
+// generic path, so kPoles is never true for kNDim == 2.
+void Count2Part(const Count2KernelArgs& args) {
+    using Float = std::conditional_t<CUCOUNT_COUNT2_FLOAT32 != 0, float, double>;
+    constexpr int kNDim = (CUCOUNT_COUNT2_SHAPE == 2) ? 2 : 1;
+    constexpr bool kPoles = (CUCOUNT_COUNT2_SHAPE == 1);
+    using SBin = std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LIN, BinLinear,
+                                    std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LOG, BinLog, BinEdges>>;
+    // mu is needed for the mu axis and for the multipoles alike.
+    constexpr bool kNeedMu = (kNDim == 2) || kPoles;
+
     BinSpec<Float> sbins, mubins;
     sbins.set(args.sedges, args.nsbins, /*squared=*/true);
     if (args.config.sbin == BIN_LIN) {
@@ -828,7 +815,7 @@ void Count2Entry(const Count2KernelArgs& args) {
         sbins.log_sq_lo = static_cast<Float>(std::log(args.sedges[0] * args.sedges[0]));
     }
 
-    if (args.config.ndim == 2) {
+    if constexpr (kNDim == 2) {
         mubins.set(args.muedges, args.nmubins, /*squared=*/false);
         mubins.inv_step = static_cast<Float>(1.0 / (args.muedges[1] - args.muedges[0]));
     }
@@ -838,41 +825,36 @@ void Count2Entry(const Count2KernelArgs& args) {
     log_message(LOG_LEVEL_DEBUG, "cpu kernel: mesh %zu x %zu x %zu.\n",
                 args.mattrs.meshsize[0], args.mattrs.meshsize[1], args.mattrs.meshsize[2]);
 
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
-    const bool needs_mu = (args.config.ndim == 2) || args.nells;
+    CountTimer timer;
     const bool with_spos =
         (args.spin1 != nullptr) || (args.spin2 != nullptr) ||
         (args.angular_weight != nullptr) || args.select_theta ||
-        (needs_mu && (args.config.los == LOS_FIRSTPOINT ||
-                      args.config.los == LOS_ENDPOINT));
+        (kNeedMu && (args.config.los == LOS_FIRSTPOINT ||
+                     args.config.los == LOS_ENDPOINT));
     const VectorMesh<Float> mesh1 = set_vector_mesh<Float>(
         args.positions1, args.weights1, args.nparticles1, args.mattrs, args.spin1, with_spos,
         args.bitwise_weights1, args.nbitwise, args.negative_weights1, args.split1, args.nsplits, args.nthreads);
     const VectorMesh<Float> mesh2 = set_vector_mesh<Float>(
         args.positions2, args.weights2, args.nparticles2, args.mattrs, args.spin2, with_spos,
         args.bitwise_weights2, args.nbitwise, args.negative_weights2, args.split2, args.nsplits, args.nthreads);
-    const auto t1 = Clock::now();
+    timer.meshed();
 
-    DispatchLos<Float, NDim, Poles, SBin>(args, mesh1, mesh2, sbins, mubins);
-
-    if (args.timings) {
-        using Sec = std::chrono::duration<double>;
-        args.timings[0] = Sec(t1 - t0).count();
-        args.timings[1] = Sec(Clock::now() - t1).count();
+    // Without mu, LOS_Z stands in for every line of sight.
+    if (!kNeedMu || args.config.los == LOS_Z) {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
+    } else if (args.config.los == LOS_X) {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
+    } else if (args.config.los == LOS_Y) {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
+    } else if (args.config.los == LOS_FIRSTPOINT) {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
+    } else if (args.config.los == LOS_ENDPOINT) {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
+    } else {
+        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
     }
-}
 
-// Internal: every part defines its own.
-namespace {
-
-void Count2Part(const Count2KernelArgs& args) {
-    using Float = std::conditional_t<CUCOUNT_COUNT2_FLOAT32 != 0, float, double>;
-    constexpr int kNDim = (CUCOUNT_COUNT2_SHAPE == 2) ? 2 : 1;
-    constexpr bool kPoles = (CUCOUNT_COUNT2_SHAPE == 1);
-    using SBin = std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LIN, BinLinear,
-                                    std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LOG, BinLog, BinEdges>>;
-    Count2Entry<Float, kNDim, kPoles, SBin>(args);
+    timer.write(args.timings);
 }
 
 }  // namespace
@@ -908,7 +890,7 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
     const double* sposition1 = mesh_sposition(*plan.mesh1, i1);
     const V x1 = hn::Set(d, position1[0]), y1 = hn::Set(d, position1[1]), z1 = hn::Set(d, position1[2]);
     const V sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
-    const V zero = hn::Zero(d), unset = hn::Set(d, -1000.);
+    const V zero = hn::Zero(d), unset = hn::Set(d, pairmath::kUnsetPairVariable);
     // The weight of the primary, as add_weight2 starts the product.
     const IndexValue& index_value1 = plan.mesh1->index_value;
     const V weight1 = hn::Set(d, index_value1.size_individual_weight ? mesh_value(*plan.mesh1, i1)[index_value1.start_individual_weight] : 1.);
@@ -958,9 +940,9 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
                 }
                 s2 = dx * dx + dy * dy + dz * dz;
                 alive = hn::AndNot(hn::Gt(s2, cull_s2), alive);
-                if (plan.select_s) {
+                if (plan.selection.with_s) {
                     const V guard = hn::Set(d, plan.s2_guard);
-                    const V lower = hn::Set(d, plan.s2_min), upper = hn::Set(d, plan.s2_max);
+                    const V lower = hn::Set(d, plan.selection.s2_min), upper = hn::Set(d, plan.selection.s2_max);
                     alive = hn::AndNot(hn::Or(hn::Lt(s2, lower - guard), hn::Gt(s2, upper + guard)), alive);
                     sure = hn::And(sure, hn::And(hn::Ge(s2, lower + guard), hn::Le(s2, upper - guard)));
                 }
@@ -972,16 +954,16 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
                 sz2 = hn::LoadN(d, &plan.sz[j], nactive);
                 costheta = sx1 * sx2 + sy1 * sy2 + sz1 * sz2;
                 alive = hn::AndNot(hn::Or(hn::Lt(costheta, cull_costheta_min), hn::Gt(costheta, cull_costheta_max)), alive);
-                if (plan.select_theta) {
+                if (plan.selection.with_theta) {
                     const V guard = hn::Set(d, plan.costheta_guard);
-                    const V lower = hn::Set(d, plan.costheta_min), upper = hn::Set(d, plan.costheta_max);
+                    const V lower = hn::Set(d, plan.selection.costheta_min), upper = hn::Set(d, plan.selection.costheta_max);
                     alive = hn::AndNot(hn::Or(hn::Lt(costheta, lower - guard), hn::Gt(costheta, upper + guard)), alive);
                     sure = hn::And(sure, hn::And(hn::Ge(costheta, lower + guard), hn::Le(costheta, upper - guard)));
                 }
             }
             if (hn::AllFalse(d, alive)) continue;
 
-            // s, mu and mu2, as add_weight2 and compute_pair_mu compute them.
+            // s, mu and mu2, as add_weight2 computes them.
             V s = unset, mu = unset, mu2 = unset;
             if (layout.required_s) s = hn::Sqrt(s2);
             if (layout.required_mu || layout.required_mu2) {
@@ -1220,32 +1202,17 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     if (rp_max >= 0. && pi_max >= 0.)
         plan.cull_s2 = std::min(plan.cull_s2, (rp_max * rp_max + pi_max * pi_max) * (1. + kCullMargin));
 
-    // The selections of is_selected_pair, intersected.
-    const SelectionAttrs& sattrs = attrs.sattrs;
-    plan.costheta_min = plan.s2_min = -kInfinity;
-    plan.costheta_max = plan.s2_max = kInfinity;
-    for (size_t i = 0; i < sattrs.ndim; i++) {
-        if (sattrs.var[i] == VAR_THETA) {
-            plan.select_theta = true;
-            plan.costheta_min = std::max(plan.costheta_min, sattrs.smin[i]);
-            plan.costheta_max = std::min(plan.costheta_max, sattrs.smax[i]);
-        }
-        if (sattrs.var[i] == VAR_S) {
-            plan.select_s = true;
-            plan.s2_min = std::max(plan.s2_min, sattrs.smin[i] * sattrs.smin[i]);
-            plan.s2_max = std::min(plan.s2_max, sattrs.smax[i] * sattrs.smax[i]);
-        }
-    }
+    plan.selection = get_selection_ranges(attrs.sattrs);
     plan.costheta_guard = 1e-14;
     double s2_scale = 0.;
-    for (const double bound : {plan.s2_min, plan.s2_max})
+    for (const double bound : {plan.selection.s2_min, plan.selection.s2_max})
         if (std::isfinite(bound)) s2_scale = std::max(s2_scale, std::abs(bound));
     plan.s2_guard = kGenericGuard * s2_scale;
 
     // The second catalogue's coordinates, SoA, as far as the sweep reads them.
     const bool with_mu = layout.required_mu || layout.required_mu2;
-    plan.with_positions = layout.required_s || with_mu || plan.select_s;
-    plan.with_spositions = with_theta || plan.select_theta || (with_mu && layout.los == LOS_ENDPOINT);
+    plan.with_positions = layout.required_s || with_mu || plan.selection.with_s;
+    plan.with_spositions = with_theta || plan.selection.with_theta || (with_mu && layout.los == LOS_ENDPOINT);
     if (plan.with_positions) {
         for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total_nparticles);
         for (size_t j = 0; j < mesh2.total_nparticles; j++) {
@@ -1290,13 +1257,12 @@ void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, 
             counts[static_cast<size_t>(scratch.bin[ipair])] += scratch.weight[ipair];
         return;
     }
-    const double kDefault = -1000.;
     for (size_t ipair = 0; ipair < nbinned; ipair++) {
         const size_t i2 = static_cast<size_t>(scratch.index[ipair]);
         pairmath::accumulate_pair(PlainAdd{counts}, Bessel{plan, scratch}, static_cast<size_t>(scratch.bin[ipair]),
-                                  plan.tail_s ? scratch.s[ipair] : kDefault,
-                                  plan.tail_mu ? scratch.mu[ipair] : kDefault,
-                                  plan.tail_mu2 ? scratch.mu2[ipair] : kDefault,
+                                  plan.tail_s ? scratch.s[ipair] : pairmath::kUnsetPairVariable,
+                                  plan.tail_mu ? scratch.mu[ipair] : pairmath::kUnsetPairVariable,
+                                  plan.tail_mu2 ? scratch.mu2[ipair] : pairmath::kUnsetPairVariable,
                                   sposition1, mesh_sposition(mesh2, i2), value1, mesh_value(mesh2, i2),
                                   mesh1.index_value, mesh2.index_value, attrs.wattrs, attrs.spattrs, plan.layout);
     }
@@ -1308,8 +1274,7 @@ void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, 
 // ---------------------------------------------------------------------------
 
 void count2_generic(const Count2Args& args) {
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
+    CountTimer timer;
 
     const MeshAttrs& mattrs = args.attrs.mattrs;
     Mesh mesh1{}, mesh2{};
@@ -1322,7 +1287,7 @@ void count2_generic(const Count2Args& args) {
     const size_t csize = layout.csize;
     const GenericPlan plan = make_generic_plan(args.attrs, mesh1, mesh2, layout);
 
-    const auto t1 = Clock::now();
+    timer.meshed();
 
     // add_weight2 accumulates nothing for axes it does not serve.
     if (csize && layout.tail != Count2Tail::None) {
@@ -1347,11 +1312,7 @@ void count2_generic(const Count2Args& args) {
         }
     }
 
-    if (args.timings) {
-        using Sec = std::chrono::duration<double>;
-        args.timings[0] = Sec(t1 - t0).count();
-        args.timings[1] = Sec(Clock::now() - t1).count();
-    }
+    timer.write(args.timings);
 }
 
 

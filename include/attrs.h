@@ -9,6 +9,7 @@
 // through pybind's foreign module_local loading.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include <pybind11/stl.h>  // std::vector conversions in the attrs properties
 
 #include "common.h"
+#include "args.h"
 #include "binning.h"
 
 namespace py = pybind11;
@@ -697,6 +699,39 @@ inline int close_pair_code(py::tuple close_pair) {
     const int code = 10 * first + second;
     if (code != 12 && code != 13 && code != 23) throw std::invalid_argument(message);
     return code;
+}
+
+// The attrs of a triplet count from those of Python: count3close's, or
+// count3's, which have no (2, 3) axis, selection or veto (null). The attrs
+// point into the edges of battrs23, which must outlive them. Its padding is
+// zeroed, since the FFI request encodes the attrs byte for byte.
+inline Count3Attrs get_count3_attrs(MeshAttrs_py& mattrs1, MeshAttrs_py& mattrs2, MeshAttrs_py& mattrs3,
+                                    BinAttrs_py& battrs12, BinAttrs_py& battrs13, BinAttrs_py* battrs23,
+                                    WeightAttrs_py& wattrs,
+                                    const SelectionAttrs_py& sattrs12, const SelectionAttrs_py& sattrs13,
+                                    const SelectionAttrs_py* sattrs23, const SelectionAttrs_py& veto12,
+                                    const SelectionAttrs_py& veto13, const SelectionAttrs_py* veto23,
+                                    const bool nearer, const std::vector<std::array<int, 3>>& ells,
+                                    const bool symmetric) {
+    Count3Attrs attrs{};
+    attrs.mattrs1 = mattrs1.data();
+    attrs.mattrs2 = mattrs2.data();
+    attrs.mattrs3 = mattrs3.data();
+    attrs.battrs12 = battrs12.data();
+    attrs.battrs13 = battrs13.data();
+    std::memset(&attrs.battrs23, 0, sizeof(BinAttrs));
+    if (battrs23) attrs.battrs23 = battrs23->data();
+    attrs.wattrs = wattrs.data();
+    attrs.sattrs12 = sattrs12.data();
+    attrs.sattrs13 = sattrs13.data();
+    if (sattrs23) attrs.sattrs23 = sattrs23->data();
+    attrs.veto12 = veto12.data();
+    attrs.veto13 = veto13.data();
+    if (veto23) attrs.veto23 = veto23->data();
+    attrs.nearer = nearer;
+    attrs.ells = ells;
+    attrs.symmetric = symmetric;
+    return attrs;
 }
 
 // Expose the Particles struct to Python: the (N, 3) positions plus the

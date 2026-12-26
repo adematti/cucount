@@ -50,9 +50,9 @@ struct Bessel {
 struct Count2Op {
     FLOAT *local_counts;
 
-    FLOAT *position1;
-    FLOAT *sposition1;
-    FLOAT *value1;
+    const FLOAT *position1;
+    const FLOAT *sposition1;
+    const FLOAT *value1;
 
     IndexValue index_value1;
     IndexValue index_value2;
@@ -64,9 +64,9 @@ struct Count2Op {
 
     __device__ inline void operator()(
         size_t /* iparticle2 */,
-        FLOAT *position2,
-        FLOAT *sposition2,
-        FLOAT *value2)
+        const FLOAT *position2,
+        const FLOAT *sposition2,
+        const FLOAT *value2)
     {
 
         if (!is_selected_pair(
@@ -134,9 +134,9 @@ __global__ void count2_kernel(
     size_t gid = tid + blockIdx.x * blockDim.x;
 
     for (size_t i1 = gid; i1 < mesh1.total_nparticles; i1 += stride) {
-        FLOAT *position1  = &(mesh1.positions[NDIM * i1]);
-        FLOAT *sposition1 = &(mesh1.spositions[NDIM * i1]);
-        FLOAT *value1     = &(mesh1.values[mesh1.index_value.size * i1]);
+        const FLOAT *position1  = mesh_position(mesh1, i1);
+        const FLOAT *sposition1 = mesh_sposition(mesh1, i1);
+        const FLOAT *value1     = mesh_value(mesh1, i1);
 
         Count2Op op{
             local_counts,

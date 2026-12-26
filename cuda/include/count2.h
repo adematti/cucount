@@ -33,6 +33,9 @@ using cucount::meshmath::CellWindow;
 using cucount::meshmath::get_cell_window;
 using cucount::meshmath::get_window_cell;
 using cucount::meshmath::for_each_window_cell;
+using cucount::meshmath::mesh_position;
+using cucount::meshmath::mesh_sposition;
+using cucount::meshmath::mesh_value;
 
 // Call op(iparticle, position, sposition, value) for each particle of
 // target_mesh in the cells within reach of a centre, cell by cell in the order
@@ -51,9 +54,9 @@ __device__ inline void for_each_candidate(
         for (size_t iparticle = target_mesh.cumnparticles[icell]; iparticle < end; iparticle++) {
             op(
                 iparticle,
-                &(target_mesh.positions[NDIM * iparticle]),
-                &(target_mesh.spositions[NDIM * iparticle]),
-                &(target_mesh.values[target_mesh.index_value.size * iparticle])
+                mesh_position(target_mesh, iparticle),
+                mesh_sposition(target_mesh, iparticle),
+                mesh_value(target_mesh, iparticle)
             );
         }
     });
