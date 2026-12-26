@@ -26,6 +26,7 @@
 #define CUCOUNT_NO_CUDA
 #endif
 #endif
+#include <string.h>
 #include "common.h"
 
 // 64-bit popcount on either side of the fence.
@@ -151,8 +152,8 @@ CUCOUNT_HOST_DEVICE inline Float get_bessel(int ell, Float x) {
 // `spin` times the position angle of r2 seen from r1. Both backends call this
 // with (r1, r2) in the same order for either particle's components.
 //
-// A particle exactly at a pole has no defined east; like the historical CUDA
-// code, the projection then returns non-finite values rather than guessing.
+// A particle exactly at a pole has no defined east: the projection then
+// returns non-finite values rather than guessing.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
     const Float *r1,
@@ -171,8 +172,6 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
             zhat[0] * r1[1] - zhat[1] * r1[0]
         };
 
-        // Full-precision normalization (the pre-extraction CUDA code used
-        // rsqrtf here, truncating the double path to float precision).
         Float east_norm = Float(1) / sqrt(east[0] * east[0] + east[1] * east[1] + east[2] * east[2]);
         east[0] *= east_norm;
         east[1] *= east_norm;
@@ -186,15 +185,16 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
 
         Float dot12 = r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2];
 
-        Float p[3] = {
+        // The direction of r2 in the tangent plane at r1, and its east and north components.
+        Float tangent[3] = {
             r2[0] - dot12 * r1[0],
             r2[1] - dot12 * r1[1],
             r2[2] - dot12 * r1[2]
         };
 
-        Float pe = p[0] * east[0] + p[1] * east[1] + p[2] * east[2];
-        Float pn = p[0] * north[0] + p[1] * north[1] + p[2] * north[2];
-        Float phi = atan2(pe, pn);
+        Float tangent_east = tangent[0] * east[0] + tangent[1] * east[1] + tangent[2] * east[2];
+        Float tangent_north = tangent[0] * north[0] + tangent[1] * north[1] + tangent[2] * north[2];
+        Float phi = atan2(tangent_east, tangent_north);
 
         Float sphi = sin(spin * phi);
         Float cphi = cos(spin * phi);
@@ -208,16 +208,13 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
     }
 }
 
-// 3-vector helpers with the same accumulation order as the historical
-// macro-generated dot()/addition(), so extractions built on them are
-// bit-for-bit refactors on the CUDA side.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float dot3(const Float *position1, const Float *position2) {
-    Float d = (Float)0.;
+    Float dot = (Float)0.;
     for (size_t axis = 0; axis < 3; axis++) {
-        d += position1[axis] * position2[axis];
+        dot += position1[axis] * position2[axis];
     }
-    return d;
+    return dot;
 }
 
 
@@ -229,10 +226,9 @@ CUCOUNT_HOST_DEVICE inline void add3(Float *add, const Float *position1, const F
 }
 
 
-// The per-pair line-of-sight geometry, lifted verbatim from the CUDA
-// add_weight2: given the (already periodic-wrapped) separation diff and the
-// unit-sphere / cartesian positions, fill mu (when required_mu) and mu2.
-// Coincident points (s2 == 0) take mu = mu2 = 0 by convention.
+// The cosine mu of the separation diff (already wrapped) to the line of
+// sight when required_mu, and its square mu2. Coincident points (s2 == 0)
+// take mu = mu2 = 0.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void compute_pair_mu(
     const Float *diff,
@@ -312,10 +308,22 @@ CUCOUNT_HOST_DEVICE inline void compute_pair_mu(
 }
 
 
-// PIP pair weight from bitwise realizations, lifted verbatim from the CUDA
-// add_weight2. The values are reinterpreted as 64-bit integers, so this
-// expects Float = double (the wire format); a float32 caller must widen its
-// bitwise columns first.
+// A 64-bit integer column, which rides the double-valued wire format
+// reinterpreted, copied rather than cast on the host to respect aliasing.
+CUCOUNT_HOST_DEVICE inline long get_packed_long(const double *value) {
+#if defined(__CUDA_ARCH__)
+    return *((const long *)value);
+#else
+    long packed;
+    memcpy(&packed, value, sizeof(long));
+    return packed;
+#endif
+}
+
+
+// The PIP weight of a pair from its bitwise realizations. The values are
+// reinterpreted as 64-bit integers, so Float must be double (the wire
+// format), and a float32 caller widens its bitwise columns first.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     const Float *value1,
@@ -333,11 +341,8 @@ CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     for (size_t iweight = 0;
          iweight < index_value1.size_bitwise_weight;
          iweight++) {
-        long bweight1 =
-            *((const long *) &(value1[index_value1.start_bitwise_weight + iweight]));
-
-        long bweight2 =
-            *((const long *) &(value2[index_value2.start_bitwise_weight + iweight]));
+        long bweight1 = get_packed_long(&value1[index_value1.start_bitwise_weight + iweight]);
+        long bweight2 = get_packed_long(&value2[index_value2.start_bitwise_weight + iweight]);
 
         nbits += CUCOUNT_POPCOUNT(bweight1 & bweight2);
 
@@ -360,10 +365,9 @@ CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     return pair_bweight;
 }
 
-// Bin/lookup index searches and the angular-weight interpolation, lifted
-// verbatim from the historical macro-generated CUDA code (double, the wire
-// format). The angular axes arrive from Python already converted to
-// ascending cos(theta), so callers feed dot(r1, r2) directly.
+// Bin and lookup index searches, and the angular-weight interpolation. The
+// angular axes arrive from Python already converted to ascending cos(theta),
+// so callers pass dot(r1, r2) directly.
 
 CUCOUNT_HOST_DEVICE inline int search_bin_index(
     double value,
@@ -591,10 +595,8 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 
 
 // ---------------------------------------------------------------------------
-// Triplet math: the local line-of-sight frame and the real spherical-harmonic
-// basis the factorized triplet counts project onto. Lifted from the
-// DEFINE_BUILD_LOS_FRAME macro so both backends run one
-// copy.
+// Triplet math, with the local line-of-sight frame and the real
+// spherical-harmonic basis the factorized triplet counts project onto.
 // ---------------------------------------------------------------------------
 
 // Written out as common.h's MIN(1, MAX(-1, x)), which the CPU side does not
@@ -663,8 +665,8 @@ CUCOUNT_HOST_DEVICE inline void build_local_frame(const Float *ez_in,
 }
 
 
-// Which line of sight the triplet projection uses: the multipole axis of
-// either leg names it, and the endpoint frame is the default.
+// Which line of sight the triplet projection uses. The multipole axis of
+// either leg names it, and the first point (LOS_FIRSTPOINT) is the default.
 CUCOUNT_HOST_DEVICE inline LOS_TYPE get_count3_los(const BinAttrs &battrs12,
                                                    const BinAttrs &battrs13) {
     LOS_TYPE los = LOS_FIRSTPOINT;

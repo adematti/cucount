@@ -1,7 +1,6 @@
 #include "common.h"
 #include "count2.h"
 #include "cmath.h"
-#include "count3.h"
 #include "count3close.h"
 #include "count3_batch.h"
 
@@ -161,7 +160,7 @@ __device__ inline Leg make_leg(
         const VAR_TYPE var = battrs.var[0];
         FLOAT value;
         if (var == VAR_S || var == VAR_POLE) {
-            difference(diff, (FLOAT*)position2, (FLOAT*)position1, mattrs);
+            difference(diff, position2, position1, mattrs);
             r = sqrt(dot3(diff, diff));
             value = r;
         }
@@ -172,25 +171,12 @@ __device__ inline Leg make_leg(
             leg.bin = -1;
             return leg;
         }
-        leg.bin = get_bin_index(&battrs, 0, value);
+        leg.bin = cucount::pairmath::get_sep_bin_index(value, battrs.array[0], (int)battrs.shape[0], battrs.bin[0], true);
     }
     if (leg.bin < 0 || !with_poles) return leg;
     cucount::pairmath::get_leg_direction(diff, r, local_frame, &leg.mu, &leg.x, &leg.y, &leg.rho);
     set_count3_pbar(leg.mu, leg.rho, ellmax, device_mmax, ell_offsets, device_pbar, pbar);
     return leg;
-}
-
-
-// The weight of a triplet (cmath.h), with the 3-dimensional angular upweight
-// indexed by the triangle's three cos(theta).
-__device__ inline FLOAT get_triplet_weight(
-    const FLOAT *value1, const FLOAT *value2, const FLOAT *value3,
-    const IndexValue &index_value1, const IndexValue &index_value2, const IndexValue &index_value3,
-    const FLOAT (&costheta)[3],
-    const WeightAttrs &wattrs)
-{
-    const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : (FLOAT)1.;
-    return cucount::pairmath::get_triplet_weight(value1, value2, value3, index_value1, index_value2, index_value3, angular_weight);
 }
 
 
@@ -213,38 +199,38 @@ __device__ inline void add_triplet(
         return;
     }
     const int mmax = device_mmax;
-    FLOAT cdphi = (FLOAT)1., sdphi = (FLOAT)0.;
+    FLOAT cos_dphi = (FLOAT)1., sin_dphi = (FLOAT)0.;
     if (mmax > 0 && leg12.rho > (FLOAT)1e-12 && leg13.rho > (FLOAT)1e-12) {
-        FLOAT inv = (FLOAT)1. / (leg12.rho * leg13.rho);
-        cdphi = clamp_unit((leg12.x * leg13.x + leg12.y * leg13.y) * inv);
-        // Oriented (1, 2) x (1, 3), so that sdphi is sin(phi12 - phi13), the
+        FLOAT inv_rho_product = (FLOAT)1. / (leg12.rho * leg13.rho);
+        cos_dphi = clamp_unit((leg12.x * leg13.x + leg12.y * leg13.y) * inv_rho_product);
+        // Oriented (1, 2) x (1, 3), so that sin_dphi is sin(phi12 - phi13), the
         // sign of the sin parts of count3.
-        sdphi = clamp_unit((leg12.y * leg13.x - leg12.x * leg13.y) * inv);
+        sin_dphi = clamp_unit((leg12.y * leg13.x - leg12.x * leg13.y) * inv_rho_product);
     }
     FLOAT *counts_bin = counts + ((size_t)leg12.bin * nbin13 + (size_t)leg13.bin) * device_layout.nprojs;
     // Order by order, cos(m dphi) and sin(m dphi) by angle addition.
     FLOAT cos_m = (FLOAT)1., sin_m = (FLOAT)0.;
     for (int m = 0; m <= mmax; m++) {
         if (m > 0) {
-            const FLOAT cos_next = cdphi * cos_m - sdphi * sin_m;
-            sin_m = sdphi * cos_m + cdphi * sin_m;
+            const FLOAT cos_next = cos_dphi * cos_m - sin_dphi * sin_m;
+            sin_m = sin_dphi * cos_m + cos_dphi * sin_m;
             cos_m = cos_next;
         }
-        for (size_t i1 = 0; i1 < device_layout.nells1; i1++) {
-            const int ell1 = (int)device_layout.ells1[i1];
+        for (size_t iell1 = 0; iell1 < device_layout.nells1; iell1++) {
+            const int ell1 = (int)device_layout.ells1[iell1];
             if (ell1 < m) continue;
             const FLOAT weight1 = weight * pbar12[device_ell_offsets1[ell1] + m];
-            for (size_t i2 = 0; i2 < device_layout.nells2; i2++) {
-                const int ell2 = (int)device_layout.ells2[i2];
+            for (size_t iell2 = 0; iell2 < device_layout.nells2; iell2++) {
+                const int ell2 = (int)device_layout.ells2[iell2];
                 if (ell2 < m) continue;
                 // The output slots of the cos and sin parts, -1 if not accumulated
-                const int iproj = device_proj_offsets[i1][i2];
+                const int iproj = device_proj_offsets[iell1][iell2];
                 const int icos = device_layout.output_index[iproj + m];
                 const int isin = (m > 0) ? device_layout.output_index[iproj + MIN(ell1, ell2) + m] : -1;
                 if (icos < 0 && isin < 0) continue;
-                const FLOAT amp = device_ell_norms[i1][i2] * weight1 * pbar13[device_ell_offsets2[ell2] + m];
-                if (icos >= 0) atomicAdd(&counts_bin[icos], amp * cos_m);
-                if (isin >= 0) atomicAdd(&counts_bin[isin], amp * sin_m);
+                const FLOAT amplitude = device_ell_norms[iell1][iell2] * weight1 * pbar13[device_ell_offsets2[ell2] + m];
+                if (icos >= 0) atomicAdd(&counts_bin[icos], amplitude * cos_m);
+                if (isin >= 0) atomicAdd(&counts_bin[isin], amplitude * sin_m);
             }
         }
     }
@@ -338,7 +324,9 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
     const bool with_poles = POLES;  // then has_third is false
     const size_t nbin13 = battrs13.shape[0];
     const size_t nbin23 = has_third ? battrs23.shape[0] : 1;
-    // A lane's own leg of the swept particle, and its Pbar.
+    // A lane's scratch Pbar: pbar_other for the leg of the partner it lists
+    // (and leg (1, 2) in the (2, 3) sweep), pbar_far for the leg of the
+    // particle it sweeps (and each leg (1, 3) in the (2, 3) sweep).
     FLOAT pbar_other[POLES ? NPBAR_MAX : 1] = {};
     FLOAT pbar_far[POLES ? NPBAR_MAX : 1] = {};
     const Leg no_leg = {0, (FLOAT)1., (FLOAT)0., (FLOAT)0., (FLOAT)0., (FLOAT)0.};
@@ -442,9 +430,10 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                         const FLOAT *pbar_list = list.pbar + iclose * npbar_close;
                         FLOAT *value_listed = &(close_mesh.values[close_mesh.index_value.size * ilisted]);
                         FLOAT costheta[3] = {leg12.costheta, leg13.costheta, leg23.costheta};
-                        FLOAT weight = far_is_3
-                            ? get_triplet_weight(value1, value_listed, value_far, mesh1.index_value, mesh2.index_value, mesh3.index_value, costheta, wattrs)
-                            : get_triplet_weight(value1, value_far, value_listed, mesh1.index_value, mesh2.index_value, mesh3.index_value, costheta, wattrs);
+                        // The 3-dimensional angular upweight is indexed by the triangle's three cos(theta).
+                        const FLOAT *value2 = far_is_3 ? value_listed : value_far, *value3 = far_is_3 ? value_far : value_listed;
+                        const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : (FLOAT)1.;
+                        FLOAT weight = cucount::pairmath::get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, angular_weight);
                         add_triplet(counts, leg12, far_is_3 ? pbar_list : pbar_far, leg13, far_is_3 ? pbar_far : pbar_list, leg23,
                                     weight, nbin13, nbin23, has_third);
                     }
@@ -473,7 +462,8 @@ __global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) c
                         if (device_nearer && !is_nearer(position_center, position3, position1, mattrs2, mattrs3)) continue;
                         FLOAT *value3 = &(mesh3.values[mesh3.index_value.size * ilisted]);
                         FLOAT costheta[3] = {leg12.costheta, leg13.costheta, list.leg[iclose].costheta};
-                        FLOAT weight = get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, costheta, wattrs);
+                        const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : (FLOAT)1.;
+                        FLOAT weight = cucount::pairmath::get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, angular_weight);
                         add_triplet(counts, leg12, pbar_other, leg13, pbar_far, list.leg[iclose], weight, nbin13, nbin23, has_third);
                     }
                 }
@@ -551,9 +541,9 @@ static void launch_count3close_kernel(
     launch_count3close_kernel<CLOSE, POLES>(                                     \
         counts, csize, npbar_close,                                              \
         mesh1, mesh2, mesh3,                                                     \
-        mattrs1, mattrs2, mattrs3,                                               \
-        sattrs12, sattrs13, sattrs23,                                            \
-        veto12, veto13, veto23,                                                  \
+        attrs.mattrs1, attrs.mattrs2, attrs.mattrs3,                                               \
+        attrs.sattrs12, attrs.sattrs13, attrs.sattrs23,                                            \
+        attrs.veto12, attrs.veto13, attrs.veto23,                                                  \
         device_battrs12, device_battrs13, device_battrs23,                       \
         cos_edges[0], cos_edges[1], cos_edges[2],                                \
         device_wattrs, buffer, stream)
@@ -573,29 +563,9 @@ void count3close(
     DeviceMemoryBuffer *buffer,
     cudaStream_t stream)
 {
-    // Unpacked here so the body below reads as it always has: the bundle is
-    // the API, these are its members.
-    MeshAttrs mattrs1 = attrs.mattrs1;
-    MeshAttrs mattrs2 = attrs.mattrs2;
-    MeshAttrs mattrs3 = attrs.mattrs3;
-    SelectionAttrs sattrs12 = attrs.sattrs12;
-    SelectionAttrs sattrs13 = attrs.sattrs13;
-    SelectionAttrs sattrs23 = attrs.sattrs23;
-    SelectionAttrs veto12 = attrs.veto12;
-    SelectionAttrs veto13 = attrs.veto13;
-    SelectionAttrs veto23 = attrs.veto23;
-    BinAttrs battrs12 = attrs.battrs12;
-    BinAttrs battrs13 = attrs.battrs13;
-    BinAttrs battrs23 = attrs.battrs23;
-    WeightAttrs wattrs = attrs.wattrs;
-
     Count3PoleLayout layout = make_count3_pole_layout(
-        battrs12, battrs13, battrs23, attrs.ells);
+        attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
     size_t csize = layout.csize;
-    if (battrs12.ndim == 0 || battrs13.ndim == 0) {
-        CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
-        return;
-    }
 
     // Where each ell's Pbar start in a leg's array (-1 for an ell the leg does
     // not have), and how many Pbar a leg has.
@@ -608,17 +578,17 @@ void count3close(
     int proj_offsets[MMAX_SIZE][MMAX_SIZE] = {};
     FLOAT ell_norms[MMAX_SIZE][MMAX_SIZE] = {};
     int iproj = 0;
-    for (size_t i1 = 0; i1 < layout.nells1; i1++) {
-        for (size_t i2 = 0; i2 < layout.nells2; i2++) {
-            const int ell1 = (int)layout.ells1[i1], ell2 = (int)layout.ells2[i2];
-            proj_offsets[i1][i2] = iproj;
-            ell_norms[i1][i2] = sqrt((FLOAT)((2 * ell1 + 1) * (2 * ell2 + 1)));
+    for (size_t iell1 = 0; iell1 < layout.nells1; iell1++) {
+        for (size_t iell2 = 0; iell2 < layout.nells2; iell2++) {
+            const int ell1 = (int)layout.ells1[iell1], ell2 = (int)layout.ells2[iell2];
+            proj_offsets[iell1][iell2] = iproj;
+            ell_norms[iell1][iell2] = sqrt((FLOAT)((2 * ell1 + 1) * (2 * ell2 + 1)));
             iproj += 2 * MIN(ell1, ell2) + 1;
         }
     }
     const int mmax = MIN(layout.ellmax1, layout.ellmax2);
     const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
-    const bool with_poles = (battrs23.ndim == 0) && (layout.nprojs > 0);
+    const bool with_poles = (attrs.battrs23.ndim == 0) && (layout.nprojs > 0);
     // The listed partner carries the leg (1, 2) for close pair (1, 2), (1, 3)
     // for (1, 3), and (2, 3), without multipoles, for (2, 3).
     size_t npbar_close = 0;
@@ -627,20 +597,18 @@ void count3close(
         else if (close_pair == CLOSE_PAIR_13) npbar_close = npbar2;
     }
 
-    BinAttrs device_battrs12 = battrs12;
-    BinAttrs device_battrs13 = battrs13;
-    BinAttrs device_battrs23 = battrs23;
+    BinAttrs device_battrs12, device_battrs13, device_battrs23;
 
-    copy_bin_attrs_to_device(&device_battrs12, &battrs12, buffer);
-    copy_bin_attrs_to_device(&device_battrs13, &battrs13, buffer);
-    copy_bin_attrs_to_device(&device_battrs23, &battrs23, buffer);
+    copy_bin_attrs_to_device(&device_battrs12, &attrs.battrs12, buffer);
+    copy_bin_attrs_to_device(&device_battrs13, &attrs.battrs13, buffer);
+    copy_bin_attrs_to_device(&device_battrs23, &attrs.battrs23, buffer);
 
-    WeightAttrs device_wattrs = wattrs;
-    copy_weight_attrs_to_device(&device_wattrs, &wattrs, buffer);
+    WeightAttrs device_wattrs;
+    copy_weight_attrs_to_device(&device_wattrs, &attrs.wattrs, buffer);
 
     // The cosines of the edges of each binned theta leg, for make_leg.
     FLOAT *cos_edges[3] = {nullptr, nullptr, nullptr};
-    const BinAttrs *leg_battrs[3] = {&battrs12, &battrs13, &battrs23};
+    const BinAttrs *leg_battrs[3] = {&attrs.battrs12, &attrs.battrs13, &attrs.battrs23};
     for (int ileg = 0; ileg < 3; ileg++) {
         const BinAttrs &battrs = *leg_battrs[ileg];
         if (battrs.ndim == 0 || battrs.var[0] != VAR_THETA) continue;

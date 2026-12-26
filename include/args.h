@@ -27,8 +27,7 @@ struct Count2Attrs {
 
 
 // One bundle for both triplet entry points: count3 is count3close without a
-// (2, 3) axis, so it simply leaves battrs23 / sattrs23 / veto23 default. The
-// CUDA count3 already zeroed a local battrs23 for exactly this reason.
+// (2, 3) axis, so it simply leaves battrs23 / sattrs23 / veto23 default.
 struct Count3Attrs {
     MeshAttrs mattrs1;
     MeshAttrs mattrs2;

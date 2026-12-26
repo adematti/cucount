@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 project(cucount LANGUAGES CXX)
 
-option(CUCOUNT_BUILD_CUDA "Build the CUDA backend (cucountlib.cucount and the JAX FFI module)" ON)
+option(CUCOUNT_BUILD_CUDA "Build the CUDA backend (cucountlib.cuda and the JAX FFI module cucountlib.ffi_cuda)" ON)
 option(CUCOUNT_BUILD_CPU "Build the CPU backend" ON)
 
 set(PYBIND11_FINDPYTHON ON)
@@ -9,9 +9,9 @@ find_package(pybind11 CONFIG REQUIRED)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 set(CMAKE_CXX_STANDARD 17)  # Use C++17
 
-# Layout: backend-neutral code lives here at the root -- include/ (attrs.h,
-# cmath.h, common.h) and src/ (attrs.cpp, logger.cpp) -- while each
-# backend owns its own subdirectory, cuda/ and cpu/, with the same shape.
+# Layout: backend-neutral code lives here at the root, with the shared headers
+# in include/ and src/ (attrs.cpp, logger.cpp), while each backend owns its own
+# subdirectory, cuda/ and cpu/, with the same shape.
 
 # Backend-neutral attrs extension: always built, no nvcc. This is what lets
 # cucount.numpy import on a CUDA-less build and serve backend='cpu'.
@@ -28,6 +28,10 @@ install(TARGETS cucount_attrs LIBRARY DESTINATION cucountlib)
 
 if(CUCOUNT_BUILD_CUDA)
     add_subdirectory(cuda)
+    install(TARGETS cucount_cuda LIBRARY DESTINATION cucountlib)
+    if(TARGET cucount_ffi_cuda)
+        install(TARGETS cucount_ffi_cuda LIBRARY DESTINATION cucountlib)
+    endif()
 endif()
 
 if(CUCOUNT_BUILD_CPU)

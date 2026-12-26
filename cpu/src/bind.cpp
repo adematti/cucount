@@ -15,12 +15,6 @@ using namespace cucount::cpu;
 
 namespace {
 
-ScatterKind parse_scatter(const std::string& scatter) {
-    if (scatter == "scalar") return ScatterKind::Scalar;
-    if (scatter == "binmajor") return ScatterKind::BinMajor;
-    throw std::invalid_argument("scatter must be one of: scalar, binmajor");
-}
-
 // The attrs-based entry point, mirroring cucountlib.cuda.count2, plus the
 // tuning of the vectorised kernel.
 py::object count2_py(Particles_py& particles1, Particles_py& particles2,
@@ -35,7 +29,8 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     args.attrs = Count2Attrs{mattrs.data(), battrs.data(), wattrs.data(), sattrs.data(), spattrs.data()};
     args.nthreads = nthreads;
     validate_count2(args.attrs, args.p1.index_value, args.p2.index_value);
-    const Count2Tuning tuning{symmetric, float32, parse_scatter(scatter)};
+    if (scatter != "scalar" && scatter != "binmajor") throw std::invalid_argument("scatter must be one of: scalar, binmajor");
+    const Count2Tuning tuning{symmetric, float32, (scatter == "binmajor") ? ScatterKind::BinMajor : ScatterKind::Scalar};
     const Count2Layout layout = get_count2_layout(args.p1.index_value, args.p2.index_value,
                                                   args.attrs.battrs, args.attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
@@ -87,7 +82,7 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           py::arg("symmetric") = false,
           py::arg("return_timings") = false,
           "Pair counts on the CPU with the same signature and named-channel\n"
-          "output as cucountlib.cucount.count2; nthreads means CPU threads.\n"
+          "output as cucountlib.cuda.count2; nthreads means CPU threads.\n"
           "Every ordered pair is counted, matching the CUDA backend, so an\n"
           "autocorrelation counts each pair twice and includes self-pairs.\n"
           "symmetric declares such an autocorrelation (the same particles\n"
@@ -103,9 +98,6 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           "Close triplet counts on the CPU, with the same signature and output\n"
           "as cucountlib.cuda.count3close; nthreads means CPU threads and\n"
           "close_pair picks the search strategy, as on CUDA.");
-    // The frontends size the default meshes for close_pair only when this is
-    // set; an older build walked every close pair from particle 1.
-    m.attr("count3close_strategies") = true;
 
     m.def("set_target", &set_target, py::arg("name") = "",
           "Restrict Highway to one ISA (e.g. 'AVX2'); '' restores automatic "

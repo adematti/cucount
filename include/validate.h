@@ -17,7 +17,6 @@
 
 #include "common.h"
 #include "args.h"
-#include "layout.h"
 
 // The pair counts. The ell list rides a buffer of MAX_POLE + 2, and the
 // Legendre cache of MAX_POLE + 1 entries is indexed by ell, so both the
@@ -38,9 +37,14 @@ inline void validate_count2(const Count2Attrs& attrs, const IndexValue& index_va
         if (battrs.var[idim] != VAR_POLE) continue;
         if (battrs.shape[idim] > MAX_POLE + 2)
             throw std::invalid_argument("count2: too many multipoles requested");
+        // The spherical Bessel functions of a (k, pole) tail are implemented for ell = 0, 2 and 4 only.
+        const bool kpoles = (idim > 0 && battrs.var[idim - 1] == VAR_K);
         for (size_t ill = 0; ill < battrs.shape[idim]; ill++) {
-            if (battrs.array[idim][ill] > MAX_POLE)
+            const FLOAT ell = battrs.array[idim][ill];
+            if (ell > MAX_POLE)
                 throw std::invalid_argument("count2: multipole ell above MAX_POLE requested");
+            if (kpoles && ell != 0. && ell != 2. && ell != 4.)
+                throw std::invalid_argument("count2: (k, pole) axes are implemented for ell = 0, 2 and 4 only");
         }
     }
     for (size_t idim = 0; idim < attrs.sattrs.ndim; idim++) {
@@ -85,9 +89,14 @@ inline void validate_count3(const Count3Attrs& attrs, const bool close) {
     if (poles12 != poles13)
         throw std::invalid_argument("count3: either both triplet legs carry a multipole axis or neither");
     if (poles12) {
+        // The ell list of a leg rides a buffer of MMAX_SIZE entries.
         for (const BinAttrs* battrs : {&attrs.battrs12, &attrs.battrs13}) {
-            if (battrs->max[1] > ELLMAX)
-                throw std::invalid_argument("count3: triplet multipoles are implemented up to ell = " + std::to_string(ELLMAX));
+            if (battrs->shape[1] > MMAX_SIZE)
+                throw std::invalid_argument("count3: too many multipoles requested");
+            for (size_t ill = 0; ill < battrs->shape[1]; ill++) {
+                if (battrs->array[1][ill] > ELLMAX)
+                    throw std::invalid_argument("count3: triplet multipoles are implemented up to ell = " + std::to_string(ELLMAX));
+            }
         }
     }
     if (close && attrs.battrs23.ndim > 0) {

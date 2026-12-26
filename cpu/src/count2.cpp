@@ -25,9 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <limits>
-#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -64,8 +62,7 @@ namespace hn = hwy::HWY_NAMESPACE;
 // exact below 2^53, they need no conversion, and the indices and the weights
 // of the pairs in range are then compressed with one permutation. AVX2 has no
 // conversion from double to int64, which Highway emulates at a cost, and the
-// one to int32 also narrows the mask (a fifth of the (s, mu) counts, either
-// way). In single precision, whose 24-bit mantissa cannot hold every index,
+// one to int32 also narrows the mask. In single precision, whose 24-bit mantissa cannot hold every index,
 // they are int32, of the same width.
 template <class D>
 using IndexTag = std::conditional_t<sizeof(hn::TFromD<D>) == sizeof(double), D, hn::Rebind<int32_t, D>>;
@@ -156,16 +153,6 @@ struct BinEdges {
     }
 };
 
-// mu is always linearly binned: every catalogue code in practice uses uniform
-// mu bins, and one non-uniform axis is enough to exercise the policy seam.
-template <class D, class Float>
-static HWY_INLINE Binned<D> MuIndex(D d, hn::VFromD<D> mu, const BinSpec<Float>& b) {
-    const auto t = (mu - hn::Set(d, b.lo)) * hn::Set(d, b.inv_step);
-    const auto ok = hn::And(hn::Ge(mu, hn::Set(d, b.lo)),
-                            hn::Lt(mu, hn::Set(d, b.hi)));
-    return {ClampIndex(d, hn::Floor(t), b.last), ok};
-}
-
 // Nearest-image convention. Valid because |dx| < 1.5 * boxsize always holds
 // for points inside the box, which Round then folds to the [-L/2, L/2) branch.
 template <class D>
@@ -230,9 +217,7 @@ struct PairBuffer {
 };
 
 // ScalarTail is compile-time: when false (plain w1 * w2 weighting) the whole
-// per-lane tail below is compiled OUT of the inner loop, keeping its codegen
-// identical to the pre-spin kernel -- carrying the dead branch cost the plain
-// path 2-8% in the A/B benchmark.
+// per-lane tail below is compiled out of the inner loop.
 template <class Float, int NDim, bool Poles, class SBin, LOS_TYPE LOS,
           bool Periodic, ScatterKind SC, bool ScalarTail>
 void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
@@ -278,7 +263,7 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
     // lanes take the shared scalar projection.
     const bool sp1 = !mesh1.e1.empty();
     const bool sp2 = !mesh2.e1.empty();
-    const bool has_spin = sp1 || sp2;
+    [[maybe_unused]] const bool has_spin = sp1 || sp2;
     const size_t nw = 1 + (sp1 ? 1 : 0) + (sp2 ? 1 : 0);
 
     // PIP (bitwise) and negative weighting stop the pair weight factorizing
@@ -287,17 +272,15 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
     // mirrors the CUDA add_weight2. Both apply only when both sides carry
     // the columns, like the CUDA kernel.
     const size_t nbit = a.nbitwise;
-    const bool has_bitwise = !mesh1.bw.empty() && !mesh2.bw.empty() && nbit;
-    const bool has_negative = !mesh1.nw.empty() && !mesh2.nw.empty();
-    const bool has_angular = a.angular_weight && a.angular_shape;
+    [[maybe_unused]] const bool has_bitwise = !mesh1.bw.empty() && !mesh2.bw.empty() && nbit;
+    [[maybe_unused]] const bool has_negative = !mesh1.nw.empty() && !mesh2.nw.empty();
+    [[maybe_unused]] const bool has_angular = a.angular_weight && a.angular_shape;
     // Pair selections veto a pair outright; they ride the tail so the plain
     // vector path needs no extra compare (and no extra instantiation).
-    const bool sel_s = a.sel_s;
-    const bool sel_theta = a.sel_theta;
+    [[maybe_unused]] const bool sel_s = a.sel_s;
+    [[maybe_unused]] const bool sel_theta = a.sel_theta;
     const double sel_s2_min = a.sel_s_min * a.sel_s_min;
     const double sel_s2_max = a.sel_s_max * a.sel_s_max;
-    (void)(has_spin || has_bitwise || has_negative || has_angular ||
-           sel_s || sel_theta);  // dispatch chose ScalarTail
     BitwiseWeight bitwise = {};
     IndexValue iv_bw = {};  // synthetic: columns at offset 0, stride nbit
     if (has_bitwise) {
@@ -498,8 +481,8 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
 
                                 // Declared unconditionally but written only
                                 // for poles; the compiler elides it entirely
-                                // otherwise. Hoisting `mu` itself out of this
-                                // block instead cost the 2D path 4-5%.
+                                // otherwise. mu stays inside this block, which
+                                // keeps the (s, mu) path fast.
                                 HWY_ALIGN Float
                                     mubuf[HWY_MAX_LANES_D(decltype(d))];
                                 if constexpr (NeedMu) {
@@ -551,13 +534,14 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
                                     if constexpr (NDim == 2) {
                                         if constexpr (Plain && SwapFlipsMu) {
                                             if (swap) {
-                                                const auto mres = MuIndex(d, hn::Neg(mu), mb);
+                                                // mu is always linearly binned.
+                                                const auto mres = BinLinear::Index(d, hn::Neg(mu), mu, mb);
                                                 ok_swapped = hn::And(ok, mres.ok);
                                                 idx_swapped = idx * hn::Set(di, static_cast<Index>(
                                                                   mb.nbins)) + mres.idx;
                                             }
                                         }
-                                        const auto mres = MuIndex(d, mu, mb);
+                                        const auto mres = BinLinear::Index(d, mu, mu, mb);
                                         ok = hn::And(ok, mres.ok);
                                         idx = idx * hn::Set(di, static_cast<
                                                             hn::TFromD<decltype(di)>>(
@@ -756,9 +740,8 @@ void Count2Impl(const Count2KernelArgs& a, const VectorMesh<Float>& mesh1,
     }
 }
 
-// Dispatch helpers for the runtime config to compile-time template parameters.
-// Highway does the SIMD dispatch at the outermost level; here, we're just dispatching
-// on our own config parameters.
+// These turn the runtime configuration into template parameters; Highway's
+// own dispatch picks the SIMD target outside them.
 
 template <class Float, int NDim, bool Poles, class SBin, LOS_TYPE LOS,
           bool Periodic>
@@ -830,8 +813,8 @@ static void DispatchLos(const Count2KernelArgs& a, const VectorMesh<Float>& mesh
 
 // The kernel for one precision, one shape and one s binning: each is compiled
 // in a part of its own, so that the parts compile in parallel. Multipoles ride
-// the s axis only ((s, pole)); the binding declines any other combination, so
-// Poles=true is never instantiated for NDim == 2.
+// the s axis only ((s, pole)); count2 sends any other combination to the
+// generic path, so Poles=true is never instantiated for NDim == 2.
 template <class Float, int NDim, bool Poles, class SBin>
 void Count2Entry(const Count2KernelArgs& a) {
     BinSpec<Float> sb, mb;
@@ -1139,18 +1122,6 @@ struct Bessel {
     double operator()(size_t ik) const { return scratch.bessel[ik]; }
 };
 
-// add_weight2, with the meshes and attributes of the plan.
-void add_weight2(double* counts,
-                 const double* sposition1, const double* sposition2,
-                 const double* position1, const double* position2,
-                 const double* value1, const double* value2,
-                 const GenericPlan& plan, GenericScratch& scratch) {
-    const Count2Attrs& attrs = *plan.attrs;
-    pairmath::add_weight2(PlainAdd{counts}, Bessel{plan, scratch}, sposition1, sposition2, position1, position2, value1, value2,
-                          plan.mesh1->index_value, plan.mesh2->index_value, attrs.battrs, attrs.wattrs, attrs.mattrs,
-                          attrs.spattrs, plan.layout);
-}
-
 }  // namespace
 
 
@@ -1170,15 +1141,15 @@ GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, s
     axis.guard = kGenericGuard * std::max(std::abs(axis.min), std::abs(axis.max));
     const double index_rounding = 1e-14 * static_cast<double>(nbins + 1);
     if (bin == BIN_LIN) {
-        axis.step = edges[1] - edges[0];
-        axis.inverse_step = 1. / axis.step;
-        axis.guard_index = axis.guard / std::abs(axis.step) + index_rounding;
+        const double step = edges[1] - edges[0];
+        axis.inverse_step = 1. / step;
+        axis.guard_index = axis.guard / std::abs(step) + index_rounding;
     }
     else if (bin == BIN_LOG && axis.min > 0.) {
-        axis.logstep = std::log(edges[1] / edges[0]);
-        axis.inverse_step = 1. / axis.logstep;
+        const double logstep = std::log(edges[1] / edges[0]);
+        axis.inverse_step = 1. / logstep;
         const double log_rounding = 1e-15 * (1. + std::abs(std::log(axis.max / axis.min)));
-        axis.guard_index = (axis.guard / axis.min + log_rounding) / std::abs(axis.logstep) + index_rounding;
+        axis.guard_index = (axis.guard / axis.min + log_rounding) / std::abs(logstep) + index_rounding;
     }
     else if (bin != BIN_CUSTOM) {
         axis.scalar_only = true;
@@ -1189,7 +1160,6 @@ GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, s
 GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
                               const Count2PoleLayout& layout) {
     constexpr double kInfinity = std::numeric_limits<double>::infinity();
-    constexpr double kGuard = kGenericGuard;
     // The margin of the culls, relative to the squared separation bounds.
     constexpr double kCullMargin = 1e-10;
 
@@ -1270,7 +1240,7 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     double s2_scale = 0.;
     for (const double bound : {plan.s2_min, plan.s2_max})
         if (std::isfinite(bound)) s2_scale = std::max(s2_scale, std::abs(bound));
-    plan.s2_guard = kGuard * s2_scale;
+    plan.s2_guard = kGenericGuard * s2_scale;
 
     // The second catalogue's coordinates, SoA, as far as the sweep reads them.
     const bool with_mu = layout.required_mu || layout.required_mu2;
@@ -1309,8 +1279,10 @@ void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, 
         if (!is_selected_pair(sposition1, mesh_sposition(mesh2, jj), position1, mesh_position(mesh2, jj),
                               attrs.sattrs, attrs.mattrs))
             continue;
-        add_weight2(counts, sposition1, mesh_sposition(mesh2, jj), position1, mesh_position(mesh2, jj),
-                    value1, mesh_value(mesh2, jj), plan, scratch);
+        pairmath::add_weight2(PlainAdd{counts}, Bessel{plan, scratch}, sposition1, mesh_sposition(mesh2, jj),
+                              position1, mesh_position(mesh2, jj), value1, mesh_value(mesh2, jj),
+                              mesh1.index_value, mesh2.index_value, attrs.battrs, attrs.wattrs, attrs.mattrs,
+                              attrs.spattrs, plan.layout);
     }
 
     if (plan.plain_weights) {
@@ -1347,9 +1319,7 @@ void count2_generic(const Count2Args& args) {
 
     const Count2PoleLayout layout =
         make_count2_pole_layout(mesh1.index_value, mesh2.index_value, args.attrs.battrs, args.attrs.spattrs);
-    char raw_names[MAX_NWEIGHT][SIZE_NAME];
-    const size_t nweights = get_count2_weight_names(mesh1.index_value, mesh2.index_value, raw_names);
-    const size_t csize = nweights * layout.split_size * layout.nbins;
+    const size_t csize = layout.csize;
     const GenericPlan plan = make_generic_plan(args.attrs, mesh1, mesh2, layout);
 
     const auto t1 = Clock::now();
@@ -1449,8 +1419,14 @@ struct Columns {
     std::vector<double> weight, spin, bitwise_weight, negative_weight;
     std::vector<size_t> split;
 
-    explicit Columns(const Particles& particles) : split(extract_splits(particles)) {
+    explicit Columns(const Particles& particles) {
         const IndexValue& index_value = particles.index_value;
+        // The jackknife labels ride the packed double values as 64-bit integers.
+        if (index_value.size_split) {
+            split.resize(particles.size);
+            for (size_t i = 0; i < particles.size; i++)
+                split[i] = static_cast<size_t>(pairmath::get_split_label(&particles.values[i * index_value.size], index_value));
+        }
         auto column = [&](size_t iparticle, size_t start) {
             return particles.values[iparticle * index_value.size + start];
         };
@@ -1482,9 +1458,6 @@ struct Columns {
     }
 };
 
-template <typename T>
-T* data_or_null(std::vector<T>& vector) { return vector.empty() ? nullptr : vector.data(); }
-
 }  // namespace
 
 void count2(const Count2Args& args, const Count2Tuning& tuning) {
@@ -1495,17 +1468,32 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     const SelectionAttrs& sattrs = args.attrs.sattrs;
     const SplitAttrs& spattrs = args.attrs.spattrs;
 
+    // The vectorised kernel serves s, (s, mu) with linear mu bins and (s, pole)
+    // on a cartesian mesh. Which second axis: mu bins, or the multipoles.
+    // ndim == 2 alone is ambiguous, as (s, pole) has ndim 2 as well.
+    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
+    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
+    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_POLE);
+    bool vectorized = (mattrs.type == MESH_CARTESIAN) && (with_s || with_mu || with_poles);
+    if (spattrs.nsplits || p1.index_value.size_split || p2.index_value.size_split) {
+        // Jackknife splits choose the histogram of a pair, which the kernel
+        // does for the w1 * w2 weighting, without selections or multipoles.
+        const IndexValue &index_value1 = p1.index_value, &index_value2 = p2.index_value;
+        const bool with_splits = spattrs.mode == SPLIT_JACKKNIFE && spattrs.nsplits &&
+                                 index_value1.size_split && index_value2.size_split;
+        const bool plain = !(index_value1.size_spin || index_value2.size_spin ||
+                             (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) ||
+                             (index_value1.size_negative_weight && index_value2.size_negative_weight) ||
+                             wattrs.angular.size || sattrs.ndim);
+        vectorized = vectorized && with_splits && plain && !with_poles;
+    }
     // Anything the vectorised kernel does not cover (theta, rp, pi or k axes,
-    // the angular mesh) goes to the generic path; the tuning has no effect there.
-    if (!is_vectorized(p1.index_value, p2.index_value, battrs, wattrs, sattrs, mattrs, spattrs)) {
+    // the angular mesh) goes to the generic path, which is slower but complete;
+    // the tuning has no effect there.
+    if (!vectorized) {
         count2_generic(args);
         return;
     }
-
-    // Which second axis: mu bins, or the multipoles. ndim == 2 alone is
-    // ambiguous, as (s, pole) has ndim 2 as well.
-    const bool with_mu = (battrs.ndim == 2 && battrs.var[1] == VAR_MU);
-    const bool with_poles = (battrs.ndim == 2 && battrs.var[1] == VAR_POLE);
 
     Count2KernelArgs a;
     a.pos1 = p1.positions;
@@ -1514,8 +1502,8 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     a.n2 = p2.size;
 
     Columns columns1(p1), columns2(p2);
-    a.w1 = data_or_null(columns1.weight);
-    a.w2 = data_or_null(columns2.weight);
+    a.w1 = columns1.weight.empty() ? nullptr : columns1.weight.data();
+    a.w2 = columns2.weight.empty() ? nullptr : columns2.weight.data();
     if (!columns1.spin.empty()) {
         a.spin1 = columns1.spin.data();
         a.spin_order1 = static_cast<int>(wattrs.spin[0]);
@@ -1569,7 +1557,7 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     }
     // Multipoles: the array holds the ell values (not edges), and they are the
     // fastest output axis. ells_even picks set_legendre's even-only closed
-    // forms; anything else takes the full recursion, exactly as on the GPU.
+    // forms; anything else takes the full recursion, as on the GPU.
     std::vector<int> ells;
     if (with_poles) {
         for (size_t ill = 0; ill < battrs.shape[1]; ill++)

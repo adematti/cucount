@@ -1,7 +1,6 @@
 #include "common.h"
 #include "count2.h"
 #include "cmath.h"
-#include "count3close.h"
 #include "count3.h"
 #include "count3_batch.h"
 
@@ -41,20 +40,15 @@ static __device__ __constant__ Count3PbarRecursion device_pbar;
 // Threads of the phase 1 kernel, one block per primary; also the cells of a
 // chunk of the sweep, whose particles the threads share.
 #define COUNT3_HISTOGRAM_THREADS 512
-// Phase 2: tiles of GEMM_TILE x GEMM_TILE products, GEMM_DEPTH primaries of
-// the batch at a time, 256 threads with 4 x 4 products each; the batch is split
-// until there are at least GEMM_MIN_BLOCKS blocks, each part GEMM_MIN_PART deep.
+// Phase 2 computes the products in tiles of COUNT3_GEMM_TILE x COUNT3_GEMM_TILE,
+// COUNT3_GEMM_DEPTH primaries of the batch at a time, with COUNT3_GEMM_THREADS
+// threads of 4 x 4 products each; it splits the batch until there are at least
+// COUNT3_GEMM_MIN_BLOCKS blocks, each part at least COUNT3_GEMM_MIN_PART deep.
 #define COUNT3_GEMM_TILE 64
 #define COUNT3_GEMM_DEPTH 16
 #define COUNT3_GEMM_THREADS 256
 #define COUNT3_GEMM_MIN_BLOCKS 512
 #define COUNT3_GEMM_MIN_PART 256
-
-
-__device__ inline FLOAT get_primary_weight(const Mesh &mesh1, size_t i1)
-{
-    return cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value);
-}
 
 
 // ============================================================================
@@ -64,7 +58,8 @@ __device__ inline FLOAT get_primary_weight(const Mesh &mesh1, size_t i1)
 __global__ void count3_count_primaries_kernel(Mesh mesh1, unsigned int *chunk_counts)
 {
     const size_t i1 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const int selected = (i1 < mesh1.total_nparticles) && (get_primary_weight(mesh1, i1) != (FLOAT)0.);
+    const int selected = (i1 < mesh1.total_nparticles)
+        && (cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value) != (FLOAT)0.);
     const int count = __syncthreads_count(selected);
     if (threadIdx.x == 0) chunk_counts[blockIdx.x] = (unsigned int)count;
 }
@@ -74,7 +69,8 @@ __global__ void count3_list_primaries_kernel(Mesh mesh1, const unsigned int *chu
 {
     __shared__ unsigned int warp_counts[COUNT3_SELECT_THREADS / 32];
     const size_t i1 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const bool selected = (i1 < mesh1.total_nparticles) && (get_primary_weight(mesh1, i1) != (FLOAT)0.);
+    const bool selected = (i1 < mesh1.total_nparticles)
+        && (cucount::pairmath::get_particle_weight(&(mesh1.values[mesh1.index_value.size * i1]), mesh1.index_value) != (FLOAT)0.);
     const unsigned int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned int ballot = __ballot_sync(0xffffffff, selected);
     if (lane == 0) warp_counts[warp] = __popc(ballot);
@@ -180,7 +176,7 @@ __device__ inline void add_pair_weight(
         return;
     }
 
-    const int ibin = get_bin_index(&battrs, 0, value);
+    const int ibin = cucount::pairmath::get_sep_bin_index(value, battrs.array[0], (int)battrs.shape[0], battrs.bin[0], true);
     if (ibin < 0) return;
 
     FLOAT weight = cucount::pairmath::get_particle_weight(value2, leg.mesh.index_value);
@@ -277,16 +273,16 @@ __device__ inline void sweep_leg(
 
     for (size_t cell0 = 0; cell0 < ncells; cell0 += blockDim.x) {
         const size_t icell_local = cell0 + threadIdx.x;
-        unsigned long long np = 0ull, cum = 0ull;
+        unsigned long long cell_nparticles = 0ull, cell_first_particle = 0ull;
         if (icell_local < ncells) {
             const size_t icell = get_window_cell(mattrs, window, (int)icell_local);
-            cum = mesh.cumnparticles[icell];
-            np = mesh.cumnparticles[icell + 1] - cum;
+            cell_first_particle = mesh.cumnparticles[icell];
+            cell_nparticles = mesh.cumnparticles[icell + 1] - cell_first_particle;
         }
         unsigned long long total;
-        const unsigned long long start = block_exclusive_scan(np, warp_sums, &total);
+        const unsigned long long start = block_exclusive_scan(cell_nparticles, warp_sums, &total);
         cell_start[threadIdx.x] = start;
-        cell_first[threadIdx.x] = cum;
+        cell_first[threadIdx.x] = cell_first_particle;
         __syncthreads();
 
         const int nchunk = (int)MIN((size_t)blockDim.x, ncells - cell0);
@@ -334,7 +330,7 @@ __global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_ker
     const size_t i1 = primaries[start + row];
     FLOAT *position1 = &(legs.mesh1.positions[NDIM * i1]);
     FLOAT *sposition1 = &(legs.mesh1.spositions[NDIM * i1]);
-    const FLOAT w1 = get_primary_weight(legs.mesh1, i1);
+    const FLOAT w1 = cucount::pairmath::get_particle_weight(&(legs.mesh1.values[legs.mesh1.index_value.size * i1]), legs.mesh1.index_value);
 
     FLOAT local_frame[3][NDIM];
     build_los_frame(sposition1, get_count3_los(legs.leg12.battrs, legs.leg13.battrs), local_frame);
@@ -384,8 +380,7 @@ static size_t count3_gemm_nparts(size_t ntiles, size_t depth)
 {
     if (ntiles == 0) return 1;
     size_t nparts = (COUNT3_GEMM_MIN_BLOCKS + ntiles - 1) / ntiles;
-    nparts = std::min(nparts, std::max<size_t>(depth / COUNT3_GEMM_MIN_PART, 1));
-    return std::max<size_t>(nparts, 1);
+    return std::min(nparts, std::max<size_t>(depth / COUNT3_GEMM_MIN_PART, 1));
 }
 
 
@@ -498,8 +493,7 @@ static size_t round_up_even(size_t count) { return count + (count % 2); }
 
 size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1)
 {
-    BinAttrs battrs23;
-    memset(&battrs23, 0, sizeof(BinAttrs));
+    const BinAttrs battrs23 = {};
     const Count3PoleLayout layout = make_count3_pole_layout(attrs.battrs12, attrs.battrs13, battrs23, attrs.ells);
     const Count3Batch batch = make_count3_batch(layout, attrs.battrs12, attrs.battrs13, count3_same_legs(attrs));
     if (batch.norders == 0 || nparticles1 == 0) return 0;
@@ -537,8 +531,7 @@ void count3(
     DeviceMemoryBuffer *buffer,
     cudaStream_t stream)
 {
-    BinAttrs battrs23;
-    memset(&battrs23, 0, sizeof(BinAttrs));
+    const BinAttrs battrs23 = {};
 
     const Count3PoleLayout layout = make_count3_pole_layout(attrs.battrs12, attrs.battrs13, battrs23, attrs.ells);
     const Count3Batch batch = make_count3_batch(layout, attrs.battrs12, attrs.battrs13, count3_same_legs(attrs));

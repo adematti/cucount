@@ -404,7 +404,7 @@ def test_corrfunc_cutsky(mode='smu'):
             kw = dict()
         else:
             from cucount.numpy import Particles, WeightAttrs, MeshAttrs, count2
-            kw = dict(nthreads=nthreads)
+            kw = dict(tuning={'nthreads': nthreads})
         t0 = time.time()
         particles1 = Particles(positions1, weights1)
         particles2 = Particles(positions2, weights2)
@@ -464,7 +464,7 @@ def test_corrfunc_cubic(mode='smu'):
             kw = dict()
         else:
             from cucount.numpy import Particles, WeightAttrs, MeshAttrs, count2
-            kw = dict(nthreads=nthreads)
+            kw = dict(tuning={'nthreads': nthreads})
         t0 = time.time()
         particles1 = Particles(positions1, weights1)
         particles2 = Particles(positions2, weights2)
@@ -562,7 +562,7 @@ def test_jax(distributed=False):
     if distributed: jax.distributed.initialize()
 
     def count_jax_manual():
-        from jax.experimental.shard_map import shard_map
+        from cucount.jax import shard_map
         from jax.sharding import Mesh, PartitionSpec as P
 
         from cucount.jax import count2, Particles, BinAttrs, SelectionAttrs, MeshAttrs, setup_logging
@@ -670,31 +670,15 @@ assert np.asarray(counts['weight']).sum() > 0
 
 
 def test_popcount():
-    # Create a lookup table for set bits per byte
-    _popcount_lookuptable = np.array([bin(i).count('1') for i in range(256)], dtype=np.int32)
-
-    def popcount_ref(*arrays):
-        """
-        Return number of 1 bits in each value of input array.
-        Inspired from https://github.com/numpy/numpy/issues/16325.
-        """
-        # if not np.issubdtype(array.dtype, np.unsignedinteger):
-        #     raise ValueError('input array must be an unsigned int dtype')
-        toret = _popcount_lookuptable[arrays[0].view((np.uint8, (arrays[0].dtype.itemsize,)))].sum(axis=-1)
-        for array in arrays[1:]: toret += popcount(array)
-        return toret
-
     from jax import numpy as jnp
-
-    def popcount(*arrays):
-        return sum(jnp.bitwise_count(array) for array in arrays)
+    from cucount.numpy import popcount
 
     rng = np.random.RandomState(seed=42)
-    size = 100
-    arrays = [rng.randint(0, 0xffffffff, size, dtype=np.uint64) for i in range(6)]
-    count_ref = popcount_ref(*arrays)
-    count = popcount(*arrays)
-    assert np.allclose(count, count_ref)
+    arrays = [rng.randint(0, 0xffffffff, 100, dtype=np.uint64) for i in range(6)]
+    # The reference counts the 1 bits of the binary representation of each value
+    count_ref = sum(np.array([bin(value).count('1') for value in array]) for array in arrays)
+    assert np.array_equal(popcount(*arrays), count_ref)
+    assert np.array_equal(popcount(*arrays, np=jnp), count_ref)
 
 
 def test_analytic():
@@ -967,7 +951,7 @@ def test_kmeans_subsampler():
 
     particles = particles_cartesian()
     weights = np.random.uniform(0.5, 1.5, particles.positions.shape[0])
-    particles.weights = weights
+    particles = Particles(particles.positions, weights=weights)
     subsampler = KMeansSubsampler(particles=particles, nsplits=4,
                                     random_state=42)
     assert subsampler.kmeans is not None

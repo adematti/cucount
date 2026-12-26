@@ -1,16 +1,18 @@
 #ifndef _CUCOUNT_ATTRS_
 #define _CUCOUNT_ATTRS_
 
-// Python-facing attribute classes (BinAttrs, SelectionAttrs, WeightAttrs,
-// MeshAttrs, SplitAttrs) and their helpers. Pure host C++ over the type
-// definitions in common.h: compiled into the CUDA extensions AND, with
-// CUCOUNT_NO_CUDA defined, into the CUDA-free cucount_attrs extension, so a
-// build without nvcc still serves the full attrs layer. Every extension
-// registers these module_local; instances still cast across modules through
-// pybind's foreign module_local loading (the jax frontend has always relied
-// on this to hand cucount-module attrs to ffi_cucount).
+// The Python-facing attribute classes (BinAttrs, SelectionAttrs, WeightAttrs,
+// MeshAttrs, SplitAttrs, Particles) and their helpers, in host C++ over the
+// types of common.h. Every extension compiles them (cucountlib.attrs, .cpu,
+// .cuda, .ffi_cpu and .ffi_cuda), the CPU ones with CUCOUNT_NO_CUDA defined,
+// and registers them module_local; instances still cast across modules
+// through pybind's foreign module_local loading.
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #include <pybind11/pybind11.h>
@@ -24,16 +26,16 @@ namespace py = pybind11;
 
 
 // Set the global logging level from a string
-void setup_logging(const std::string& level_str) {
-    std::string lvl = level_str;
-    std::transform(lvl.begin(), lvl.end(), lvl.begin(), ::tolower);
-    if (lvl == "debug") {
+inline void setup_logging(const std::string& level_str) {
+    std::string level = level_str;
+    std::transform(level.begin(), level.end(), level.begin(), ::tolower);
+    if (level == "debug") {
         global_log_level = LOG_LEVEL_DEBUG;
-    } else if (lvl == "info") {
+    } else if (level == "info") {
         global_log_level = LOG_LEVEL_INFO;
-    } else if (lvl == "warn" || lvl == "warning") {
+    } else if (level == "warn" || level == "warning") {
         global_log_level = LOG_LEVEL_WARN;
-    } else if (lvl == "error") {
+    } else if (level == "error") {
         global_log_level = LOG_LEVEL_ERROR;
     } else {
         throw std::invalid_argument("Unknown log level: " + level_str);
@@ -41,7 +43,7 @@ void setup_logging(const std::string& level_str) {
 }
 
 
-VAR_TYPE string_to_var_type(const std::string& var_name) {
+inline VAR_TYPE string_to_var_type(const std::string& var_name) {
     if (var_name == "") return VAR_NONE;
     if (var_name == "s") return VAR_S;
     if (var_name == "mu") return VAR_MU;
@@ -55,7 +57,7 @@ VAR_TYPE string_to_var_type(const std::string& var_name) {
 
 
 // inverse mapping for VAR_TYPE -> string
-std::string var_type_to_string(VAR_TYPE var_type) {
+inline std::string var_type_to_string(VAR_TYPE var_type) {
     switch (var_type) {
         case VAR_NONE: return "";
         case VAR_S: return "s";
@@ -70,7 +72,7 @@ std::string var_type_to_string(VAR_TYPE var_type) {
 }
 
 
-LOS_TYPE string_to_los_type(const std::string& los_name) {
+inline LOS_TYPE string_to_los_type(const std::string& los_name) {
     if (los_name == "") return LOS_NONE;
     if (los_name == "firstpoint") return LOS_FIRSTPOINT;
     if (los_name == "endpoint") return LOS_ENDPOINT;
@@ -83,7 +85,7 @@ LOS_TYPE string_to_los_type(const std::string& los_name) {
 
 
 // inverse mapping for LOS_TYPE -> string
-std::string los_type_to_string(LOS_TYPE los_type) {
+inline std::string los_type_to_string(LOS_TYPE los_type) {
     switch (los_type) {
         case LOS_NONE: return "";
         case LOS_FIRSTPOINT: return "firstpoint";
@@ -115,7 +117,7 @@ struct BinAttrs_py {
     std::vector<VAR_TYPE> var;
     std::vector<LOS_TYPE> los;
     std::vector<BIN_TYPE> bin;
-    std::vector<py::array_t<FLOAT>> array; // New member: list of arrays for each bin
+    std::vector<py::array_t<FLOAT>> array; // The edges of each variable (the values for pole and k)
 
     // Constructor that takes a Python dictionary
     BinAttrs_py(const py::kwargs& kwargs) {
@@ -126,6 +128,20 @@ struct BinAttrs_py {
             VAR_TYPE v = string_to_var_type(var_name);
             var.push_back(v);
             bool los_required = ((v == VAR_MU) || (v == VAR_RP) || (v == VAR_PI) || (v == VAR_POLE));
+
+            // The edges min + i * step up to max, computed rather than accumulated, so that rounding drops no edge.
+            auto push_linear_edges = [&](FLOAT edge_min, FLOAT edge_max, FLOAT edge_step) {
+                if (!(edge_step > 0.) || edge_max < edge_min)
+                    throw std::invalid_argument("Invalid (min, max, step) for key: " + var_name + ", expected step > 0 and max >= min");
+                const size_t nedges = static_cast<size_t>(std::floor((edge_max - edge_min) / edge_step + 1e-9)) + 1;
+                std::vector<FLOAT> edges(nedges);
+                for (size_t iedge = 0; iedge < nedges; iedge++) edges[iedge] = edge_min + iedge * edge_step;
+                min.push_back(edge_min);
+                max.push_back(edge_max);
+                step.push_back(edge_step);
+                array.push_back(py::array_t<FLOAT>(edges.size(), edges.data()));
+                bin.push_back(BIN_LIN);
+            };
 
             // Handle different types of values
             if ((py::isinstance<py::array>(item.second)) && (!los_required)) {
@@ -141,27 +157,13 @@ struct BinAttrs_py {
                 auto tuple = py::cast<py::tuple>(item.second);
                 if ((tuple.size() == 3) && (!los_required)) {
                     // Case: {key: (FLOAT, FLOAT, FLOAT)}
-                    min.push_back(py::cast<FLOAT>(tuple[0]));
-                    max.push_back(py::cast<FLOAT>(tuple[1]));
-                    step.push_back(py::cast<FLOAT>(tuple[2]));
+                    push_linear_edges(py::cast<FLOAT>(tuple[0]), py::cast<FLOAT>(tuple[1]), py::cast<FLOAT>(tuple[2]));
                     los.push_back(LOS_NONE);
-                    std::vector<FLOAT> barray;
-                    for (FLOAT value = min.back(); value <= max.back(); value += step.back()) barray.push_back(value);
-                    py::array_t<FLOAT> py_array(barray.size(), barray.data());
-                    array.push_back(py_array);
-                    bin.push_back(BIN_LIN);
                 }
                 else if ((tuple.size() == 4) && (los_required)) {
                     // Case: {key: (FLOAT, FLOAT, FLOAT, string)}
-                    min.push_back(py::cast<FLOAT>(tuple[0]));
-                    max.push_back(py::cast<FLOAT>(tuple[1]));
-                    step.push_back(py::cast<FLOAT>(tuple[2]));
+                    push_linear_edges(py::cast<FLOAT>(tuple[0]), py::cast<FLOAT>(tuple[1]), py::cast<FLOAT>(tuple[2]));
                     los.push_back(string_to_los_type(py::cast<std::string>(tuple[3])));
-                    std::vector<FLOAT> barray;
-                    for (FLOAT value = min.back(); value <= max.back(); value += step.back()) barray.push_back(value);
-                    py::array_t<FLOAT> py_array(barray.size(), barray.data());
-                    array.push_back(py_array);
-                    bin.push_back(BIN_LIN);
                 } else if ((tuple.size() == 2) && (los_required)) {
                     // Case: {key: (numpy array, string)}
                     auto edges = py::cast<py::array_t<FLOAT>>(tuple[0]);
@@ -279,14 +281,10 @@ struct BinAttrs_py {
             battrs.array[i] = array[i].mutable_data();
             battrs.step[i] = step[i];
             battrs.bin[i] = BIN_CUSTOM;
-            if (is_linear(battrs.array[i], sizes[i], step[i])) {
+            if (is_linear(battrs.array[i], battrs.asize[i], step[i])) {
                 battrs.bin[i] = BIN_LIN;
-                //battrs.array[i] = nullptr;
-                //battrs.asize[i] = 0;
-            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > (FLOAT)0.) && is_log(battrs.array[i], sizes[i])) {
+            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > (FLOAT)0.) && is_log(battrs.array[i], battrs.asize[i])) {
                 battrs.bin[i] = BIN_LOG;
-                //battrs.array[i] = nullptr;
-                //battrs.asize[i] = 0;
             }
         }
         return battrs;
@@ -314,7 +312,7 @@ struct SelectionAttrs_py {
             min.push_back(std::get<0>(range_tuple));
             max.push_back(std::get<1>(range_tuple));
         }
-        // Selection support is currently limited: require VAR_THETA only.
+        // Only theta and s selections are implemented.
         for (size_t i = 0; i < var.size(); ++i) {
             if (var[i] != VAR_THETA && var[i] != VAR_S) {
                 throw std::invalid_argument(
@@ -523,18 +521,7 @@ struct WeightAttrs_py {
             wattrs.spin[i] = i < spin.size() ? spin[i] : 0;
         }
 
-        // Angular
-        for (size_t i = 0; i < MAX_NBIN; i++) {
-            wattrs.angular.sep[i] = nullptr;
-            wattrs.angular.sep_is_edges[i] = false;
-            wattrs.angular.bin[i] = BIN_CUSTOM;
-            wattrs.angular.shape[i] = 0;
-        }
-
-        wattrs.angular.weight = nullptr;
-        wattrs.angular.size = 0;
-        wattrs.angular.ndim = 0;
-
+        // Angular weights. An axis is linear or logarithmic only if all its edges (or points) are.
         if (angular_weight.size()) {
             py::buffer_info winfo = angular_weight.request();
 
@@ -546,16 +533,15 @@ struct WeightAttrs_py {
                 wattrs.angular.sep[i] = angular_sep[i].mutable_data();
                 wattrs.angular.sep_is_edges[i] = angular_sep_is_edges[i];
                 wattrs.angular.shape[i] = static_cast<size_t>(winfo.shape[i]);
-                wattrs.angular.bin[i] = BIN_CUSTOM;
 
                 const FLOAT *sep = wattrs.angular.sep[i];
                 const size_t shape = wattrs.angular.shape[i];
                 const size_t nbins = wattrs.angular.sep_is_edges[i] ? shape : shape - 1;
 
                 if (sep && nbins >= 1) {
-                    if (is_linear(sep, nbins, sep[1] - sep[0])) {
+                    if (is_linear(sep, nbins + 1, sep[1] - sep[0])) {
                         wattrs.angular.bin[i] = BIN_LIN;
-                    } else if ((nbins > 1000) && (sep[0] > (FLOAT)0.) && is_log(sep, nbins)) {
+                    } else if ((nbins > 1000) && (sep[0] > (FLOAT)0.) && is_log(sep, nbins + 1)) {
                         wattrs.angular.bin[i] = BIN_LOG;
                     }
                 }
@@ -641,20 +627,11 @@ struct MeshAttrs_py {
 };
 
 
-// Helper functions for SPLIT_TYPE conversion
-SPLIT_TYPE string_to_split_type(const std::string& split_name) {
+// Helper function for SPLIT_TYPE conversion
+inline SPLIT_TYPE string_to_split_type(const std::string& split_name) {
     if (split_name == "jackknife") return SPLIT_JACKKNIFE;
     if (split_name == "none") return SPLIT_NONE;
     throw std::invalid_argument("Invalid SPLIT_TYPE string: " + split_name);
-}
-
-
-std::string split_type_to_string(SPLIT_TYPE split_type) {
-    switch (split_type) {
-        case SPLIT_JACKKNIFE: return "jackknife";
-        case SPLIT_NONE: return "none";
-        default: return "none";
-    }
 }
 
 
@@ -722,19 +699,13 @@ inline int close_pair_code(py::tuple close_pair) {
     return code;
 }
 
-inline bool attrs_is_contiguous(py::array array) {
-    return array.flags() & py::array::c_style;
-}
-
-
-// Expose the Particles struct to Python: positions plus the packed values
-// array laid out by IndexValue (spin components, individual weights, bitwise
-// weights, in this order). Both backends consume this identical layout.
-// NB: We could have made this more Pythonic, with arguments "spin_values", "individual_weights", "bitwise_weights", etc.
-// But for simplicity, and given we also have ffi_bind.cu, let's differ this to pure Python
+// Expose the Particles struct to Python: the (N, 3) positions plus the
+// packed values, laid out by IndexValue as split labels, spin components,
+// individual weights, bitwise weights and negative weights, in this order.
+// Both backends consume this identical layout.
 struct Particles_py {
     py::array_t<FLOAT> positions;
-    py::array_t<FLOAT> values; // Optional spin values array
+    py::array_t<FLOAT> values; // The packed values, (N, index_value.size), empty without values
     IndexValue index_value;
 
     Particles_py(py::array_t<FLOAT> positions_, py::array_t<FLOAT> values_ = py::none(),
@@ -744,7 +715,9 @@ struct Particles_py {
         this->index_value = get_index_value(size_split, size_spin, size_individual_weight, size_bitwise_weight, size_negative_weight);
 
         // Ensure positions are C-contiguous
-        if (!attrs_is_contiguous(this->positions)) this->positions = py::array_t<FLOAT>(this->positions.attr("copy")());
+        if (!(this->positions.flags() & py::array::c_style)) this->positions = py::array_t<FLOAT>(this->positions.attr("copy")());
+        if (this->positions.ndim() != 2 || this->positions.shape(1) != NDIM)
+            throw std::invalid_argument("Particles_py: positions must have shape (N, " + std::to_string(NDIM) + ")");
         size_t npositions = this->positions.shape(0);
 
         if (this->index_value.size) {
@@ -753,17 +726,18 @@ struct Particles_py {
                     "Particles_py: non-trivial values are indicated with size_*, but input values are empty");
             }
             auto array = py::cast<py::array_t<FLOAT>>(values_);
-            if (!attrs_is_contiguous(array)) array = py::array_t<FLOAT>(array.attr("copy")());
+            if (!(array.flags() & py::array::c_style)) array = py::array_t<FLOAT>(array.attr("copy")());
             if (array.shape(0) != npositions) {
                 throw std::invalid_argument(
                     "Particles_py: positions and values must have the same length, but got positions.shape(0) = " +
                     std::to_string(npositions) + " and values.shape(0) = " + std::to_string(array.shape(0))
                 );
             }
-            if (array.shape(1) < this->index_value.size) {
+            // Every consumer strides the rows by index_value.size.
+            if (array.ndim() != 2 || static_cast<size_t>(array.shape(1)) != this->index_value.size) {
                 throw std::invalid_argument(
-                    "Particles_py: expected values with values.shape(1) >= " +
-                    std::to_string(this->index_value.size) + " but only got values.shape(1) = " + std::to_string(array.shape(1))
+                    "Particles_py: expected values with values.shape(1) = " +
+                    std::to_string(this->index_value.size) + " but got values.ndim() = " + std::to_string(array.ndim())
                 );
             }
             this->values = array;
@@ -787,8 +761,8 @@ struct Particles_py {
 };
 
 
-// One registration used by every extension (cucount, ffi_cucount,
-// cucount_attrs), so the bindings cannot drift apart.
+// One registration used by every extension (cucountlib.attrs, .cpu, .cuda,
+// .ffi_cpu and .ffi_cuda), so the bindings cannot drift apart.
 inline void register_attrs(py::module_ &m) {
     py::class_<Particles_py>(m, "Particles", py::module_local())
     .def(py::init<py::array_t<FLOAT>, py::array_t<FLOAT>, int, int, int, int, int>(),
@@ -801,8 +775,7 @@ inline void register_attrs(py::module_ &m) {
          py::arg("size_negative_weight") = 0)
     .def_property_readonly("size", &Particles_py::size)
     .def_readonly("positions", &Particles_py::positions)
-    .def_readonly("values", &Particles_py::values)
-    .def_readonly("index_value", &Particles_py::index_value);
+    .def_readonly("values", &Particles_py::values);
 
     py::class_<BinAttrs_py>(m, "BinAttrs", py::module_local())
         .def(py::init<py::kwargs>()) // Accept Python kwargs

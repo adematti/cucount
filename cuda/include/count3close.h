@@ -1,12 +1,7 @@
 #ifndef _CUCOUNT_COUNT3CLOSE_
 #define _CUCOUNT_COUNT3CLOSE_
 
-#include <math.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <sm_20_atomic_functions.h>
 #include "common.h"
-#include "layout.h"
 #include "args.h"
 
 
@@ -15,10 +10,6 @@ typedef enum {
     CLOSE_PAIR_13,
     CLOSE_PAIR_23
 } CLOSE_PAIR;
-
-
-// Count3PoleLayout and make_count3_pole_layout live in the shared
-// include/layout.h.
 
 
 void count3close(

@@ -26,14 +26,8 @@ inline void set_meshes(const Particles* particles, const MeshAttrs* mattrs, cons
                        Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream)
 {
     for (size_t imesh = 0; imesh < MAX_NMESH; imesh++) meshes[imesh] = Mesh{};
-    for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) {
-        // set_mesh builds every catalogue of its list with one mesh attrs.
-        Particles list_particles[MAX_NMESH] = {};
-        Mesh list_mesh[MAX_NMESH] = {};
-        list_particles[0] = particles[icatalogue];
-        set_mesh(list_particles, list_mesh, mattrs[icatalogue], membuffer, stream);
-        meshes[icatalogue] = list_mesh[0];
-    }
+    for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+        meshes[icatalogue] = set_mesh(particles[icatalogue], mattrs[icatalogue], membuffer, stream);
 }
 
 #endif

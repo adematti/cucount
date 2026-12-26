@@ -23,13 +23,7 @@ namespace pairmath {
 // The jackknife label of a particle, a 64-bit integer that rides the
 // double-valued wire format reinterpreted, like every other packed column.
 CUCOUNT_HOST_DEVICE inline long get_split_label(const double *value, const IndexValue &index_value) {
-#if defined(__CUDA_ARCH__)
-    return *((const long *)&value[index_value.start_split]);
-#else
-    long label;
-    memcpy(&label, &value[index_value.start_split], sizeof(long));
-    return label;
-#endif
+    return get_packed_long(&value[index_value.start_split]);
 }
 
 
@@ -103,8 +97,8 @@ CUCOUNT_HOST_DEVICE inline void accumulate_weight2(Add &&add, const Count2PoleLa
 
 
 // Weights a pair in bin ibin of the leading binned axes and adds it to the
-// counts, as the tail of the layout says: s, mu and mu2 are those add_weight2
-// computed, read only by the multipole tails.
+// counts, as the tail of the layout says: s, mu and mu2 are the separation
+// and line-of-sight cosines of the pair, read only by the multipole tails.
 CUCOUNT_EXEC_CHECK_DISABLE
 template <class Add, class Bessel>
 CUCOUNT_HOST_DEVICE inline void accumulate_pair(Add &&add, Bessel &&bessel, size_t ibin, double s, double mu, double mu2,
@@ -132,19 +126,19 @@ CUCOUNT_HOST_DEVICE inline void accumulate_pair(Add &&add, Bessel &&bessel, size
     if (layout.tail == Count2Tail::Pole) {
         for (size_t ill = 0; ill < layout.nells; ill++) {
             const size_t ell = layout.ells[ill];
-            const double leg = (2 * ell + 1) * legendre_cache[ell];
-            accumulate_weight2(add, layout, weight, wsize, ibin * layout.nells + ill, nsplit_targets, split_targets, leg);
+            const double legendre_factor = (2 * ell + 1) * legendre_cache[ell];
+            accumulate_weight2(add, layout, weight, wsize, ibin * layout.nells + ill, nsplit_targets, split_targets, legendre_factor);
         }
     }
     else if (layout.tail == Count2Tail::KPole) {
         for (size_t ill = 0; ill < layout.nells; ill++) {
             const int ell = (int)layout.ells[ill];
             // (-1)^(ell / 2), the i^ell of the plane-wave expansion.
-            const double leg = (((ell / 2) & 1) ? -1.0 : 1.0) * (2 * ell + 1) * legendre_cache[ell];
+            const double legendre_factor = (((ell / 2) & 1) ? -1.0 : 1.0) * (2 * ell + 1) * legendre_cache[ell];
             bessel.set(ell, s);
             for (size_t ik = 0; ik < layout.nk; ik++) {
                 const size_t bin_loc = (ibin * layout.nk + ik) * layout.nells + ill;
-                accumulate_weight2(add, layout, weight, wsize, bin_loc, nsplit_targets, split_targets, leg * bessel(ik));
+                accumulate_weight2(add, layout, weight, wsize, bin_loc, nsplit_targets, split_targets, legendre_factor * bessel(ik));
             }
         }
     }

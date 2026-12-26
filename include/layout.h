@@ -1,10 +1,10 @@
 #ifndef _CUCOUNT_LAYOUT_
 #define _CUCOUNT_LAYOUT_
 
-// Output layout shared by the CUDA and CPU bindings: which named weight
-// channels a pair count produces (from the particles' IndexValue) and the
-// shape/size of the result. One definition, so the backends cannot disagree
-// on channel names or ordering.
+// The output layouts shared by the CUDA and CPU bindings, which give the
+// named weight channels a count produces and the shape of its result, and the
+// pole layouts the kernels read. One definition, so the backends cannot
+// disagree on channel names or ordering.
 
 #include <algorithm>
 #include <array>
@@ -96,18 +96,10 @@ inline Count2Layout get_count2_layout(
 }
 
 
-// The ell values a multipole axis names. Equivalent to the CUDA fill_ells,
-// kept here so the layout is computable without linking a CUDA object.
+// The ell values of a multipole axis, in the order they are listed.
 inline size_t fill_ells(const BinAttrs& battrs, int index, size_t* ells) {
-    const size_t ellmin = static_cast<size_t>(battrs.min[index]);
-    const size_t ellmax = static_cast<size_t>(battrs.max[index]);
-    const size_t ellstep = (battrs.bin[index] == BIN_LIN)
-        ? static_cast<size_t>(battrs.step[index]) : size_t{1};
-
-    if (ellstep == 0) return 0;
-    size_t nells = 0;
-    for (size_t ell = ellmin; ell <= ellmax; ell += ellstep) ells[nells++] = ell;
-    return nells;
+    for (size_t ill = 0; ill < battrs.shape[index]; ill++) ells[ill] = static_cast<size_t>(battrs.array[index][ill]);
+    return battrs.shape[index];
 }
 
 
@@ -153,19 +145,8 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
     if (battrs.ndim > 0 && battrs.var[battrs.ndim - 1] == VAR_POLE) {
         const int ipole = static_cast<int>(battrs.ndim) - 1;
         layout.nells = fill_ells(battrs, ipole, layout.ells);
-
-        if (layout.nells > 0) {
-            if (layout.nells == 1) {
-                layout.ells_even = (layout.ells[0] % 2 == 0);
-            }
-            else {
-                // A listed set of ells is stepped by one; only a (min, max,
-                // step) axis can promise an even step.
-                const size_t ellstep = (battrs.asize[ipole] == 0)
-                    ? static_cast<size_t>(battrs.step[ipole]) : size_t{1};
-                layout.ells_even = ((layout.ells[0] % 2 == 0) && (ellstep % 2 == 0));
-            }
-        }
+        // set_legendre's closed forms serve any list of even multipoles.
+        layout.ells_even = layout.nells > 0 && std::all_of(layout.ells, layout.ells + layout.nells, [](size_t ell) { return ell % 2 == 0; });
     }
 
     size_t nbinned = 0;
@@ -209,13 +190,13 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
 // Triplet counts
 // ---------------------------------------------------------------------------
 
-// Which multipoles each leg of a triplet count projects onto: how many real
+// The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections.
+#define COUNT3_MAX_NPROJS (MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1))
+
+// Which multipoles each leg of a triplet count projects onto, how many real
 // spherical-harmonic coefficients that is per leg, and how many survive the
 // contraction over m. nprojs == 0 means the plain, unprojected outer product
 // of the two separation histograms.
-// The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections
-#define COUNT3_MAX_NPROJS (MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1))
-
 struct Count3PoleLayout {
     size_t nbins = 0;
     size_t nprojs1 = 0;
@@ -257,7 +238,7 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
         return layout;
     }
 
-    if (battrs12.var[1] == VAR_POLE && battrs13.var[1] == VAR_POLE) {
+    if (poles) {
         layout.nells1 = fill_ells(battrs12, 1, layout.ells1);
         layout.nells2 = fill_ells(battrs13, 1, layout.ells2);
 
@@ -326,16 +307,16 @@ inline Count3Layout get_count3_layout(const BinAttrs& battrs12,
                                           const BinAttrs& battrs13,
                                           const BinAttrs& battrs23,
                                           const std::vector<std::array<int, 3>>& ells = {}) {
-    const Count3PoleLayout proj = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
+    const Count3PoleLayout pole_layout = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
 
     std::vector<ssize_t> shape;
-    for (const BinAttrs* b : {&battrs12, &battrs13, &battrs23}) {
-        for (size_t idim = 0; idim < b->ndim; ++idim) {
-            if (b->var[idim] == VAR_POLE) continue;
-            shape.push_back(static_cast<ssize_t>(b->shape[idim]));
+    for (const BinAttrs* battrs : {&battrs12, &battrs13, &battrs23}) {
+        for (size_t idim = 0; idim < battrs->ndim; ++idim) {
+            if (battrs->var[idim] == VAR_POLE) continue;
+            shape.push_back(static_cast<ssize_t>(battrs->shape[idim]));
         }
     }
-    if (proj.nprojs >= 1) shape.push_back(static_cast<ssize_t>(proj.nprojs));
+    if (pole_layout.nprojs >= 1) shape.push_back(static_cast<ssize_t>(pole_layout.nprojs));
 
     size_t size = 1;
     for (ssize_t s : shape) size *= static_cast<size_t>(s);

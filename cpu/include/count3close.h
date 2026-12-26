@@ -27,9 +27,7 @@ namespace cpu {
 // That makes the meshes part of the contract: one too narrow for the leg it
 // is walked over drops triplets rather than rejecting them, which is quietly
 // wrong rather than merely slow. The frontends size the default meshes for
-// close_pair, as for CUDA, when the module has `count3close_strategies` (an
-// older build walked every close pair from particle 1, and needed the (1, 2)
-// sizing whatever close_pair said), and check any mesh passed in by hand.
+// close_pair, as for CUDA, and check any mesh passed in by hand.
 void count3close(const Count3Args& args);
 
 

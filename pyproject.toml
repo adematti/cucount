@@ -4,12 +4,13 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "cucount"
 version = "0.2.7"
-description = "CUDA-powered pair counts"
+description = "Pair and triplet counts on GPUs (CUDA) and CPUs (Highway)"
 authors = [
   { name = "Arnaud de Mattia" }
 ]
 urls = { "Homepage" = "https://github.com/adematti/cucount" }
 readme = "README.md"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -21,7 +22,7 @@ classifiers = [
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
 ]
-dependencies = ["numpy"]
+dependencies = ["numpy", "scipy"]
 
 [project.optional-dependencies]
 test = ["pytest>=8.0.0"]
@@ -42,8 +43,7 @@ test-command = "pytest {project}/tests"
 [tool.ruff]
 line-length = 150
 fix = true
-src = ["src"]
-exclude = ["third_party"]
+src = ["."]
 
 [tool.ruff.lint]
 select = [

@@ -2,14 +2,10 @@
 // carries as its "request" attribute. Shared by cucountlib.ffi_cpu and
 // cucountlib.ffi_cuda.
 //
-// The FFI hands a handler buffers and attributes only. The settings used to be
-// staged in module globals by setters called at trace time and read by the
-// handler at execution time, so that two calls traced into one jitted function,
-// or a cached jitted function run after another call, counted with the
-// settings of whichever call was staged last. Carried as an attribute, the
-// settings are part of the compiled call: each call keeps its own, and two
-// calls with the same settings encode to the same bytes, so jax reuses the
-// compiled call.
+// The FFI hands a handler buffers and attributes only. Carried as an
+// attribute, the settings are part of the compiled call: each call keeps its
+// own, and two calls with the same settings encode to the same bytes, so jax
+// reuses the compiled call.
 //
 // The encoding writes each field of a request in the order of encode_fields,
 // the arrays the attrs point to after the struct holding the pointers. Bytes

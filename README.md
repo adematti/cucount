@@ -61,7 +61,9 @@ Backend tuning options go through the `tuning=` keyword as a flat dict addressed
 to the selected backend; unknown keys are rejected by name. The CUDA backend
 accepts `nthreads` (number of GPUs on the node; this replaces the deprecated
 `nthreads=` keyword). The CPU backend accepts `nthreads` (CPU threads), `isa`
-(pin a Highway target, e.g. `'AVX2'`) and `scatter` (`'scalar'` or `'binmajor'`):
+(pin a Highway target, e.g. `'AVX2'`), and for `count2` only `scatter`
+(`'scalar'` or `'binmajor'`) and `float32` (single-precision geometry, for twice
+the SIMD lanes; pairs near a bin edge can then change bin):
 
 ```python
 counts = count2(particles1, particles2, battrs=battrs, backend='cpu',
@@ -72,10 +74,10 @@ counts = count2(particles1, particles2, battrs=battrs, backend='cpu',
 `tuning={'cpu': {...}, 'cuda': {...}}`.
 
 ### CPU Backend
-The `count2()` function in the NumPy API supports an experimental CPU backend:
+Every count of the NumPy and JAX APIs also runs on an experimental CPU backend:
 
 ```python
-counts = count2(particles1, particles2, backend='cpu')
+counts = count2(particles1, particles2, battrs=battrs, backend='cpu')
 ```
 
 `count2`, `count3` and `count3close` are all supported, through the numpy API
@@ -84,7 +86,7 @@ theta, pole, k) in any combination, every line of sight, the cartesian and
 angular meshes, s and theta selections, jackknife splits, individual weights,
 spin/shear (galaxy-shear and shear-shear channels), and bitwise (PIP),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
-theta with multipoles to ell = 5, the optional (2, 3) axis, selections and
+theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
 vetoes, and the 3-dimensional angular upweight.
 
 The CPU backend declines nothing the CUDA one serves. What neither serves --
@@ -93,11 +95,11 @@ spin with other than two components -- is a limit of both kernels, checked once
 in the frontend before a backend is chosen, so every backend refuses the same
 request the same way.
 
-Internally two paths sit behind the one entry point: a vectorised Highway
-kernel for s, (s, mu) and (s, pole) on a cartesian mesh, and a scalar path for
-everything else. Which one runs is an implementation detail; the result is the
-same either way, and the `tuning` knobs below (`isa`, `scatter`) only reach
-the vectorised one.
+Internally `count2` has two paths: a vectorised Highway kernel for s, (s, mu)
+and (s, pole) on a cartesian mesh, and a generic path for everything else.
+Which one runs is an implementation detail; the result is the same either way,
+and the `tuning` knobs above (`isa`, `scatter`, `float32`) only reach the
+vectorised one.
 `backend='compare'` runs both backends and raises if they disagree. More features are
 expected to be added over time; please open an issue if a particular feature is
 important to you. See [cpu/README.md](cpu/README.md) for details.
@@ -114,12 +116,11 @@ Highway backend) — while backend-neutral code lives at the root: `include/attr
 `include/common.h` (type definitions). `-DCUCOUNT_BUILD_CUDA=OFF` /
 `-DCUCOUNT_BUILD_CPU=OFF` skip either backend.
 
-The Python frontend does not mirror that split, because after the two
-backends converged there was little left to separate: `cucount/numpy/` and
-`cucount/jax/` each hold both backends in one module, side by side. What is
-per backend is the extension handle, its tuning keys and the call itself;
-everything else — the attribute classes, `Particles`, what a request may ask
-for, the dispatch, how a disagreement is reported — is backend-neutral.
+The Python frontend does not mirror that split: `cucount/numpy/` and
+`cucount/jax/` each hold both backends in one module. Per backend there is
+only the extension handle, its tuning keys and the call itself; the attribute
+classes, `Particles`, the request checks, the dispatch and the compare mode
+are shared.
 
 ---
 

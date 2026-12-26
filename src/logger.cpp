@@ -23,6 +23,4 @@ void log_message(LogLevel level, const char *format, ...) {
     va_start(args, format);
     vfprintf(stdout, format, args);
     va_end(args);
-
-    //fprintf(stdout, "\n");
 }

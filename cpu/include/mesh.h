@@ -28,7 +28,6 @@ namespace cpu {
 
 // Cell indices, candidate windows and pair geometry, shared with the CUDA
 // kernels (include/mesh_math.h).
-using meshmath::wrap_periodic_int;
 using meshmath::cell_index;
 using meshmath::mesh_ncells;
 using meshmath::mesh_position;
@@ -48,9 +47,10 @@ using meshmath::is_selected_pair;
 template <class Float>
 struct VectorMesh {
     std::vector<Float> x, y, z, w;
-    // Filled only when the pair count involves spin: unit-sphere positions
-    // (both meshes; the projection frame needs both endpoints) and this
-    // catalogue's two spin components (only where they exist).
+    // Unit-sphere positions, filled when a pair needs them (spin projection,
+    // angular weight, theta selection or binning, first- or end-point line of
+    // sight); and this catalogue's two spin components, filled only where
+    // they exist.
     std::vector<Float> sx, sy, sz;
     std::vector<Float> e1, e2;
     // Filled only for PIP weighting: nbitwise 64-bit realization masks per

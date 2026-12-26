@@ -329,9 +329,7 @@ def _limit_request(feature, n=200):
 @pytest.mark.parametrize('backend', ['cpu', 'cuda', 'compare'])
 @pytest.mark.parametrize('feature', LIMITS)
 def test_kernel_limits_are_declined_on_every_backend(feature, backend):
-    """Refused before a backend is chosen, so all three refuse identically."""
-    if backend != 'cpu' and not CUDA:
-        pytest.skip('CUDA extension not built')
+    """Refused before a backend is chosen, so all three refuse identically, even without the CUDA backend built."""
     particles, kw, match = _limit_request(feature)
     with pytest.raises(ValueError, match=match):
         count2(*particles, backend=backend, **kw)

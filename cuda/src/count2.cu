@@ -1,7 +1,3 @@
-#include <math.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <sm_20_atomic_functions.h>
 #include "common.h"
 #include "count2.h"
 // The pair weighting and accumulation, shared with the CPU backend.
@@ -67,12 +63,11 @@ struct Count2Op {
     MeshAttrs mattrs;
 
     __device__ inline void operator()(
-        size_t jj,
+        size_t /* iparticle2 */,
         FLOAT *position2,
         FLOAT *sposition2,
         FLOAT *value2)
     {
-        (void)jj;
 
         if (!is_selected_pair(
                 sposition1,
@@ -138,10 +133,10 @@ __global__ void count2_kernel(
     size_t stride = gridDim.x * blockDim.x;
     size_t gid = tid + blockIdx.x * blockDim.x;
 
-    for (size_t ii = gid; ii < mesh1.total_nparticles; ii += stride) {
-        FLOAT *position1  = &(mesh1.positions[NDIM * ii]);
-        FLOAT *sposition1 = &(mesh1.spositions[NDIM * ii]);
-        FLOAT *value1     = &(mesh1.values[mesh1.index_value.size * ii]);
+    for (size_t i1 = gid; i1 < mesh1.total_nparticles; i1 += stride) {
+        FLOAT *position1  = &(mesh1.positions[NDIM * i1]);
+        FLOAT *sposition1 = &(mesh1.spositions[NDIM * i1]);
+        FLOAT *value1     = &(mesh1.values[mesh1.index_value.size * i1]);
 
         Count2Op op{
             local_counts,
@@ -196,14 +191,6 @@ void count2(
     DeviceMemoryBuffer *buffer,
     cudaStream_t stream)
 {
-    // Unpacked here so the body below reads as it always has: the bundle is
-    // the API, these are its members.
-    const MeshAttrs mattrs = attrs.mattrs;
-    const SelectionAttrs sattrs = attrs.sattrs;
-    BinAttrs battrs = attrs.battrs;
-    WeightAttrs wattrs = attrs.wattrs;
-    SplitAttrs spattrs = attrs.spattrs;
-
     int nblocks, nthreads_per_block;
 
     CONFIGURE_KERNEL_LAUNCH(
@@ -212,22 +199,19 @@ void count2(
         nthreads_per_block,
         buffer);
 
-    cudaEvent_t start, stop;
-    float elapsed_time;
-
     Count2PoleLayout layout = make_count2_pole_layout(
         list_mesh[0].index_value,
         list_mesh[1].index_value,
-        battrs,
-        spattrs);
+        attrs.battrs,
+        attrs.spattrs);
 
     const size_t csize = layout.csize;
 
-    CUDA_CHECK(cudaMemset(counts, 0, csize * sizeof(FLOAT)));
+    CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
 
     CUDA_CHECK(cudaMemcpyToSymbol(
         device_spattrs,
-        &spattrs,
+        &attrs.spattrs,
         sizeof(SplitAttrs)));
 
     CUDA_CHECK(cudaMemcpyToSymbol(
@@ -236,20 +220,16 @@ void count2(
         sizeof(Count2PoleLayout)));
 
     BinAttrs device_battrs;
-    copy_bin_attrs_to_device(&device_battrs, &battrs, buffer);
+    copy_bin_attrs_to_device(&device_battrs, &attrs.battrs, buffer);
 
-    WeightAttrs device_wattrs = wattrs;
-    copy_weight_attrs_to_device(&device_wattrs, &wattrs, buffer);
+    WeightAttrs device_wattrs;
+    copy_weight_attrs_to_device(&device_wattrs, &attrs.wattrs, buffer);
 
     // A histogram per block, reduced afterwards, while they all fit in the L2
     // cache, where the atomics are resolved; beyond, the blocks add to the
     // counts directly, rather than to histograms in memory.
     const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= ((size_t)8 << 20);
     FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), buffer) : NULL;
-
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start, stream));
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -264,8 +244,8 @@ void count2(
             csize,
             list_mesh[0],
             list_mesh[1],
-            mattrs,
-            sattrs,
+            attrs.mattrs,
+            attrs.sattrs,
             device_battrs,
             device_wattrs);
 
@@ -281,17 +261,8 @@ void count2(
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
-    CUDA_CHECK(cudaEventRecord(stop, stream));
-    CUDA_CHECK(cudaEventSynchronize(stop));
-    CUDA_CHECK(cudaEventElapsedTime(&elapsed_time, start, stop));
-
-    log_message(LOG_LEVEL_DEBUG, "Time elapsed: %3.1f ms.\n", elapsed_time);
-
     if (block_histograms) my_device_free(block_counts, buffer);
 
     free_device_bin_attrs(&device_battrs, buffer);
     free_device_weight_attrs(&device_wattrs, buffer);
-
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
 }

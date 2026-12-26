@@ -82,9 +82,6 @@ PYBIND11_MODULE(ffi_cpu, m) {
     m.doc() = "JAX FFI entry points for the portable CPU backend";
 
     register_attrs(m);
-    // The frontends size the default meshes for close_pair only when this is
-    // set; an older build walked every close pair from particle 1.
-    m.attr("count3close_strategies") = true;
 
     register_requests(m);
     m.def("count2", []() { return encapsulate(count2ffi); });

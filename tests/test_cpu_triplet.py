@@ -39,12 +39,10 @@ BACKENDS = ['cpu', pytest.param('cuda', marks=needs_cuda)]
 E12 = np.linspace(10., 400., 5)
 E13 = np.linspace(10., 400., 5)
 E23 = np.linspace(10., 600., 4)
-# Multipoles of the legs (1, 2) and (1, 3): equal, asymmetric, evenly spaced with gaps, up to the kernel's ELLMAX = 7.
-# A list not evenly spaced is filled to every ell between its ends (fill_ells in include/layout.h) while the frontend labels the
-# projections of the list itself: the counts come out with more projections than the labels.
+# Multipoles of the legs (1, 2) and (1, 3): equal, asymmetric, evenly spaced with gaps, not evenly spaced, up to the kernel's
+# ELLMAX = 7.
 POLES = [([0, 2], [0, 2]), ([0], [0]), ([1, 2], [0, 3]), (list(range(6)), list(range(6))), (list(range(8)), list(range(8))),
-         ([0, 2, 4, 6], [1, 3, 5, 7]),
-         pytest.param(([0, 4, 5], [0, 4, 5]), marks=pytest.mark.xfail(strict=True, reason='a list of multipoles not evenly spaced is not supported'))]
+         ([0, 2, 4, 6], [1, 3, 5, 7]), ([0, 4, 5], [0, 4, 5])]
 LEGS = ([0, 1, 2], [0, 1, 2])
 # The isotropic projections (ell, ell, m) up to ell = 5, those of the 3PCF of the pipeline.
 ISOTROPIC5 = [(ell, ell, m) for ell in range(6) for m in range(ell + 1)]
@@ -890,10 +888,8 @@ def test_close_declines_a_mesh_too_narrow_for_the_leg_it_walks():
     """
     particles, kw, _ = _close_setup()
     narrow = SelectionAttrs(s=(0., E12[1]))
-    # close_pair (2, 3) walks the (1, 2) leg on mattrs1 from each particle 2;
-    # an older module walked it on mattrs2 from each particle 1.
-    walked = 'mattrs1' if getattr(cpulib, 'count3close_strategies', False) else 'mattrs2'
-    kw[walked] = MeshAttrs(*particles, battrs=None, sattrs=narrow)
+    # close_pair (2, 3) walks the (1, 2) leg on mattrs1 from each particle 2
+    kw['mattrs1'] = MeshAttrs(*particles, battrs=None, sattrs=narrow)
     with pytest.raises(ValueError, match='too narrow'):
         count3close(*particles, backend='cpu', close_pair=(2, 3), sattrs23=narrow, **kw)
 

@@ -1,18 +1,10 @@
-#include <math.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <sm_20_atomic_functions.h>
-#include "common.h"
+#include "mesh.h"
 #include "mesh_math.h"
 
 
-__device__ inline size_t my_atomicAddSizet(size_t* address, size_t val) {
-    return atomicAdd((unsigned long long int*)address, (unsigned long long int)val);
-}
-
-
-// counts[icell] += 1 for each particle of cell icell, whose cell goes to index.
-__global__ void count_particles_kernel(const MeshAttrs mattrs, const Particles particles, size_t *index, size_t *counts) {
+// Counts the particles of nonzero individual weight in each cell, and records
+// the cell of each in particle_cell.
+__global__ void count_particles_kernel(const MeshAttrs mattrs, const Particles particles, size_t *particle_cell, size_t *counts) {
 
     size_t tid = threadIdx.x;
     size_t stride = gridDim.x * blockDim.x;
@@ -22,15 +14,15 @@ __global__ void count_particles_kernel(const MeshAttrs mattrs, const Particles p
     for (size_t i = gid; i < particles.size; i += stride) {
         if ((index_value.size_individual_weight) && (particles.values[i * index_value.size + index_value.start_individual_weight] == 0.)) continue;
         const FLOAT *position = &(particles.positions[NDIM * i]);
-        index[i] = cucount::meshmath::cell_index(mattrs, position);
-        my_atomicAddSizet(&(counts[index[i]]), 1);
+        particle_cell[i] = cucount::meshmath::cell_index(mattrs, position);
+        atomicAddSizet(&(counts[particle_cell[i]]), 1);
     }
 }
 
 
 // Each particle to the next free place of its cell, counts (zeroed) counting
 // the places taken; the order within a cell is that of the atomics.
-__global__ void fill_particles_kernel(const Particles particles, const size_t *index, size_t *counts, Mesh mesh) {
+__global__ void fill_particles_kernel(const Particles particles, const size_t *particle_cell, size_t *counts, Mesh mesh) {
 
     size_t tid = threadIdx.x;
     size_t stride = gridDim.x * blockDim.x;
@@ -45,9 +37,9 @@ __global__ void fill_particles_kernel(const Particles particles, const size_t *i
         FLOAT r = sqrt(cucount::pairmath::dot3(position, position));
         for (size_t axis = 0; axis < NDIM; axis++) sposition[axis] = position[axis] / r;
 
-        size_t idx = index[i];
-        size_t local_index = my_atomicAddSizet(&(counts[idx]), 1);
-        size_t offset = mesh.cumnparticles[idx] + local_index;
+        const size_t icell = particle_cell[i];
+        const size_t local_index = atomicAddSizet(&(counts[icell]), 1);
+        const size_t offset = mesh.cumnparticles[icell] + local_index;
 
         for (size_t axis = 0; axis < NDIM; axis++) {
             mesh.positions[NDIM * offset + axis] = position[axis];
@@ -62,36 +54,32 @@ __global__ void fill_particles_kernel(const Particles particles, const size_t *i
 
 // A counting pass, a scan of the counts, then the fill, as set_mesh of
 // cpu/include/mesh.h. The counts have one entry more than the cells, always
-// zero, so that the scan ends with the total.
-void set_mesh(const Particles *list_particles, Mesh *list_mesh, MeshAttrs mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream) {
+// zero, so that the scan ends with the total. An empty catalogue gives a mesh
+// of empty cells.
+Mesh set_mesh(const Particles &particles, const MeshAttrs &mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream) {
 
     int nblocks, nthreads_per_block;
     CONFIGURE_KERNEL_LAUNCH(count_particles_kernel, nblocks, nthreads_per_block, buffer);
 
-    for (size_t imesh=0; imesh<MAX_NMESH; imesh++) {
-        const Particles particles = list_particles[imesh];
-        if (particles.size == 0) continue;
-        Mesh &mesh = list_mesh[imesh];
-        mesh.index_value = particles.index_value;
-        mesh.size = cucount::meshmath::mesh_ncells(mattrs);
-        size_t *index = (size_t*) my_device_malloc(particles.size * sizeof(size_t), buffer);
-        size_t *counts = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
-        CUDA_CHECK(cudaMemset(counts, 0, (mesh.size + 1) * sizeof(size_t)));
-        mesh.cumnparticles = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
-        mesh.positions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
-        mesh.spositions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
-        mesh.values = (FLOAT*) my_device_malloc(particles.index_value.size * particles.size * sizeof(FLOAT), buffer);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        count_particles_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(mattrs, particles, index, counts);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        exclusive_scan_size_t_device(counts, mesh.cumnparticles, mesh.size + 1, buffer);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(&(mesh.total_nparticles), mesh.cumnparticles + mesh.size, sizeof(size_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemset(counts, 0, mesh.size * sizeof(size_t)));
-        fill_particles_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(particles, index, counts, mesh);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        my_device_free(counts, buffer);
-        my_device_free(index, buffer);
-    }
+    Mesh mesh = {};
+    mesh.index_value = particles.index_value;
+    mesh.size = cucount::meshmath::mesh_ncells(mattrs);
+    size_t *particle_cell = (size_t*) my_device_malloc(particles.size * sizeof(size_t), buffer);
+    size_t *counts = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
+    CUDA_CHECK(cudaMemsetAsync(counts, 0, (mesh.size + 1) * sizeof(size_t), stream));
+    mesh.cumnparticles = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
+    mesh.positions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
+    mesh.spositions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
+    mesh.values = (FLOAT*) my_device_malloc(particles.index_value.size * particles.size * sizeof(FLOAT), buffer);
+    count_particles_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(mattrs, particles, particle_cell, counts);
+    exclusive_scan_size_t_device(counts, mesh.cumnparticles, mesh.size + 1, buffer, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(&(mesh.total_nparticles), mesh.cumnparticles + mesh.size, sizeof(size_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemsetAsync(counts, 0, mesh.size * sizeof(size_t), stream));
+    fill_particles_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(particles, particle_cell, counts, mesh);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    my_device_free(counts, buffer);
+    my_device_free(particle_cell, buffer);
     log_message(LOG_LEVEL_DEBUG, "Mesh variables successfully set.\n");
+    return mesh;
 }

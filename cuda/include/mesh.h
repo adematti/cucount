@@ -3,6 +3,9 @@
 #ifndef _CUCOUNT_MESH_
 #define _CUCOUNT_MESH_
 
-void set_mesh(const Particles *list_particles, Mesh *list_mesh, MeshAttrs mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream);
+Mesh set_mesh(const Particles &particles, const MeshAttrs &mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream);
+
+// Exclusive prefix sum of n entries on the device, on the given stream (cuda/src/common.cu)
+void exclusive_scan_size_t_device(const size_t *input, size_t *output, size_t n, DeviceMemoryBuffer* buffer, cudaStream_t stream);
 
 #endif

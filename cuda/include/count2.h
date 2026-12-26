@@ -1,10 +1,6 @@
 #ifndef _CUCOUNT_COUNT2_
 #define _CUCOUNT_COUNT2_
 
-#include <math.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <sm_20_atomic_functions.h>
 #include "common.h"
 #include "cmath.h"
 #include "mesh_math.h"
@@ -25,33 +21,18 @@ __global__ void reduce_add_kernel(
     size_t csize);
 
 
-// Device helpers of the count2, count3 and count3close kernels: binning and
-// the walk over the mesh cells within reach of a particle. They are defined in
-// this header so that each kernel file inlines its own copy: a call into
-// another file would need relocatable device code, which cannot be inlined.
-// The cell windows, their walk and the pair geometry are those of the CPU
-// backend too (include/mesh_math.h).
-using cucount::meshmath::wrap_periodic_int;
+// Device helpers of the count2, count3 and count3close kernels: the walk over
+// the mesh cells within reach of a particle. They are defined in this header
+// so that each kernel file inlines its own copy: a call into another file
+// would need relocatable device code, which cannot be inlined. The cell
+// windows, their walk and the pair geometry are those of the CPU backend too
+// (include/mesh_math.h).
 using cucount::meshmath::difference;
 using cucount::meshmath::is_selected_pair;
 using cucount::meshmath::CellWindow;
 using cucount::meshmath::get_cell_window;
 using cucount::meshmath::get_window_cell;
 using cucount::meshmath::for_each_window_cell;
-
-__device__ inline int get_bin_index(
-    const BinAttrs *battrs,
-    int idim,
-    FLOAT value)
-{
-    return cucount::pairmath::get_sep_bin_index(
-        value,
-        battrs->array[idim],
-        (int)battrs->shape[idim],
-        battrs->bin[idim],
-        true);
-}
-
 
 // Call op(iparticle, position, sposition, value) for each particle of
 // target_mesh in the cells within reach of a centre, cell by cell in the order

@@ -8,13 +8,11 @@
 // is the generic path serving everything else the CUDA backend accepts (theta /
 // rp / pi / k axes in any combination, the angular mesh): a vectorised sweep
 // bins the pairs, and the scalar weighting of the CUDA backend
-// (include/weight2.h) weights them. is_vectorized says which one a request
-// takes.
+// (include/weight2.h) weights them. count2 says which one a request takes.
 //
 // The two are compiled apart, both from cpu/src/count2.cpp (cpu/CMakeLists.txt).
 // Folding the generic cases into the kernel would put runtime branches in its
-// inner loop, which the A/B benchmark has twice shown costs the plain path
-// 2-8% even when the branch is never taken.
+// inner loop.
 //
 // Nothing here depends on Highway, so this header is safe to include once per
 // program rather than once per SIMD target; the code compiled per target is in
@@ -27,8 +25,8 @@
 #include <vector>
 
 // BIN_TYPE, LOS_TYPE and the rest of the shared vocabulary. Both backends
-// classify a request with the same enumerators, so this header carries no
-// mirror of its own. The CUDA include is skipped: nothing here needs it.
+// classify a request with the same enumerators. The CUDA include is skipped,
+// since nothing here needs it.
 #ifndef CUCOUNT_NO_CUDA
 #define CUCOUNT_NO_CUDA
 #endif
@@ -49,8 +47,9 @@ namespace cpu {
 // ---------------------------------------------------------------------------
 
 // How the histogram is written back. No CUDA counterpart: it is a CPU tuning
-// knob, not part of what a request asks for. See the scatter note in
-// cpu/src/count2.cpp for what the two strategies cost.
+// knob, not part of what a request asks for. Scalar adds the pairs in range
+// one by one, through the pair buffer; BinMajor accumulates a per-lane
+// replicated histogram, flushed once per primary cell.
 enum class ScatterKind { Scalar, BinMajor };
 
 // What count2 needs: the shared request bundle, plus what this backend runs
@@ -71,7 +70,7 @@ struct Count2Args {
     double* timings = nullptr;
 };
 
-// The tuning of the vectorised kernel. The scalar path ignores it.
+// The tuning of the vectorised kernel. The generic path ignores it.
 struct Count2Tuning {
     // The two catalogues are the same particles (an autocorrelation): each
     // unordered pair is visited once, for the same counts in about half the time.
@@ -81,8 +80,8 @@ struct Count2Tuning {
 };
 
 // Fills args.out, zeroed by the caller, with the counts of the request: the
-// Highway kernel (count2_kernel) when it covers the request (is_vectorized),
-// else the generic path (count2_generic).
+// Highway kernel (count2_kernel) when it covers the request, else the generic
+// path (count2_generic).
 void count2(const Count2Args& args, const Count2Tuning& tuning = Count2Tuning());
 
 
@@ -91,10 +90,10 @@ void count2(const Count2Args& args, const Count2Tuning& tuning = Count2Tuning())
 // ---------------------------------------------------------------------------
 
 struct Config {
-    int ndim = 1;  // 1 -> bin in s; 2 -> bin in (s, mu)
+    int ndim = 1;  // 1: s or (s, pole); 2: (s, mu)
     // The vectorised kernel serves BIN_LIN, BIN_LOG and BIN_CUSTOM (arbitrary
-    // edges); the line of sight is ignored when ndim == 1, and LOS_FIRSTPOINT
-    // / LOS_ENDPOINT need spositions carried through the mesh.
+    // edges); the line of sight is ignored without a mu axis or multipoles,
+    // and LOS_FIRSTPOINT / LOS_ENDPOINT need spositions carried through the mesh.
     BIN_TYPE sbin = BIN_LIN;
     LOS_TYPE los = LOS_Z;
     bool float32 = false;
@@ -108,7 +107,6 @@ struct Config {
 // the squared edges for those two, and is left empty for the mu axis.
 template <class Float>
 struct BinSpec {
-    std::vector<Float> edges;
     std::vector<Float> sq;
     Float lo = 0, hi = 0;
     Float sq_lo = 0, sq_hi = 0;
@@ -117,15 +115,17 @@ struct BinSpec {
     size_t nbins = 0;
     Float last = 0;  // the last index, nbins - 1
 
-    void set(const double* e, size_t n, bool squared) {
-        nbins = n;
-        last = static_cast<Float>(n ? n - 1 : 0);
-        edges.assign(e, e + n + 1);
-        lo = edges.front();
-        hi = edges.back();
+    void set(const double* bin_edges, size_t size, bool squared) {
+        nbins = size;
+        last = static_cast<Float>(size ? size - 1 : 0);
+        lo = static_cast<Float>(bin_edges[0]);
+        hi = static_cast<Float>(bin_edges[size]);
         if (squared) {
-            sq.resize(n + 1);
-            for (size_t i = 0; i <= n; ++i) sq[i] = edges[i] * edges[i];
+            sq.resize(size + 1);
+            for (size_t i = 0; i <= size; ++i) {
+                const Float edge = static_cast<Float>(bin_edges[i]);
+                sq[i] = edge * edge;
+            }
             sq_lo = sq.front();
             sq_hi = sq.back();
         }
@@ -241,40 +241,6 @@ void count2_kernel(const Count2KernelArgs& args);
 template <bool Float32, int Shape, BIN_TYPE SBin>
 void count2_kernel_part(const Count2KernelArgs& args);
 
-// Jackknife split label of each particle, empty if it carries none. The labels
-// ride the packed double values as 64-bit integers.
-inline std::vector<size_t> extract_splits(const Particles& p) {
-    const IndexValue& iv = p.index_value;
-    std::vector<size_t> splits(iv.size_split ? p.size : 0);
-    for (size_t i = 0; i < splits.size(); i++) splits[i] = static_cast<size_t>(pairmath::get_split_label(&p.values[i * iv.size], iv));
-    return splits;
-}
-
-// Whether the vectorised kernel covers a request. Anything outside it is served
-// by the generic path, which is slower but complete; the result is the same.
-inline bool is_vectorized(const IndexValue& index_value1, const IndexValue& index_value2,
-                          const BinAttrs& battrs, const WeightAttrs& wattrs,
-                          const SelectionAttrs& sattrs, const MeshAttrs& mattrs,
-                          const SplitAttrs& spattrs) {
-    if (mattrs.type != MESH_CARTESIAN) return false;
-    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
-    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                          battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
-    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                             battrs.var[1] == VAR_POLE);
-    if (spattrs.nsplits || index_value1.size_split || index_value2.size_split) {
-        // Jackknife splits choose the histogram of a pair, which the kernel
-        // does for the w1 * w2 weighting, without selections or multipoles.
-        const bool with_splits = spattrs.mode == SPLIT_JACKKNIFE && spattrs.nsplits &&
-                                 index_value1.size_split && index_value2.size_split;
-        const bool plain = !(index_value1.size_spin || index_value2.size_spin ||
-                             (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) ||
-                             (index_value1.size_negative_weight && index_value2.size_negative_weight) ||
-                             wattrs.angular.size || sattrs.ndim);
-        return with_splits && plain && (with_s || with_mu);
-    }
-    return with_s || with_mu || with_poles;
-}
 
 
 
@@ -298,8 +264,6 @@ struct GenericAxis {
     const double* edges = nullptr;
     size_t nbins = 0;
     double min = 0., max = 0.;  // edges[0] and edges[nbins]
-    double step = 0.;           // BIN_LIN: edges[1] - edges[0]
-    double logstep = 0.;        // BIN_LOG: log(edges[1] / edges[0])
     // The sweep multiplies by the inverses, 1 / step or 1 / logstep: the
     // guards cover the last bit by which that differs from the division.
     double inverse_step = 0.;
@@ -380,23 +344,14 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
 void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, size_t nbinned,
                    size_t nambiguous, double* counts);
 
-// The counts of any request count2 accepts, a row of primaries at a time through
-// the vectorised sweep; count2 takes it for what count2_kernel does not cover.
+// The counts of any request count2 accepts, one primary's candidates at a time
+// through the vectorised sweep; count2 takes it for what count2_kernel does not cover.
 void count2_generic(const Count2Args& args);
 
 
 // ---------------------------------------------------------------------------
 // Candidate windows
 // ---------------------------------------------------------------------------
-
-// Call `op(icell)` for each cell the candidate window around a primary
-// reaches, in the order of the cell walk (include/mesh_math.h), the CUDA
-// kernels' too.
-template <class Op>
-inline void for_each_candidate_cell(const MeshAttrs& mattrs, const double* position1,
-                                    const double* sposition1, Op&& op) {
-    for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), op);
-}
 
 // Call `op(begin, end)` for the particles of `mesh` in the cells the candidate
 // window reaches, where [begin, end) indexes the cell-ordered mesh. Cells
@@ -409,7 +364,8 @@ inline void for_each_candidate_range(const MeshAttrs& mattrs, const Mesh& mesh,
                                      const double* position1, const double* sposition1,
                                      Op&& op) {
     size_t begin = 0, end = 0;
-    for_each_candidate_cell(mattrs, position1, sposition1, [&](size_t icell) {
+    // The cells are walked in the order of include/mesh_math.h, the CUDA kernels' too.
+    for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), [&](size_t icell) {
         if (mesh.cumnparticles[icell] == mesh.cumnparticles[icell + 1]) return;
         if (mesh.cumnparticles[icell] != end) {
             if (end > begin) op(begin, end);

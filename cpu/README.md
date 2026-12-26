@@ -1,9 +1,10 @@
 # CPU backend
 
-A small, self-contained CPU `count2` used to prove out the mechanisms a full
-CPU+CUDA cucount would need: [Google Highway](https://github.com/google/highway)
-multi-ISA compile with runtime dispatch, compile-time binning specialisation,
-`Float` templating, and SIMD traversal with scatter-accumulate.
+The CPU backend of cucount: `count2`, `count3` and `count3close` on the same
+attrs and meshes as the CUDA backend, built with
+[Google Highway](https://github.com/google/highway) multi-ISA compilation and
+runtime dispatch, compile-time binning specialisation, `Float` templating, and
+SIMD traversal.
 
 It is additive and deletable: the CUDA build is unchanged when
 `-DCUCOUNT_BUILD_CPU=OFF` is passed. Conversely, `-DCUCOUNT_BUILD_CUDA=OFF`
@@ -41,7 +42,7 @@ build tree win over a user-site editable install.
 the extensions -- pybind's foreign module_local loading casts them across) and
 returns the same dict of named, shaped channels. The lowering to the kernel
 (bin-policy classification, LOS mapping, packed-value columns) happens in C++
-in `src/bind.cpp`:
+in `count2` (`src/count2.cpp`):
 
 ```python
 from cucountlib import cpu
@@ -58,8 +59,9 @@ counts each pair twice and includes self-pairs. With `symmetric=True`, which
 `cucount.numpy` and `cucount.jax` set when they are given the same `Particles`
 instance twice, the vectorised kernel visits the pairs of particles in different
 cells once and adds them at `mu` and `-mu`: same counts, in about half the time.
-It applies to `s` and `(s, mu)` binning with the midpoint, x, y or z line of
-sight and the plain `w1 * w2` weighting, and is ignored otherwise.
+It applies to `s`, `(s, mu)` and `(s, pole)` binning with the midpoint, x, y or
+z line of sight, the plain `w1 * w2` weighting and `scatter='scalar'`, and is
+ignored otherwise.
 
 `cpu.set_target('AVX2')` pins Highway to one ISA (`''` restores automatic
 selection); `available_targets()` and `current_target()` report what is
@@ -94,8 +96,7 @@ no test edits. It also logs wall-clock for both backends:
 
 ```
 INFO   compare: cpu 0.0970 s, cuda 0.0417 s -- cpu 2.32x slower
-DEBUG  cpu backend: mesh 40.7 ms, pairs 53.9 ms
-DEBUG  Time elapsed: 31.1 ms.          <- CUDA kernel only, from the C++ side
+DEBUG  cpu backend: mesh 40.7 ms, count 53.9 ms
 ```
 
 Enable with `cucount.numpy.setup_logging(logging.INFO)` (or `DEBUG` for the
@@ -118,10 +119,6 @@ so it is checked once in the backend-neutral frontend before a backend is
 chosen. Ask for it on `cuda`, `cpu` or `compare` and you get the same refusal;
 `tests/test_cpu.py` asserts that across all three.
 
-That used to be one-sided: the CPU adapter reported these by name while CUDA
-went ahead, which meant a one-sided multipole projection was silently dropped
-and `ell > MAX_POLE` indexed the Legendre cache out of bounds on both.
-
 Two paths sit behind that one entry point. The Highway kernel serves the
 shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a
 cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
@@ -129,7 +126,7 @@ cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
 combination, non-linear `mu` edges, the angular mesh — goes to the generic
 path in [src/count2.cpp](src/count2.cpp): a vectorised sweep bins the pairs,
 and the CUDA backend's own weighting (`include/weight2.h`) weights them, one
-pair at a time. The choice is made in the binding and is invisible
+pair at a time. The choice is made in `count2` (`src/count2.cpp`) and is invisible
 from Python: same call, same result, only slower. `tuning={'isa': ...}`,
 `'scatter'` and `'float32'` are kernel knobs and have no effect on the
 generic path.
@@ -180,14 +177,12 @@ python cpu/bench.py --against base.json   # on the candidate build
 ```
 
 The BinMajor row doubles as the control: it shows the noise floor of the
-measurement on that node. The dead-branch lesson is worth keeping: a
-never-taken runtime branch in the inner loop cost the plain path 2-8%
-until it became the compile-time ScalarTail split.
+measurement on that node.
 
 `tests/test_cpu.py` drives the backend through the public numpy API, checking
 the full config matrix against both a numpy O(N^2) reference and the CUDA
 backend, plus thread-count invariance, cross-ISA agreement, and the scatter
-and precision axes that the public API does not expose.
+and precision axes.
 
 ## Scope
 
@@ -226,16 +221,16 @@ walk with the pair counts, through
 [include/mesh.h](include/mesh.h), and the local frame
 and the normalized associated Legendre functions with CUDA, through
 `include/cmath.h`. Legs bin in `s` or `theta`, with multipoles up to
-`ell = 5`; `close_pair` is accepted and ignored, because all of the CUDA
-backend's search strategies enumerate the same triplets and the choice is a
-performance hint.
+`ELLMAX` (7). `close_pair` picks the search strategy, as on CUDA; all
+strategies enumerate the same triplets, and the meshes must be sized for the
+one chosen (see `include/count3close.h`).
 
 JAX: [src/ffi_bind.cpp](src/ffi_bind.cpp) builds `cucountlib.ffi_cpu`, the
 same three FFI entry points the CUDA arm provides, registered on the `cpu`
 platform as `count2_cpu` / `count3_cpu` / `count3close_cpu`. `cucount.jax`
 takes a `backend=` keyword ('cuda' or 'cpu', or `CUCOUNT_BACKEND`, else jax's
-platform) and picks the target; the CUDA targets keep their unqualified names, so anything already
-lowered still resolves. The handlers take no stream, and the scratch buffer
+platform) and picks the target; each target carries its backend suffix
+(`count2_cuda`, `count2_cpu`, ...). The handlers take no stream, and the scratch buffer
 the CUDA handlers carve device allocations out of is accepted and ignored.
 
 Multi-device works through the existing `shard_map` path: catalogue 1 is split
@@ -250,15 +245,12 @@ jax CPU devices, so `srun -n 4 -c 64` runs every rank on its own 64 CPUs.
 
 Not covered: nothing in `count2`, `count3` or `count3close` that the CUDA
 backend serves, apart from the deliberate limits above (spin needs exactly two
-components; triplet legs bin in s or theta with multipoles to ell = 5).
+components; triplet legs bin in s or theta with multipoles up to `ELLMAX` (7)).
 
 `count3` and `count3close` are the factorized and direct forms of one
 quantity, and agree coefficient for coefficient. Both take the phase of the
 azimuthal separation to be `exp(+i m (phi12 - phi13))`, so that a projection
-is `Y_{ell1 m}(rhat12) conj(Y_{ell2 m}(rhat13))` summed over m. `add_weight3`
-used to orient its cross product the other way and so returned the conjugate:
-the real coefficients were unaffected, cos being even, and every imaginary one
-came back negated. Both backends carried it, and both are fixed;
+is `Y_{ell1 m}(rhat12) conj(Y_{ell2 m}(rhat13))` summed over m.
 `tests/test_cpu_triplet.py` checks the two entry points against each other and
 against an independent triple sum.
 
@@ -285,8 +277,8 @@ serves both triplet entry points, because `count3` is `count3close` without a
 (2, 3) axis and simply leaves those members default.
 
 The one structure with no counterpart is `Count2KernelArgs`: the Highway kernel
-is re-compiled per SIMD target and wants plain pointers and scalars, so the
-binding flattens the attrs into it, all but the `MeshAttrs`. CUDA passes the attrs straight through --
+is re-compiled per SIMD target and wants plain pointers and scalars, so
+`count2` flattens the attrs into it, all but the `MeshAttrs`. CUDA passes the attrs straight through --
 they are already POD and copy to the device by value.
 
 One mesh, `Mesh` in `common.h`: `set_mesh` builds it on either backend, in
@@ -308,7 +300,7 @@ entry point:
 | CUDA | CPU | what |
 |---|---|---|
 | `cuda/src/bind.cu`, `cuda/src/ffi_bind.cu` | `src/bind.cpp`, `src/ffi_bind.cpp` | the pybind11 and JAX FFI modules |
-| `cuda/src/common.cu` | `src/common.cpp` | `free_mesh`; on the CPU, the SIMD target queries |
+| `cuda/src/common.cu` | `src/common.cpp` | the release of a mesh (`free_device_mesh` / `free_mesh`); on the CPU, the SIMD target queries |
 | `cuda/src/mesh.cu`, `cuda/include/mesh.h` | `src/mesh.cpp`, `include/mesh.h` | `set_mesh`; on the CPU, `VectorMesh` and `set_vector_mesh` |
 | `cuda/src/count2.cu`, `cuda/include/count2.h` | `src/count2.cpp`, `include/count2.h` (+ `include/count2-inl.h`) | `count2`, and the walk over the cells within reach of a particle |
 | `cuda/src/count3.cu`, `cuda/include/count3.h` | `src/count3.cpp`, `include/count3.h` | `count3`; on the CPU, `sweep_leg` and the matrix products |
@@ -328,6 +320,6 @@ the count3 fill share.
 Functions compiled once per SIMD target, inside `HWY_NAMESPACE`, are CamelCase,
 as Highway's own (`SweepLeg`, `Count3CloseThirdLegs`); every other function is
 snake_case, as on CUDA, and takes the CUDA name where it does the same job
-(`count2`, `count3`, `count3close`, `set_mesh`, `sweep_leg`, `make_leg`,
-`get_triplet_weight`). The meshes of catalogues 1, 2 and 3 are `mesh1`, `mesh2`
+(`count2`, `count3`, `count3close`, `set_mesh`, `sweep_leg`, `make_leg`).
+The meshes of catalogues 1, 2 and 3 are `mesh1`, `mesh2`
 and `mesh3` on both.

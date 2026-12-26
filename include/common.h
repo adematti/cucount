@@ -91,7 +91,7 @@ typedef struct {
     size_t *cumnparticles;  // size + 1 offsets
     FLOAT *spositions;
     FLOAT *positions;
-    FLOAT *values;  // contains spin components, individual weights, bitwise weights in this order
+    FLOAT *values;  // split labels, spin components, individual, bitwise and negative weights, in this order
     IndexValue index_value;
 } Mesh;
 
@@ -101,7 +101,7 @@ typedef struct {
     size_t size;
     FLOAT *spositions;  // positions on the sphere
     FLOAT *positions;
-    FLOAT *values;  // contains shear values, individual weights, bitwise weights in this order
+    FLOAT *values;  // split labels, spin components, individual, bitwise and negative weights, in this order
     IndexValue index_value;
 } Particles; // Particles
 
@@ -218,19 +218,11 @@ void* my_device_malloc(size_t nbytes, DeviceMemoryBuffer* buffer);
 
 void my_device_free(void* ptr, DeviceMemoryBuffer* buffer);
 
-void* my_calloc(size_t num, size_t size);
-
-void* my_malloc(size_t size);
-
-void copy_particles_to_device(Particles particles, Particles *device_particles, int mode);
+Particles copy_particles_to_device(const Particles &particles);
 
 void free_device_particles(Particles *particles);
 
 void free_device_mesh(Mesh *mesh);
-
-void copy_particles_to_host(Particles particles, Particles *host_particles, int mode);
-
-void free_host_particles(Particles *particles);
 
 void copy_bin_attrs_to_device(BinAttrs *device_battrs, const BinAttrs *host_battrs, DeviceMemoryBuffer *buffer);
 
@@ -239,8 +231,6 @@ void free_device_bin_attrs(BinAttrs *device_battrs, DeviceMemoryBuffer *buffer);
 void copy_weight_attrs_to_device(WeightAttrs *device_attrs, const WeightAttrs *host_attrs, DeviceMemoryBuffer *buffer);
 
 void free_device_weight_attrs(WeightAttrs *device_attrs, DeviceMemoryBuffer *buffer);
-
-void exclusive_scan_size_t_device(const size_t *d_in, size_t *d_out, size_t n, DeviceMemoryBuffer* buffer);
 
 
 #endif //_CUCOUNT_COMMON_

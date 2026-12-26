@@ -1,8 +1,8 @@
 #ifndef _CUCOUNT_COUNT3_BATCH_
 #define _CUCOUNT_COUNT3_BATCH_
 
-// Triplet counts as matrix products, shared by the CPU and CUDA backends (host
-// code only).
+// Triplet counts as matrix products, shared by the CPU and CUDA backends, and
+// the Pbar recursion, which serves count3close too.
 //
 // For each primary, count3 histograms catalogue 2 against the (1, 2)
 // separation and catalogue 3 against the (1, 3) one (with multipoles, their

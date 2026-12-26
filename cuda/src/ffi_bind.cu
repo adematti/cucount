@@ -6,7 +6,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
-#include <cuda.h>
 #include <string>
 
 #include "count2.h"
@@ -63,7 +62,8 @@ ffi::Error count2Impl(
         const Particles particles[2] = {ffi_particles(positions1, values1, request.index_value[0]),
                                         ffi_particles(positions2, values2, request.index_value[1])};
         const MeshAttrs mattrs[2] = {request.attrs.mattrs, request.attrs.mattrs};
-        DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK * 16);  // not used in memory allocation
+        // 16 x 512 threads per block is above every device's limit, so the occupancy choice stands.
+        DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK * 16);
         Mesh meshes[MAX_NMESH];
         set_meshes(particles, mattrs, 2, meshes, &membuffer, stream);
         count2(counts->typed_data(), meshes, request.attrs, &membuffer, stream);

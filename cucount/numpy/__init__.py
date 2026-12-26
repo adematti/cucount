@@ -1,9 +1,8 @@
 import sys
 import time
-import itertools
 import logging
-import contextlib
 import functools
+import math
 import operator
 import os
 import warnings
@@ -11,52 +10,25 @@ from dataclasses import dataclass, asdict
 
 import numpy as np
 
-# Import names mirror the source layout: cucountlib.attrs / .cuda / .cpu
-# / .ffi_cuda; local aliases keep the frontend text stable.
 from cucountlib import attrs as cucount_attrs
 
 logger = logging.getLogger('cucount')
 
 
-def _log_level_name():
-    return logging.getLevelName(logger.getEffectiveLevel()).lower()
-
-
 BACKENDS = ('cuda', 'cpu', 'compare')
-"""Backend selection, via a backend= keyword or the CUCOUNT_BACKEND variable.
+"""Backends selected with the backend= keyword or the CUCOUNT_BACKEND variable.
 
-cuda     CUDA
-cpu      the portable CPU backend, raising if it cannot serve the request
-compare  run both and raise if they disagree
-
-With neither given: 'cuda' when this build has it and the process sees a GPU,
-else 'cpu'.
+'cuda' runs the CUDA backend, 'cpu' the CPU one, and 'compare' runs both and raises if they disagree.
+With neither given, the backend is 'cuda' when this build has it and the process sees a GPU, else 'cpu'.
 """
 
 # The two backends accumulate in different orders (per-thread histograms on the
-# GPU, SIMD lanes + threads on the CPU), so bitwise equality is not the
-# contract; this is. One knob, applied everywhere compare mode compares.
+# GPU, SIMD lanes and threads on the CPU), so compare mode checks their counts
+# to this relative tolerance rather than for equality.
 COMPARE_RTOL = float(os.environ.get('CUCOUNT_COMPARE_RTOL', 1e-9))
 
-# ---------------------------------------------------------------------------
-# Backends
-# ---------------------------------------------------------------------------
-# Both backends against the same three entry points, side by side rather than
-# in an adapter module each: after the two converged, what is left per backend
-# is the extension handle, its tuning keys and the call itself, and everything
-# else -- what a request may ask for, how it is dispatched, how a disagreement
-# is reported -- is backend-neutral and lives below.
-#
-# Either extension may be absent, and this module imports and serves whichever
-# is there: a -DCUCOUNT_BUILD_CUDA=OFF build still serves backend='cpu'.
-
-# Both extensions are imported here, either one optional. Importing
-# cucountlib.cuda costs about 10 ms and pulls in no CUDA libraries -- nvcc
-# links the runtime statically and the driver is dlopened at the first CUDA
-# call, not at import -- so there is nothing to defer. (cucountlib.cpu, the
-# multi-ISA Highway module, is the expensive one at ~300 ms.) cucount.jax
-# imports its two the same way.
-
+# Either extension may be absent, and this module serves whichever is there:
+# a -DCUCOUNT_BUILD_CUDA=OFF build still serves backend='cpu'.
 try:
     from cucountlib import cuda as cudalib
 except ImportError:  # -DCUCOUNT_BUILD_CUDA=OFF, or the CUDA libraries are missing
@@ -69,205 +41,64 @@ except ImportError:  # -DCUCOUNT_BUILD_CPU=OFF
 
 
 def cuda_available():
+    """Return whether this build has the CUDA backend."""
     return cudalib is not None
 
 
 def cpu_available():
+    """Return whether this build has the CPU backend."""
     return cpulib is not None
 
 
 def cpu_nthreads():
-    """CPU threads, which is not what CUDA's nthreads means (that is GPUs)."""
-    n = os.environ.get('CUCOUNT_CPU_NTHREADS')
-    return int(n) if n else len(os.sched_getaffinity(0))
+    """Return the number of CPU threads the CPU backend uses by default: CUCOUNT_CPU_NTHREADS, else the affinity mask."""
+    nthreads = os.environ.get('CUCOUNT_CPU_NTHREADS')
+    return int(nthreads) if nthreads else len(os.sched_getaffinity(0))
 
 
 CUDA_TUNING_KEYS = ('nthreads',)
-"""Tuning keys the CUDA backend accepts through the public tuning= keyword.
-
-nthreads  number of GPUs (within the same node) to run in parallel on
-
-Kernel launch geometry is chosen by occupancy (CONFIGURE_KERNEL_LAUNCH) and
-is not exposed.
-"""
+"""Tuning keys the CUDA backend accepts through the tuning= keyword: ``nthreads``, the number of GPUs of the node to run on."""
 
 CPU_TUNING_KEYS = ('nthreads', 'isa', 'scatter', 'float32')
-"""Tuning keys the CPU backend accepts through the public tuning= keyword.
+"""Tuning keys the CPU backend accepts through the tuning= keyword.
 
-nthreads  CPU threads (default: CUCOUNT_CPU_NTHREADS, else the affinity mask)
-isa       Highway target to pin for this call, e.g. 'AVX2' (default: automatic)
-scatter   'scalar' (default) or 'binmajor' accumulation strategy
-float32   run the geometry in single precision (default: False), for twice the
-          lanes per vector; the accumulators stay double either way. Pairs near
-          a bin edge can land in the neighbouring bin, so results differ at
-          roughly the per-cent level, and count2 alone serves it. There is no
-          CUDA counterpart: FLOAT is a compile-time choice there, not a
-          runtime one.
+``nthreads`` sets the number of CPU threads (default: CUCOUNT_CPU_NTHREADS, else the affinity mask).
+``isa`` pins a Highway target for the call, e.g. 'AVX2' (default: automatic).
+``scatter`` picks the accumulation strategy of count2, 'scalar' (default) or 'binmajor'.
+``float32`` runs the count2 geometry in single precision (default: False), for twice the lanes per vector, while the
+accumulators stay double. Pairs near a bin edge can then land in the neighbouring bin, so results differ at roughly
+the per-cent level.
 """
 
 _TUNING_KEYS = {'cuda': CUDA_TUNING_KEYS, 'cpu': CPU_TUNING_KEYS}
 
-
-# Mirrors ELLMAX in cuda/include/count3close.h. The kernel applies it as
-# `ellmax = MIN(ellmax, ELLMAX)`, i.e. it clamps silently: asking for higher
-# orders returns fewer poles than the binning describes, with no error. Keep in
-# sync with the header (raising it also needs MMAX_SIZE = ELLMAX + 1).
 KERNEL_ELLMAX = 7
-
-
-def _check_tuning(backend, tuning):
-    """Validate a tuning dict for one backend, rejecting unknown keys by name."""
-    tuning = dict(tuning or {})
-    unknown = set(tuning) - set(_TUNING_KEYS[backend])
-    if unknown:
-        extra = (' (kernel launch geometry is chosen by occupancy and is not exposed yet)'
-                 if backend == 'cuda' else '')
-        raise ValueError(f'{backend.upper()} backend tuning: unknown keys {sorted(unknown)}; '
-                         f'accepted: {list(_TUNING_KEYS[backend])}{extra}')
-    return tuning
-
-
-def _unavailable(backend):
-    """Return a reason string if a backend cannot run at all, else None.
-
-    Nothing else is declined per backend. What neither kernel can serve is the
-    same for both, so it is checked once in _check_count2 / _check_count3
-    before either is chosen -- otherwise one backend would report a limit by
-    name while the other went ahead and computed something else.
-    """
-    if backend == 'cpu' and cpulib is None:
-        return 'not built (-DCUCOUNT_BUILD_CPU=ON)'
-    if backend == 'cuda' and cudalib is None:
-        return ('not built (-DCUCOUNT_BUILD_CUDA=ON), or the CUDA libraries are '
-                "missing; only backend='cpu' can be served")
-    return None
-
-
-def _log_timings(backend, mesh_seconds, count_seconds):
-    """The mesh/count split both bindings return, logged the same way.
-
-    On CUDA the devices run concurrently, so these are the slowest of them
-    rather than the sum; on the CPU the mesh build is still serial, so its
-    share grows with the thread count.
-    """
-    logger.debug('%s backend: mesh %.1f ms, count %.1f ms',
-                 backend, mesh_seconds * 1e3, count_seconds * 1e3)
+"""Mirrors ELLMAX in include/common.h, the largest multipole of the triplet counts."""
 
 
 def check_kernel_ells(*battrs_or_ells):
     """
-    Raise if any requested multipole exceeds what the count3 kernel can compute.
+    Raise if any requested multipole exceeds what the triplet counts compute.
 
-    Without this the kernel clamps silently, and the mismatch surfaces far downstream -- as an
-    opaque IndexError while packing the poles, or, worse, as counts quietly built from the wrong
-    multipoles.
+    Parameters
+    ----------
+    battrs_or_ells : BinAttrs, list, None
+        Binnings with a pole axis, or lists of multipoles; None entries are skipped.
     """
-    ells = [_get_ells(x) for x in battrs_or_ells if x is not None]  # battrs23 is optional
-    ells = [ell for ell in ells if ell is not None and len(ell)]
-    if not ells: return
-    requested = max(max(np.ravel(ell)) for ell in ells)
-    if requested > KERNEL_ELLMAX:
+    ells = [ell for battrs in battrs_or_ells if battrs is not None for ell in _get_ells(battrs)]
+    if ells and max(ells) > KERNEL_ELLMAX:
         raise ValueError(
-            f'requested multipoles up to ell = {requested}, but the count3/count3close cucount kernel supports only '
-            f'ell <= {KERNEL_ELLMAX} (ELLMAX in cuda/include/count3close.h) and would clamp silently. '
-            f'Lower the requested multipoles, or rebuild cucount with a larger ELLMAX '
-            f'(and MMAX_SIZE = ELLMAX + 1).')
-
-
-# --- the calls themselves --------------------------------------------------
-# ``cparticles`` are already-converted native Particles, one conversion serving
-# both backends; the attrs cross into either extension through pybind's foreign
-# module_local loading.
-
-def _lib_and_nthreads(backend, tuning):
-    """The extension to call, and the one tuning key whose meaning differs:
-    nthreads is GPUs on one backend and CPU threads on the other."""
-    if backend == 'cuda':
-        return cudalib, tuning.get('nthreads', 1)
-    return cpulib, int(tuning.get('nthreads') or cpu_nthreads())
-
-
-@contextlib.contextmanager
-def _pinned_isa(tuning):
-    """Pin Highway to one ISA for the call, and restore it afterwards.
-
-    The target is process-global state inside the extension, so it has to be
-    put back even if the call raises. A CUDA request never arrives here with an
-    isa: _check_tuning rejects the key for that backend.
-    """
-    isa = tuning.get('isa')
-    if isa is None:
-        yield
-        return
-    if cpulib.set_target(isa) is None:
-        cpulib.set_target('')
-        raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; '
-                         f'available: {cpulib.available_targets()}')
-    try:
-        yield
-    finally:
-        cpulib.set_target('')
-
-
-def _count2(backend, cparticles, battrs, mattrs, wattrs=None, sattrs=None,
-            spattrs=None, symmetric=False, tuning=None):
-    tuning = _check_tuning(backend, tuning)
-    lib, nthreads = _lib_and_nthreads(backend, tuning)
-    # Selections and splits go through too: the bindings lower them, and the
-    # kernels apply a selection as a per-pair veto.
-    kwargs = dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs,
-                  nthreads=nthreads, return_timings=True)
-    if backend == 'cpu':
-        kwargs['scatter'] = str(tuning.get('scatter', 'scalar'))
-        kwargs['float32'] = bool(tuning.get('float32', False))
-        kwargs['symmetric'] = symmetric
-    with _pinned_isa(tuning):
-        result, timings = lib.count2(*cparticles, mattrs._to_c(), battrs, **kwargs)
-    _log_timings(backend, *timings)
-    return result
-
-
-def _count3(backend, cparticles, mattrs, battrs12, battrs13, wattrs=None,
-            sattrs=None, vetos=None, ells=None, symmetric=False, tuning=None):
-    tuning = _check_tuning(backend, tuning)
-    lib, nthreads = _lib_and_nthreads(backend, tuning)
-    # ells and symmetric are passed only when set, so that a build without them still runs the rest.
-    result, timings = lib.count3(
-        *cparticles, *[m._to_c() for m in mattrs], battrs12, battrs13,
-        wattrs=wattrs._to_c(),
-        sattrs12=sattrs[0], sattrs13=sattrs[1], veto12=vetos[0], veto13=vetos[1],
-        **({'ells': ells} if ells is not None else {}), **({'symmetric': True} if symmetric else {}),
-        nthreads=nthreads, return_timings=True)
-    _log_timings(backend, *timings)
-    return result
-
-
-def _count3close(backend, cparticles, mattrs, battrs, wattrs=None, sattrs=None,
-                 vetos=None, close_pair=(1, 2), nearer=False, ells=None, tuning=None):
-    tuning = _check_tuning(backend, tuning)
-    lib, nthreads = _lib_and_nthreads(backend, tuning)
-    # battrs[2] is the one that really can be None: the (2, 3) axis is optional.
-    # nearer and ells are passed only when set, so that a build without them still runs the rest.
-    result, timings = lib.count3close(
-        *cparticles, *[m._to_c() for m in mattrs], battrs[0], battrs[1], battrs[2],
-        wattrs=wattrs._to_c(),
-        sattrs12=sattrs[0], sattrs13=sattrs[1], sattrs23=sattrs[2],
-        veto12=vetos[0], veto13=vetos[1], veto23=vetos[2],
-        close_pair=close_pair, **({'nearer': True} if nearer else {}), **({'ells': ells} if ells is not None else {}),
-        nthreads=nthreads, return_timings=True)
-    _log_timings(backend, *timings)
-    return result
+            f'requested multipoles up to ell = {max(ells)}, but the count3/count3close kernels support only '
+            f'ell <= {KERNEL_ELLMAX} (ELLMAX in include/common.h). Lower the requested multipoles, or rebuild cucount '
+            f'with a larger ELLMAX.')
 
 
 def _resolve_backend(backend=None):
     """Return the backend to run: the argument, else $CUCOUNT_BACKEND, else 'cuda' when this
     build has the CUDA backend and the process sees a GPU, else 'cpu'.
 
-    Mirrors cucount.jax's _resolve_ffi_backend, except that this one returns a
-    name rather than an extension handle, because 'compare' needs both. Naming
-    a backend is separate from requiring it (_require_backend): MeshAttrs
-    resolves a name only to pick its cell size, and a mesh outlives the choice
-    of kernel, so it must keep working on a build without that backend.
+    Naming a backend does not require it to be built: MeshAttrs resolves a name only to pick its cell size, and a mesh
+    outlives the choice of kernel.
     """
     mode = backend or os.environ.get('CUCOUNT_BACKEND')
     if not mode:
@@ -278,27 +109,12 @@ def _resolve_backend(backend=None):
     return mode
 
 
-def _require_backend(mode):
-    """Raise unless every backend ``mode`` would run is actually built.
-
-    Deliberately later than the tuning check in _resolve_tuning: a misspelled
-    tuning key is a programming error and is reported by name on any machine,
-    including one where that backend was never built.
-    """
-    for name in (('cuda', 'cpu') if mode == 'compare' else (mode,)):
-        why = _unavailable(name)
-        if why:
-            raise NotImplementedError(f'{name.upper()} backend: {why}')
-
-
-def _resolve_tuning(mode, tuning, nthreads=1):
+def _resolve_tuning(mode, tuning, nthreads=1, count2=True):
     """Return (cuda_tuning, cpu_tuning) for the resolved backend mode.
 
-    ``tuning`` is a flat dict addressed to the selected backend; ``compare``
-    runs both backends, so there it must be nested as
-    ``{'cpu': {...}, 'cuda': {...}}``. Only the nesting is decided here; each
-    backend rejects its own unknown keys by name, eagerly, so a bad key raises
-    before any kernel runs (and on a machine without that backend built).
+    ``tuning`` is a flat dict addressed to the selected backend; ``compare`` runs both backends, so there it must be
+    nested as ``{'cpu': {...}, 'cuda': {...}}``. Each backend rejects the keys it does not know by name, before any
+    kernel runs; ``scatter`` and ``float32`` are count2 keys only.
     """
     tuning = dict(tuning or {})
     if mode == 'compare':
@@ -317,60 +133,42 @@ def _resolve_tuning(mode, tuning, nthreads=1):
                       "(addressed to the selected backend, so it no longer only means GPUs)",
                       DeprecationWarning, stacklevel=3)
         cuda.setdefault('nthreads', nthreads)
-    _check_tuning('cuda', cuda)
-    _check_tuning('cpu', cpu)
+    for backend, backend_tuning in [('cuda', cuda), ('cpu', cpu)]:
+        accepted = [key for key in _TUNING_KEYS[backend] if count2 or key not in ('scatter', 'float32')]
+        unknown = set(backend_tuning) - set(accepted)
+        if unknown:
+            raise ValueError(f'{backend.upper()} backend tuning: unknown keys {sorted(unknown)}; accepted: {accepted}')
     return cuda, cpu
 
 
-# Limits of the kernels themselves, not of one backend. Both count2 kernels
-# index a Legendre cache of MAX_POLE + 1 entries by ell and fill an ell list of
-# MAX_POLE + 2; both look the count2 angular upweight up against a single
-# cos(theta); both project spin from exactly two components; and neither
-# triplet kernel weights by splits, by bitwise columns, or -- for count3 -- by
-# an angular table.
-#
-# They are checked here, once, before a backend is chosen, so that the two
-# decline the same requests for the same reasons. Previously only the CPU
-# backend checked them and reported by name, while CUDA went ahead: it dropped
-# a one-sided multipole projection silently, and with ell > MAX_POLE it indexed
-# the Legendre cache out of bounds.
-
 MAX_POLE = 8
-"""Mirrors MAX_POLE in include/common.h: the size of both count2 kernels' Legendre cache."""
-
-
-def _pole_values(battrs):
-    """The ell values of a pole axis, or None when there is none."""
-    for name, array in zip(battrs.varnames, battrs.array):
-        if name == 'pole':
-            return np.asarray(array)
-    return None
+"""Mirrors MAX_POLE in include/common.h, the size of the count2 Legendre cache."""
 
 
 def _check_count2(particles, battrs, wattrs, spattrs):
-    """Raise for a count2 request neither kernel can serve."""
+    """Raise for a count2 request neither kernel can serve, by name and before a backend is chosen."""
     for name, los in zip(battrs.varnames, battrs.losnames):
         if name in ['mu', 'rp', 'pi', 'pole'] and not los:
             raise ValueError(f'the {name} axis needs a line of sight (midpoint, firstpoint, endpoint, x, y or z)')
-    ells = _pole_values(battrs)
-    if ells is not None and ells.size:
-        if ells.size > MAX_POLE + 2:
-            raise ValueError(
-                f'{ells.size} multipoles requested, but both count2 kernels hold the ell list '
-                f'in a buffer of {MAX_POLE + 2} (MAX_POLE + 2 in include/common.h)')
-        if ells.max() > MAX_POLE:
-            raise ValueError(
-                f'multipoles up to ell = {int(ells.max())} requested, but both count2 kernels '
-                f'index a Legendre cache of {MAX_POLE + 1} entries by ell, so ell <= {MAX_POLE} '
-                f'(MAX_POLE in include/common.h). Raise MAX_POLE and rebuild to go higher.')
+    # Both count2 kernels hold the ell list in a buffer of MAX_POLE + 2, and index a Legendre cache of MAX_POLE + 1 by ell
+    ells = _get_ells(battrs)
+    if len(ells) > MAX_POLE + 2:
+        raise ValueError(
+            f'{len(ells)} multipoles requested, but both count2 kernels hold the ell list '
+            f'in a buffer of {MAX_POLE + 2} (MAX_POLE + 2 in include/common.h)')
+    if ells and max(ells) > MAX_POLE:
+        raise ValueError(
+            f'multipoles up to ell = {max(ells)} requested, but both count2 kernels '
+            f'index a Legendre cache of {MAX_POLE + 1} entries by ell, so ell <= {MAX_POLE} '
+            f'(MAX_POLE in include/common.h). Raise MAX_POLE and rebuild to go higher.')
 
-    for p in particles:
-        sizes = dict(p.index_value._sizes)
+    for particle in particles:
+        sizes = dict(particle.index_value._sizes)
         if sizes.get('spin') and sizes['spin'] != 2:
             raise ValueError(
                 f'spin with {sizes["spin"]} components, but the projection both kernels share '
                 'takes exactly 2')
-    nbitwise = [dict(p.index_value._sizes).get('bitwise_weight', 0) for p in particles]
+    nbitwise = [dict(particle.index_value._sizes).get('bitwise_weight', 0) for particle in particles]
     if len(set(nbitwise)) > 1:
         raise ValueError(
             f'catalogues carry {nbitwise} bitwise weights; both kernels pair them column by '
@@ -384,12 +182,12 @@ def _check_count2(particles, battrs, wattrs, spattrs):
             'kernels look the upweight up against a single cos(theta)')
 
     if getattr(spattrs, 'size', 0) > 1 and not all(
-            dict(p.index_value._sizes).get('split') for p in particles):
+            dict(particle.index_value._sizes).get('split') for particle in particles):
         raise ValueError('jackknife splits need a split label on both catalogues')
 
 
 def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
-    """Raise for a count3 / count3close request neither kernel can serve."""
+    """Raise for a count3 / count3close request neither kernel can serve, by name and before a backend is chosen."""
     poles = []
     for name, battrs in [('battrs12', battrs12), ('battrs13', battrs13)]:
         names = list(battrs.varnames)
@@ -402,7 +200,6 @@ def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
                 'optional multipole axis')
         poles.append(len(names) == 2)
     if poles[0] != poles[1]:
-        # CUDA computed nprojs = 0 here and dropped the projection without a word.
         raise ValueError(
             'a multipole axis on one triplet leg only: both legs carry one, or neither')
     if poles[0]:
@@ -424,34 +221,57 @@ def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
     bitwise = getattr(wattrs, 'bitwise', None)
     if bitwise is not None and getattr(bitwise, 'weights', None):
         raise ValueError('neither triplet kernel applies bitwise weights')
-    for p in particles:
-        if dict(p.index_value._sizes).get('split'):
+    for particle in particles:
+        if dict(particle.index_value._sizes).get('split'):
             raise ValueError('neither triplet kernel splits; splits are a count2 feature')
 
 
-def _dispatch(mode, call, cuda_tuning, cpu_tuning):
-    """Run a count on the selected backend.
+def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None):
+    """Run the count ``name`` of the extension of the backend ``mode``, and return its named counts.
 
-    ``call(backend, tuning)`` runs one backend; one callable rather than two
-    means the two cannot drift apart. No backend is ever chosen implicitly:
-    an unbuilt one raises here rather than silently falling back.
+    ``args`` and ``kwargs`` go to the call on either backend, ``cpu_kwargs`` to the CPU one only. With
+    ``mode='compare'``, both backends run, and their counts must agree to COMPARE_RTOL.
     """
-    _require_backend(mode)
-    if mode in ('cuda', 'cpu'):
-        return call(mode, cuda_tuning if mode == 'cuda' else cpu_tuning)
+    # A backend that is not built is refused rather than replaced by the other one
+    for backend in (('cuda', 'cpu') if mode == 'compare' else (mode,)):
+        if {'cuda': cudalib, 'cpu': cpulib}[backend] is None:
+            raise NotImplementedError(f'{backend.upper()} backend: not built (-DCUCOUNT_BUILD_{backend.upper()}=ON)')
 
-    # compare: wall clock on both sides
+    def run(backend):
+        if backend == 'cuda':
+            # nthreads counts GPUs on the CUDA backend
+            lib, tuning, backend_kwargs = cudalib, cuda_tuning, dict(nthreads=cuda_tuning.get('nthreads', 1))
+        else:
+            lib, tuning = cpulib, cpu_tuning
+            backend_kwargs = dict(cpu_kwargs or {}, nthreads=cpu_tuning.get('nthreads') or cpu_nthreads())
+            backend_kwargs.update({key: cpu_tuning[key] for key in ('scatter', 'float32') if key in cpu_tuning})
+        # The Highway target is process-global state of the extension, so it is restored even if the call raises
+        isa = tuning.get('isa')
+        if isa is not None and cpulib.set_target(isa) is None:
+            cpulib.set_target('')
+            raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; '
+                             f'available: {cpulib.available_targets()}')
+        try:
+            result, timings = getattr(lib, name)(*args, **kwargs, **backend_kwargs, return_timings=True)
+        finally:
+            if isa is not None: cpulib.set_target('')
+        # On CUDA the devices run concurrently, so the timings are those of the slowest
+        logger.debug(f'{backend} backend: mesh {timings[0] * 1e3:.1f} ms, count {timings[1] * 1e3:.1f} ms')
+        return result
+
+    if mode in ('cuda', 'cpu'):
+        return run(mode)
+
+    # Time both backends, then compare their counts
     start = time.perf_counter()
-    cpu = call('cpu', cpu_tuning)
+    cpu = run('cpu')
     cpu_seconds = time.perf_counter() - start
     start = time.perf_counter()
-    reference = call('cuda', cuda_tuning)
+    reference = run('cuda')
     cuda_seconds = time.perf_counter() - start
     ratio = cuda_seconds / cpu_seconds if cpu_seconds > 0 else float('inf')
-    logger.info('compare: cpu %.4f s, cuda %.4f s -- cpu %.2fx %s',
-                cpu_seconds, cuda_seconds,
-                ratio if ratio >= 1 else 1. / ratio,
-                'faster' if ratio >= 1 else 'slower')
+    logger.info(f"compare: cpu {cpu_seconds:.4f} s, cuda {cuda_seconds:.4f} s -- cpu {max(ratio, 1. / ratio):.2f}x "
+                f"{'faster' if ratio >= 1 else 'slower'}")
 
     from numpy.testing import assert_allclose
 
@@ -461,18 +281,14 @@ def _dispatch(mode, call, cuda_tuning, cpu_tuning):
     return reference
 
 
-def _setup_cucount_logging():
-    # Each extension holds its own copy of the log level; the backends sync
-    # theirs if (and only if) they are loaded.
-    level = _log_level_name()
-    cucount_attrs.setup_logging(level)
-    # Each extension holds its own copy; sync the ones that are built.
-    for lib in (cudalib, cpulib):
-        if lib is not None:
-            lib.setup_logging(level)
+def _setup_cucount_logging(*libs):
+    level = logging.getLevelName(logger.getEffectiveLevel()).lower()
+    # Each extension holds its own copy of the log level, so every one that is built is synced
+    for lib in (cucount_attrs, cudalib, cpulib, *libs):
+        if lib is not None: lib.setup_logging(level)
 
 
-def setup_logging(level=logging.INFO, stream=sys.stdout,  **kwargs):
+def setup_logging(level=logging.INFO, stream=sys.stdout, **kwargs):
     """
     Set up logging.
 
@@ -485,25 +301,20 @@ def setup_logging(level=logging.INFO, stream=sys.stdout,  **kwargs):
     kwargs : dict
         Other arguments for :func:`logging.basicConfig`.
     """
-    # Cannot provide stream and filename kwargs at the same time to logging.basicConfig, so handle different cases
-    # Thanks to https://stackoverflow.com/questions/30861524/logging-basicconfig-not-creating-log-file-when-i-run-in-pycharm
-    if isinstance(level, str):
-        level = {'info': logging.INFO, 'debug': logging.DEBUG, 'warning': logging.WARNING, 'error': logging.ERROR}[level.lower()]
-    for handler in logging.root.handlers:
-        logging.root.removeHandler(handler)
-
-    t0 = time.time()
+    if isinstance(level, str): level = level.upper()
+    start_time = time.time()
 
     class MyFormatter(logging.Formatter):
 
         def format(self, record):
-            self._style._fmt = '[%09.2f] ' % (time.time() - t0) + ' %(asctime)s %(name)-28s %(levelname)-8s %(message)s'
-            return super(MyFormatter, self).format(record)
+            # Each record carries the time since logging was set up
+            self._style._fmt = f'[{time.time() - start_time:09.2f}]  %(asctime)s %(name)-28s %(levelname)-8s %(message)s'
+            return super().format(record)
 
-    fmt = MyFormatter(datefmt='%m-%d %H:%M ')
     handler = logging.StreamHandler(stream=stream)
-    handler.setFormatter(fmt)
-    logging.basicConfig(level=level, handlers=[handler], **kwargs)
+    handler.setFormatter(MyFormatter(datefmt='%m-%d %H:%M '))
+    # force=True removes and closes the existing root handlers
+    logging.basicConfig(level=level, handlers=[handler], force=True, **kwargs)
     _setup_cucount_logging()
 
 
@@ -817,9 +628,12 @@ class WeightAttrs(object):
         negatives = [particle.get('negative_weight') for particle in particles]
         if all(negatives):
             negative = 1.
-            for _ in negatives:
-                for value in _: negative *= value
+            for values in negatives:
+                for value in values: negative *= value
             weight -= negative
+        # Particles without weights weigh 1 each, as an array of their size
+        if np.ndim(weight) == 0:
+            weight = np.full(particles[0].size, weight)
         return weight
 
 
@@ -840,7 +654,6 @@ class SplitAttrs(cucount_attrs.SplitAttrs):
         for particle in particles:
             if self.nsplits:
                 assert len(particle.index_value('split', return_type=list)) == 1, 'splits must be provided when SplitAttrs is set'
-                #assert particle.get('split').max() < self.nsplits, 'particle.get("split") must be less than SplitAttrs.nsplits'
             else:
                 assert len(particle.index_value('split', return_type=list)) == 0, 'splits provided but SplitAttrs is not set'
 
@@ -938,130 +751,97 @@ def _check_meshsize(meshsize):
         raise ValueError(f'meshsize must be at least 1 on every axis, got {list(meshsize)}')
 
 
-def _leg_reach(sattrs=None, battrs=None):
-    """Return the largest separation and the largest angle (degrees) a leg bounded by these attrs reaches.
-
-    Each is None where nothing here bounds it. The binning and the selection
-    each bound the leg, so on any variable they share the tighter wins; rp and
-    pi together bound the separation.
+def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, mesh_cls, backend=None):
     """
-    limits = {}
-    for attrs in [sattrs, battrs]:
-        if attrs is None: continue
-        for name, lim in zip(attrs.varnames, attrs.max):
-            limits[name] = min(limits.get(name, lim), lim)
-    s = limits.get('s', None)
-    if 'rp' in limits and 'pi' in limits:
-        s_rppi = (limits['rp']**2 + limits['pi']**2)**0.5
-        s = s_rppi if s is None else min(s, s_rppi)
-    theta = limits.get('theta', None)
-    if theta is not None and theta >= 180.: theta = None
-    return {'s': s, 'theta': theta}
+    Return the meshes of the three catalogues of a close-triplet count, building those not given.
 
+    Each leg is bounded by its own binning and selection, and also by the other two legs together: angles on the
+    sphere and separations, periodic ones included, are distances, so no side of a triangle is longer than the other
+    two. A mesh is built for the leg the ``close_pair`` search walks it over: catalogue 1 for (1, 3) when close_pair
+    is (1, 3), else (1, 2); catalogue 2 for (2, 3) when close_pair is (2, 3), else (1, 2); catalogue 3 for (2, 3) when
+    close_pair is (2, 3), else (1, 3).
 
-def _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23):
-    """Return, for each leg of a close triplet, the largest separation and angle it reaches.
-
-    A leg is bounded by its own binning and selection, and also by the other
-    two legs together: angles on the sphere and separations, periodic ones
-    included, are distances, so no side of a triangle is longer than the other
-    two. The (2, 3) leg is then bounded even when only (1, 2) and (1, 3) are,
-    which a close_pair (2, 3) walk over it needs.
+    Parameters
+    ----------
+    particles : list of 3 Particles
+        The three catalogues.
+    mattrs : list of 3 MeshAttrs
+        Meshes given by the caller, None for those to build.
+    sattrs : list of 3 SelectionAttrs
+        Selections of the legs (1, 2), (1, 3) and (2, 3).
+    battrs : list of 3 BinAttrs
+        Binnings of the legs (1, 2), (1, 3) and (2, 3); the last may be None.
+    close_pair : tuple
+        Close pair of the search, (1, 2), (1, 3) or (2, 3).
+    mesh_cls : type
+        Class of the meshes to build.
+    backend : str, optional
+        Backend the built meshes are sized for.
     """
-    own = {(1, 2): _leg_reach(sattrs12, battrs12), (1, 3): _leg_reach(sattrs13, battrs13), (2, 3): _leg_reach(sattrs23, battrs23)}
+    legs = [(1, 2), (1, 3), (2, 3)]
+    own = {}
+    for leg, leg_sattrs, leg_battrs in zip(legs, sattrs, battrs):
+        # On any variable the binning and the selection share, the tighter wins
+        limits = {}
+        for attrs in [leg_sattrs, leg_battrs]:
+            if attrs is None: continue
+            for name, limit in zip(attrs.varnames, attrs.max):
+                limits[name] = min(limits.get(name, limit), limit)
+        # rp and pi together bound the separation
+        separation = limits.get('s', None)
+        if 'rp' in limits and 'pi' in limits:
+            separation_rppi = (limits['rp']**2 + limits['pi']**2)**0.5
+            separation = separation_rppi if separation is None else min(separation, separation_rppi)
+        # An angle that may reach 180 degrees bounds nothing
+        theta = limits.get('theta', None)
+        own[leg] = {'s': separation, 'theta': theta if theta is not None and theta < 180. else None}
     reaches = {}
-    for leg in own:
-        others = [own[other] for other in own if other != leg]
+    for leg in legs:
         reaches[leg] = {}
         for name in ['s', 'theta']:
+            others = [own[other][name] for other in legs if other != leg]
             bounds = [own[leg][name]]
-            if all(other[name] is not None for other in others):
-                bounds.append(sum(other[name] for other in others))
-            bounds = [bound for bound in bounds if bound is not None]
-            if name == 'theta': bounds = [bound for bound in bounds if bound < 180.]
+            if all(other is not None for other in others): bounds.append(sum(others))
+            bounds = [bound for bound in bounds if bound is not None and (name == 's' or bound < 180.)]
             reaches[leg][name] = min(bounds) if bounds else None
-    return reaches
 
-
-def _close_mesh_kwargs(mesh_pair, sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23):
-    """Return the MeshAttrs keyword arguments of the default mesh of each catalogue, for the mesh_pair strategy.
-
-    Catalogue 1 is sized for the (1, 3) leg when mesh_pair is (1, 3), else for
-    (1, 2); catalogue 2 for (2, 3) when mesh_pair is (2, 3), else for (1, 2);
-    catalogue 3 for (2, 3) when mesh_pair is (2, 3), else for (1, 3). A leg its
-    own binning and selection leave unbounded is sized for the reach the other
-    two legs give it (:func:`_close_leg_reaches`), its separation if known, else its angle.
-    """
-    attrs = {(1, 2): (sattrs12, battrs12), (1, 3): (sattrs13, battrs13), (2, 3): (sattrs23, battrs23)}
-    reaches = _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
-    legs = [(1, 3) if mesh_pair == (1, 3) else (1, 2),
-            (2, 3) if mesh_pair == (2, 3) else (1, 2),
-            (2, 3) if mesh_pair == (2, 3) else (1, 3)]
-    kwargs = []
-    for leg in legs:
-        sattrs, battrs = attrs[leg]
+    attrs = dict(zip(legs, zip(sattrs, battrs)))
+    walked = [(1, 3) if close_pair == (1, 3) else (1, 2),
+              (2, 3) if close_pair == (2, 3) else (1, 2),
+              (2, 3) if close_pair == (2, 3) else (1, 3)]
+    meshes = list(mattrs)
+    for icatalogue, leg in enumerate(walked):
+        if meshes[icatalogue] is not None: continue
+        leg_sattrs, leg_battrs = attrs[leg]
         reach = reaches[leg]
-        if _mesh_reach(sattrs, battrs)[1] is None and (reach['s'] is not None or reach['theta'] is not None):
+        # A leg its own binning and selection leave unbounded is sized for the reach the other two legs give it,
+        # its separation if known, else its angle
+        if _mesh_reach(leg_sattrs, leg_battrs)[1] is None and (reach['s'] is not None or reach['theta'] is not None):
             name = 's' if reach['s'] is not None else 'theta'
-            sattrs, battrs = SelectionAttrs(**{name: (0., reach[name])}), None
-        kwargs.append(dict(sattrs=sattrs, battrs=battrs))
-    return kwargs
+            leg_sattrs, leg_battrs = SelectionAttrs(**{name: (0., reach[name])}), None
+        meshes[icatalogue] = mesh_cls(particles[icatalogue], sattrs=leg_sattrs, battrs=leg_battrs, backend=backend)
 
-
-def _check_mesh_reaches(mattrs, name, leg, reach):
-    """Raise unless ``mattrs`` sweeps wide enough to bound ``leg``, of reach ``reach`` (:func:`_close_leg_reaches`).
-
-    A window narrower than the leg it is walked over drops pairs rather than
-    rejecting them, so the count comes back quietly low. An angular mesh has
-    to reach the leg's largest angle, 180 degrees when nothing bounds it; a
-    cartesian mesh its largest separation, or, when nothing bounds that, its
-    whole box, as MeshAttrs builds it then.
-    """
-    if mattrs.type == 'angular':
-        unit = 'cos(theta)'
-        want_smax = np.cos(np.radians(180. if reach['theta'] is None else reach['theta']))
-        # An angular mesh carries cos(theta_max), so there wider means smaller.
-        # The slack is additive on that side: a cosine is bounded, and scaling it
-        # would tighten rather than loosen the whole southern half of the range.
-        wide_enough = mattrs.smax <= want_smax + 1e-9
-    else:
-        unit = 'separation'
-        want_smax = sum(size**2 for size in mattrs.boxsize)**0.5 if reach['s'] is None else reach['s']
-        wide_enough = mattrs.smax >= want_smax * (1. - 1e-9)
-    if not wide_enough:
-        raise ValueError(
-            f'{name} sweeps to {unit} {mattrs.smax!r}, too narrow for the {leg} leg it is '
-            f'walked over, which reaches {want_smax!r}; pairs would be dropped rather than '
-            f'rejected. Pass a mesh that reaches as far, or let {name}=None build one.')
-
-
-def _close_mesh_pair(close_pair, cpu_module=None):
-    """The pair whose legs the default close-triplet meshes are sized for.
-
-    close_pair names the search strategy, and each strategy bounds a different
-    leg: (2, 3) walks catalogue 3 from each particle 2, so there the tight
-    window belongs to the (2, 3) leg. CUDA, and a CPU module with
-    ``count3close_strategies``, traverse as close_pair says. An older CPU module
-    walks every close pair from particle 1, so it needs the (1, 2) and (1, 3)
-    windows whatever close_pair says, and a mesh sized for (2, 3) makes it sweep
-    too narrowly and silently drop triplets; (1, 2) sizing is correct for it, as
-    a wider window only costs candidates the binning and selections reject.
-    """
-    if cpu_module is None or getattr(cpu_module, 'count3close_strategies', False):
-        return close_pair
-    return (1, 2)
-
-
-def _check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
-                        battrs12, battrs13, battrs23, cpu_module=None):
-    """Raise unless the meshes reach the legs the close_pair strategy walks over (see :func:`_close_mesh_pair`)."""
-    reaches = _close_leg_reaches(sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
-    if _close_mesh_pair(close_pair, cpu_module) == (2, 3):
-        _check_mesh_reaches(mattrs3, 'mattrs3', '(2, 3)', reaches[(2, 3)])
-        _check_mesh_reaches(mattrs1, 'mattrs1', '(1, 2)', reaches[(1, 2)])
-    else:
-        _check_mesh_reaches(mattrs2, 'mattrs2', '(1, 2)', reaches[(1, 2)])
-        _check_mesh_reaches(mattrs3, 'mattrs3', '(1, 3)', reaches[(1, 3)])
+    # A mesh narrower than the leg it is walked over drops pairs rather than rejecting them, so the count would come
+    # back quietly low. This catches a mesh given by hand, as the ones built above are wide enough.
+    for icatalogue, leg in ([(2, (2, 3)), (0, (1, 2))] if close_pair == (2, 3) else [(1, (1, 2)), (2, (1, 3))]):
+        mesh, reach = meshes[icatalogue], reaches[leg]
+        if mesh.type == 'angular':
+            # An angular mesh carries cos(theta_max), so there wider means smaller. The slack is additive on that
+            # side, as a cosine is bounded and scaling it would tighten the southern half of the range.
+            unit = 'cos(theta)'
+            want_smax = np.cos(np.radians(180. if reach['theta'] is None else reach['theta']))
+            wide_enough = mesh.smax <= want_smax + 1e-9
+        else:
+            # With nothing bounding the separation, the mesh has to reach across its whole box
+            unit = 'separation'
+            want_smax = sum(size**2 for size in mesh.boxsize)**0.5 if reach['s'] is None else reach['s']
+            wide_enough = mesh.smax >= want_smax * (1. - 1e-9)
+        if not wide_enough:
+            raise ValueError(
+                f'mattrs{icatalogue + 1} sweeps to {unit} {mesh.smax!r}, too narrow for the {leg} leg it is walked '
+                f'over, which reaches {want_smax!r}; pairs would be dropped rather than rejected. Pass a mesh that '
+                f'reaches as far, or let mattrs{icatalogue + 1}=None build one.')
+    return meshes
 
 
 @dataclass(init=False)
@@ -1173,11 +953,11 @@ class MeshAttrs(object):
         # untested and keeps the CUDA one.
         # 'compare' runs both on one mesh and so cannot suit either: anchor it on the
         # reference implementation, which costs the comparison nothing but timings.
-        _backend = _resolve_backend(backend)
-        if _backend == 'compare': _backend = 'cuda'
+        mesh_backend = _resolve_backend(backend)
+        if mesh_backend == 'compare': mesh_backend = 'cuda'
         # Without positions the particles per cell are unknown, hence the coarser CPU mesh
         cells_per_smax = {'cartesian': {'cuda': 6., 'cpu': 4. if nparticles is not None else 2.},
-                          'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][_backend]
+                          'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][mesh_backend]
 
         # Now set up resolution meshsize
         if mesh_type == 'angular':
@@ -1195,13 +975,13 @@ class MeshAttrs(object):
             logger.debug("Pixel resolution is %.4lf deg.", pixel_resolution)
         elif mesh_type == 'cartesian':
             if meshsize is None:
-                if nparticles is not None and _backend == 'cpu':
+                if nparticles is not None and mesh_backend == 'cpu':
                     # About 5 particles per cell on average, or more
                     max_cells_per_smax = (0.2 * nparticles / np.maximum(boxsize / mesh_smax, 1. / cells_per_smax).prod())**(1. / 3.)
                     if max_cells_per_smax >= 0.5: max_cells_per_smax = np.round(max_cells_per_smax)
                     cells_per_smax = min(cells_per_smax, max_cells_per_smax)
                 nside = cells_per_smax * boxsize / mesh_smax
-                if nparticles is not None and _backend == 'cuda':
+                if nparticles is not None and mesh_backend == 'cuda':
                     nside = np.minimum(nside, (0.5 * nparticles)**(1. / 3.))
                 meshsize = np.maximum(nside * refine, 1).astype(int)
             meshsize = np.array(meshsize, dtype=np.int64) * np.ones(ndim, dtype=np.int64)
@@ -1299,20 +1079,21 @@ def _make_list_weights(weights):
 def _format_values(weights=None, spin_values=None, splits=None, index_value=None, np=np):
     values, kwargs = [], {}
     if splits is not None:
-        values += [splits]
+        # The kernels read the labels as 64-bit integers
+        values += [np.asarray(splits).astype(np.int64)]
         kwargs.update(split=1)
     if spin_values is not None:
         spin_values = _make_list_weights(spin_values)
-        _spin_values = []
+        spin_columns = []
         for value in spin_values:
             value = np.asarray(value).astype(np.float64)
             if value.ndim == 2:
-                _spin_values += list(value.T)
+                spin_columns += list(value.T)
             else:
                 assert value.ndim == 1, 'Only 1D or 2D arrays are supported for spin values'
-                _spin_values.append(value)
-        values += _spin_values
-        kwargs.update(spin=len(_spin_values))
+                spin_columns.append(value)
+        values += spin_columns
+        kwargs.update(spin=len(spin_columns))
     if weights is not None:
         weights = _make_list_weights(weights)
         individual_weights, bitwise_weights, negative_weights = [], [], []
@@ -1386,6 +1167,8 @@ def _format_positions(positions, positions_type='pos', np=np):
         positions = np.column_stack(sky_to_cartesian(list(positions) + [np.ones_like(positions[0])], np=np))
     elif positions_type == 'xyz':
         positions = np.column_stack(positions)
+    else:
+        raise ValueError(f"positions_type must be one of 'pos', 'rdd', 'rd' or 'xyz', got {positions_type!r}")
     return positions
 
 
@@ -1448,7 +1231,6 @@ class Particles(object):
             return self.get(name)
         mask = name
         new = self.copy()
-        new.index_value = self.index_value.clone()
         new.values = [value[mask] for value in self.values]
         new.positions = self.positions[mask]
         return new
@@ -1467,22 +1249,16 @@ class Particles(object):
         return new
 
 
-def _to_c_particles(p):
-    """Backend-neutral native Particles: the identical packed-values layout is
-    consumed by the CUDA and CPU extensions alike (through pybind's foreign
-    module_local loading)."""
-    return cucount_attrs.Particles(p.positions, values=_stack_values(p.values, np=np), **p.index_value._to_c())
+def _to_c_particles(particle):
+    """Return the native Particles, which the CUDA and CPU extensions both read."""
+    return cucount_attrs.Particles(particle.positions, values=_stack_values(particle.values, np=np), **particle.index_value._to_c())
 
 
 def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sattrs: SelectionAttrs=None,
            spattrs: SplitAttrs=None, mattrs: MeshAttrs=None, nthreads: int=1, backend: str=None,
            tuning: dict=None):
     """
-    Perform two-point pair counts using the native cucount library.
-
-    This is a thin frontend that prepares Python-side Particles and Weight/Selection
-    attributes and calls the underlying cucountlib.cuda.count2 implementation
-    (GPU-accelerated C/C++/CUDA).
+    Perform two-point pair counts with the CUDA or CPU backend.
 
     Parameters
     ----------
@@ -1508,12 +1284,12 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
         Override the CUCOUNT_BACKEND environment variable for this call:
         'cuda', 'cpu' or 'compare' (default: 'cuda' if a GPU is visible, else 'cpu'). See BACKENDS.
     tuning : dict, optional
-        Tuning options for the selected backend, passed through opaquely;
-        unknown keys are rejected by name. CUDA accepts ``nthreads`` (number of
-        GPUs); the CPU backend accepts ``nthreads`` (CPU threads), ``isa``
-        (e.g. 'AVX2', pinning Highway for this call) and ``scatter``
-        ('scalar' or 'binmajor'). With ``backend='compare'``, nest per backend:
-        ``{'cpu': {...}, 'cuda': {...}}``. None of them changes the result.
+        Tuning options for the selected backend; unknown keys are rejected by
+        name. CUDA accepts ``nthreads`` (number of GPUs); the CPU backend accepts
+        ``nthreads`` (CPU threads), ``isa`` (e.g. 'AVX2', pinning Highway for this
+        call), ``scatter`` ('scalar' or 'binmajor') and ``float32`` (see
+        CPU_TUNING_KEYS). With ``backend='compare'``, nest per backend:
+        ``{'cpu': {...}, 'cuda': {...}}``. None of them but ``float32`` changes the result.
 
         On ``scatter``: SIMD can compute a vector of bin indices but cannot
         scatter-accumulate into a histogram, since two lanes may fall in the
@@ -1542,25 +1318,19 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
     wattrs.check(*particles)
     spattrs.check(*particles)
 
-    # Before the mesh: a default MeshAttrs picks its resolution for the backend
-    # that will run.
     _check_count2(particles, battrs, wattrs, spattrs)
 
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads)
 
+    # A default mesh picks its resolution for the backend that will run
     if mattrs is None: mattrs = MeshAttrs(*particles, sattrs=sattrs, battrs=battrs, backend=mode)
 
-    # One conversion serves both backends: attrs-module Particles cast into
-    # either extension through pybind's foreign module_local loading.
-    cparticles = [_to_c_particles(p) for p in particles]
-
-    return _dispatch(
-        mode,
-        lambda backend, tuning: _count2(backend, cparticles, battrs, mattrs,
-                                        wattrs=wattrs, sattrs=sattrs,
-                                        spattrs=spattrs, symmetric=particles[0] is particles[1], tuning=tuning),
-        cuda_tuning, cpu_tuning)
+    cparticles = [_to_c_particles(particle) for particle in particles]
+    # Only the CPU kernel visits each pair of an auto-correlation once
+    return _dispatch(mode, 'count2', (*cparticles, mattrs._to_c(), battrs),
+                     dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs), cuda_tuning, cpu_tuning,
+                     cpu_kwargs=dict(symmetric=particles[0] is particles[1]))
 
 
 def _get_ells(battrs):
@@ -1658,11 +1428,7 @@ def count3close(*particles: Particles,
                 backend: str = None,
                 tuning: dict = None):
     """
-    Perform close-triplet counts using the native cucount library.
-
-    This is a thin frontend that prepares Python-side ``Particles`` and
-    weight/selection attributes and calls the underlying
-    ``cucountlib.cuda.count3close`` implementation.
+    Perform close-triplet counts with the CUDA or CPU backend.
 
     Parameters
     ----------
@@ -1725,9 +1491,11 @@ def count3close(*particles: Particles,
     nthreads : int, optional
         Deprecated: number of GPUs (within the same node) to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
+    backend : str, optional
+        'cuda', 'cpu' or 'compare', as for :func:`count2`.
     tuning : dict, optional
-        Tuning options for the (CUDA-only) backend; accepts ``nthreads``
-        (number of GPUs). Unknown keys are rejected by name.
+        Tuning options for the selected backend, as for :func:`count2` but
+        without ``scatter`` and ``float32``.
 
     Returns
     -------
@@ -1738,65 +1506,26 @@ def count3close(*particles: Particles,
             {"weight": array}
     """
     _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close=True)
-
-    mode = _resolve_backend(backend)
-    cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads)
-
-    _setup_cucount_logging()
     assert len(particles) == 3
-
-    if wattrs is None:
-        wattrs = WeightAttrs()
-
-    if sattrs12 is None:
-        sattrs12 = SelectionAttrs()
-    if sattrs13 is None:
-        sattrs13 = SelectionAttrs()
-    if sattrs23 is None:
-        sattrs23 = SelectionAttrs()
-
-    if veto12 is None:
-        veto12 = SelectionAttrs()
-    if veto13 is None:
-        veto13 = SelectionAttrs()
-    if veto23 is None:
-        veto23 = SelectionAttrs()
-
-    wattrs.check(*particles)
-
     assert close_pair in [(1, 2), (1, 3), (2, 3)]
+    mode = _resolve_backend(backend)
+    cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
+    _setup_cucount_logging()
 
-    # Which pair the default meshes are sized for (see _close_mesh_pair).
-    # 'compare' runs both backends on one mesh set, so it takes the sizing
-    # that serves both: close_pair's, unless the CPU module is an older build.
-    cpu_module = None if mode == 'cuda' else cpulib
-    mesh_pair = _close_mesh_pair(close_pair, cpu_module)
-
-    mesh_kwargs = _close_mesh_kwargs(mesh_pair, sattrs12, sattrs13, sattrs23, battrs12, battrs13, battrs23)
-    if mattrs1 is None:
-        mattrs1 = MeshAttrs(particles[0], **mesh_kwargs[0], backend=mode)
-    if mattrs2 is None:
-        mattrs2 = MeshAttrs(particles[1], **mesh_kwargs[1], backend=mode)
-    if mattrs3 is None:
-        mattrs3 = MeshAttrs(particles[2], **mesh_kwargs[2], backend=mode)
-
-    # The defaults above are already wide enough; this catches a mesh passed
-    # in by hand, which either backend would otherwise walk too narrowly.
-    _check_close_meshes(close_pair, mattrs1, mattrs2, mattrs3, sattrs12, sattrs13, sattrs23,
-                        battrs12, battrs13, battrs23, cpu_module=cpu_module)
-
-    cparticles = [_to_c_particles(p) for p in particles]
-    mattrs = (mattrs1, mattrs2, mattrs3)
+    if wattrs is None: wattrs = WeightAttrs()
+    wattrs.check(*particles)
+    # An unset selection keeps every pair, an unset veto drops none
+    sattrs = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs12, sattrs13, sattrs23)]
+    vetos = [SelectionAttrs() if attrs is None else attrs for attrs in (veto12, veto13, veto23)]
     battrs = (battrs12, battrs13, battrs23)
-    sattrs = (sattrs12, sattrs13, sattrs23)
-    vetos = (veto12, veto13, veto23)
+    mattrs = _close_meshes(particles, (mattrs1, mattrs2, mattrs3), sattrs, battrs, close_pair, MeshAttrs, backend=mode)
 
-    return _dispatch(
-        mode,
-        lambda backend, tuning: _count3close(backend, cparticles, mattrs, battrs,
-                                             wattrs=wattrs, sattrs=sattrs, vetos=vetos,
-                                             close_pair=close_pair, nearer=nearer, ells=ells, tuning=tuning),
-        cuda_tuning, cpu_tuning)
+    cparticles = [_to_c_particles(particle) for particle in particles]
+    return _dispatch(mode, 'count3close', (*cparticles, *[mesh._to_c() for mesh in mattrs], *battrs),
+                     dict(wattrs=wattrs._to_c(), sattrs12=sattrs[0], sattrs13=sattrs[1], sattrs23=sattrs[2],
+                          veto12=vetos[0], veto13=vetos[1], veto23=vetos[2], close_pair=close_pair, nearer=nearer,
+                          ells=[] if ells is None else ells),
+                     cuda_tuning, cpu_tuning)
 
 
 def count3(*particles: Particles,
@@ -1815,7 +1544,7 @@ def count3(*particles: Particles,
            backend: str = None,
            tuning: dict = None):
     """
-    Perform factorized triplet counts using the native cucount library.
+    Perform factorized triplet counts with the CUDA or CPU backend.
 
     For each primary particle in catalog 1, catalog 2 is binned as a
     function of the (1, 2) separation and catalog 3 is binned as a function
@@ -1859,9 +1588,11 @@ def count3(*particles: Particles,
     nthreads : int, optional
         Deprecated: number of GPUs within the same node to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
+    backend : str, optional
+        'cuda', 'cpu' or 'compare', as for :func:`count2`.
     tuning : dict, optional
-        Tuning options for the (CUDA-only) backend; accepts ``nthreads``
-        (number of GPUs). Unknown keys are rejected by name.
+        Tuning options for the selected backend, as for :func:`count2` but
+        without ``scatter`` and ``float32``.
 
     Returns
     -------
@@ -1869,45 +1600,24 @@ def count3(*particles: Particles,
         Output of the native ``count3`` call, typically ``{"weight": array}``.
     """
     _check_count3(particles, battrs12, battrs13, None, wattrs, close=False)
-
-    mode = _resolve_backend(backend)
-    cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads)
-
-    _setup_cucount_logging()
     assert len(particles) == 3
+    mode = _resolve_backend(backend)
+    cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
+    _setup_cucount_logging()
 
-    if wattrs is None:
-        wattrs = WeightAttrs()
-
-    if sattrs12 is None:
-        sattrs12 = SelectionAttrs()
-    if sattrs13 is None:
-        sattrs13 = SelectionAttrs()
-
-    if veto12 is None:
-        veto12 = SelectionAttrs()
-    if veto13 is None:
-        veto13 = SelectionAttrs()
-
+    if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
+    # An unset selection keeps every pair, an unset veto drops none
+    sattrs12, sattrs13, veto12, veto13 = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs12, sattrs13, veto12, veto13)]
+    if mattrs1 is None: mattrs1 = MeshAttrs(particles[0], sattrs=sattrs12, battrs=battrs12, backend=mode)
+    if mattrs2 is None: mattrs2 = MeshAttrs(particles[1], sattrs=sattrs12, battrs=battrs12, backend=mode)
+    if mattrs3 is None: mattrs3 = MeshAttrs(particles[2], sattrs=sattrs13, battrs=battrs13, backend=mode)
 
-    if mattrs1 is None:
-        mattrs1 = MeshAttrs(particles[0], sattrs=sattrs12, battrs=battrs12, backend=mode)
-    if mattrs2 is None:
-        mattrs2 = MeshAttrs(particles[1], sattrs=sattrs12, battrs=battrs12, backend=mode)
-    if mattrs3 is None:
-        mattrs3 = MeshAttrs(particles[2], sattrs=sattrs13, battrs=battrs13, backend=mode)
-
-    cparticles = [_to_c_particles(p) for p in particles]
-    mattrs = (mattrs1, mattrs2, mattrs3)
-
-    return _dispatch(
-        mode,
-        lambda backend, tuning: _count3(backend, cparticles, mattrs, battrs12, battrs13,
-                                        wattrs=wattrs, sattrs=(sattrs12, sattrs13),
-                                        vetos=(veto12, veto13), ells=ells,
-                                        symmetric=particles[1] is particles[2], tuning=tuning),
-        cuda_tuning, cpu_tuning)
+    cparticles = [_to_c_particles(particle) for particle in particles]
+    return _dispatch(mode, 'count3', (*cparticles, mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
+                     dict(wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13,
+                          ells=[] if ells is None else ells, symmetric=particles[1] is particles[2]),
+                     cuda_tuning, cpu_tuning)
 
 
 # Create a lookup table for set bits per byte
@@ -1978,40 +1688,7 @@ def reformat_bitarrays(*arrays, dtype=np.uint64, copy=True, np=np):
     return toret
 
 
-def pascal_triangle(n_rows):
-    """
-    Compute Pascal triangle.
-    Taken from https://stackoverflow.com/questions/24093387/pascals-triangle-for-python.
-
-    Parameters
-    ----------
-    n_rows : int
-        Number of rows in the Pascal triangle, i.e. maximum number of elements :math:`n`.
-
-    Returns
-    -------
-    triangle : list
-        List of list of binomial coefficients.
-        The binomial coefficient :math:`(k, n)` is ``triangle[n][k]``.
-    """
-    toret = [[1]]  # a container to collect the rows
-    for _ in range(1, n_rows + 1):
-        row = [1]
-        last_row = toret[-1]  # reference the previous row
-        # this is the complicated part, it relies on the fact that zip
-        # stops at the shortest iterable, so for the second row, we have
-        # nothing in this list comprension, but the third row sums 1 and 1
-        # and the fourth row sums in pairs. It's a sliding window.
-        row += [sum(pair) for pair in zip(last_row, last_row[1:])]
-        # finally append the final 1 to the outside
-        row.append(1)
-        toret.append(row)  # add the row to the results.
-    return toret
-
-
-from functools import lru_cache
-
-@lru_cache(maxsize=10, typed=False)
+@functools.lru_cache(maxsize=10, typed=False)
 def joint_occurences(nrealizations=128, max_occurences=None, noffset=1, default_value=0):
     """
     Return expected value of inverse counts, i.e. eq. 21 of arXiv:1912.08803.
@@ -2037,10 +1714,8 @@ def joint_occurences(nrealizations=128, max_occurences=None, noffset=1, default_
     # gk(c1, c2)
     if max_occurences is None: max_occurences = nrealizations
 
-    binomial_coeffs = pascal_triangle(nrealizations)
-
     def prob(c12, c1, c2):
-        return binomial_coeffs[c1 - noffset][c12 - noffset] * binomial_coeffs[nrealizations - c1][c2 - c12] / binomial_coeffs[nrealizations - noffset][c2 - noffset]
+        return math.comb(c1 - noffset, c12 - noffset) * math.comb(nrealizations - c1, c2 - c12) / math.comb(nrealizations - noffset, c2 - noffset)
 
     def fk(c12):
         if c12 == 0:
@@ -2097,12 +1772,8 @@ def count2_analytic(battrs: BinAttrs, mattrs: MeshAttrs=None):
         v = np.pi * edges['rp']**2 * boxsize['xyz'.index(los)]
         dv = np.diff(v, axis=-1)
     else:
-        raise NotImplementedError('No analytic pair counter provided for binning {}'.format(mode))
+        raise NotImplementedError(f'No analytic pair counter provided for binning {mode}')
     return np.squeeze(dv).reshape(shape) / boxsize.prod()
-
-
-
-prod = functools.partial(functools.reduce, operator.mul)
 
 
 def count3_analytic(battrs12: BinAttrs, battrs13: BinAttrs, mattrs: MeshAttrs=None):
@@ -2130,10 +1801,10 @@ def count3_analytic(battrs12: BinAttrs, battrs13: BinAttrs, mattrs: MeshAttrs=No
             v = 4. / 3. * np.pi * edges['s']**3
             dv = np.diff(v, axis=-1)
         else:
-            raise NotImplementedError('No analytic pair counter provided for binning {}'.format(mode))
+            raise NotImplementedError(f'No analytic pair counter provided for binning {mode}')
         dv /= boxsize.prod()
         dvs.append(dv)
-    dv = prod(np.meshgrid(*dvs, indexing='ij', sparse=True))
+    dv = math.prod(np.meshgrid(*dvs, indexing='ij', sparse=True))
     ells = poles_to_ells(battrs12, battrs13, with_prefactor=False)
     if ells:
         factor = np.zeros(len(ells))

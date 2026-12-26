@@ -1,6 +1,6 @@
 # CUDA backend: the cucountlib.cuda extension and, when jax provides its
 # FFI headers, the cucountlib.ffi_cuda module. Mirrors cpu/. The shared
-# code (attrs, cmath, common types, logger) lives at the repository root.
+# code (the headers of include/ and src/logger.cpp) lives at the repository root.
 
 # Overridable with -DCMAKE_CUDA_ARCHITECTURES. The default depends on the
 # toolkit, so it has to be found before enable_language, whose first act is a
@@ -21,8 +21,9 @@ enable_language(CUDA)
 # (cucountlib.cuda and cucountlib.ffi_cuda), as cpu/ does with its kernels.
 # Objects are linked, not shared, so each module still gets its own copy of
 # the module-local state (global_log_level in ../src/logger.cpp).
-# No relocatable device code: each kernel and __constant__ variable is used
-# only in the file that defines it, so there is nothing to device-link.
+# No relocatable device code: no device code refers to a function or
+# __constant__ variable of another file, so there is nothing to device-link
+# (count3close.cu launches count2.cu's reduce_add_kernel from host code).
 add_library(cucount_cuda_kernels OBJECT
     src/common.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp
@@ -37,10 +38,8 @@ set_target_properties(cucount_cuda_kernels PROPERTIES POSITION_INDEPENDENT_CODE 
 
 pybind11_add_module(cucount_cuda src/bind.cu)
 target_link_libraries(cucount_cuda PRIVATE cucount_cuda_kernels)
-set_target_properties(cucount_cuda PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
 set_target_properties(cucount_cuda PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)
 set_target_properties(cucount_cuda PROPERTIES OUTPUT_NAME cuda)
-install(TARGETS cucount_cuda LIBRARY DESTINATION cucountlib PUBLIC_HEADER DESTINATION cucountlib)
 
 # Try to get XLA_DIR and set BUILD_FFI_CUCOUNT accordingly
 execute_process(
@@ -71,8 +70,6 @@ if(BUILD_FFI_CUCOUNT)
     pybind11_add_module(cucount_ffi_cuda src/ffi_bind.cu)
     target_include_directories(cucount_ffi_cuda PUBLIC ${XLA_DIR})
     target_link_libraries(cucount_ffi_cuda PRIVATE cucount_cuda_kernels)
-    set_target_properties(cucount_ffi_cuda PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
     set_target_properties(cucount_ffi_cuda PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)
     set_target_properties(cucount_ffi_cuda PROPERTIES OUTPUT_NAME ffi_cuda)
-    install(TARGETS cucount_ffi_cuda LIBRARY DESTINATION cucountlib PUBLIC_HEADER DESTINATION cucountlib)
 endif()

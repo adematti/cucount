@@ -91,7 +91,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     const Count3Leg::Ranges& veto = leg.veto;
     if (binned_in_theta) scratch.bin_weight.assign(leg.nbins, 0.);
     size_t npairs = 0;
-    for_each_candidate_cell(mattrs, position1, sposition1, [&](size_t icell) {
+    for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), [&](size_t icell) {
         for (size_t irun = mesh.start[icell]; irun < mesh.start[icell + 1]; irun++) {
             const auto& run = mesh.runs[irun];
             if (cull && min_squared_separation(position1, position1, run.lo, run.hi, mattrs.periodic, boxsize) > leg.cull_s2) continue;
@@ -104,7 +104,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     dy = hn::LoadN(d, &mesh.y[j], n) - y1;
                     dz = hn::LoadN(d, &mesh.z[j], n) - z1;
                     if (mattrs.periodic) {
-                        // The nearest image, as the scalar wrap_periodic_float.
+                        // The nearest image.
                         dx = dx - hn::Set(d, boxsize[0]) * hn::Round(dx / hn::Set(d, boxsize[0]));
                         dy = dy - hn::Set(d, boxsize[1]) * hn::Round(dy / hn::Set(d, boxsize[1]));
                         dz = dz - hn::Set(d, boxsize[2]) * hn::Round(dz / hn::Set(d, boxsize[2]));
@@ -186,9 +186,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
 
     // Binned in s, the separations, in place of their squares, and their
     // bins, -1 out of them, as get_sep_bin_index computes them.
-    if (binned_in_theta) {
-        // Binned in the sweep.
-    }
+    if (binned_in_theta) {}  // Binned in the sweep.
     else if (leg.bin == BIN_LIN) {
         const auto edge_min = hn::Set(d, leg.edges[0]), edge_max = hn::Set(d, leg.edges[leg.nbins]);
         const auto step = hn::Set(d, leg.edges[1] - leg.edges[0]);
@@ -544,38 +542,35 @@ void count3_gemm(const Count3Product* problems, size_t nproblems, const double* 
 
 namespace {
 
-using pairmath::build_los_frame;
-using pairmath::get_count3_los;
-
 // The leg (0 for (1, 2), 1 for (1, 3)) as the vectorised fill sweeps it, but
 // for its mesh.
 Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const SelectionAttrs& sattrs, const SelectionAttrs& veto,
-                   const Count3Batch& batch, int leg, size_t nprojs, int ellmax) {
-    Count3Leg fill;
-    if (battrs.ndim == 0) return fill;
-    fill.var = battrs.var[0];
-    if (fill.var != VAR_S && fill.var != VAR_POLE && fill.var != VAR_THETA) return fill;
-    fill.mattrs = mattrs;
-    fill.bin = battrs.bin[0];
-    fill.edges = battrs.array[0];
-    fill.nbins = battrs.shape[0];
+                   const Count3Batch& batch, int ileg, size_t nprojs, int ellmax) {
+    Count3Leg leg;
+    if (battrs.ndim == 0) return leg;
+    leg.var = battrs.var[0];
+    if (leg.var != VAR_S && leg.var != VAR_POLE && leg.var != VAR_THETA) return leg;
+    leg.mattrs = mattrs;
+    leg.bin = battrs.bin[0];
+    leg.edges = battrs.array[0];
+    leg.nbins = battrs.shape[0];
     double cull_s2 = INFINITY;
-    if (fill.var == VAR_THETA) {
-        fill.theta_axis = make_generic_axis(VAR_THETA, fill.bin, fill.edges, fill.nbins);
+    if (leg.var == VAR_THETA) {
+        leg.theta_axis = make_generic_axis(VAR_THETA, leg.bin, leg.edges, leg.nbins);
     }
     else {
         // Most candidates of the cells within reach are out of the bins: those
         // that no rounding can bring into them are left before the square root.
-        const double smin = fill.edges[0], smax = fill.edges[fill.nbins];
-        fill.s2_min = smin * smin * (1. - 1e-12);
-        fill.s2_max = smax * smax * (1. + 1e-12);
-        fill.with_s = true;
+        const double smin = leg.edges[0], smax = leg.edges[leg.nbins];
+        leg.s2_min = smin * smin * (1. - 1e-12);
+        leg.s2_max = smax * smax * (1. + 1e-12);
+        leg.with_s = true;
         cull_s2 = smax * smax;
     }
     // The ranges of the selection and the veto, with is_selected_pair's
     // squares, intersected variable by variable.
     for (const auto* attrs : {&sattrs, &veto}) {
-        Count3Leg::Ranges& ranges = (attrs == &sattrs) ? fill.selection : fill.veto;
+        Count3Leg::Ranges& ranges = (attrs == &sattrs) ? leg.selection : leg.veto;
         ranges.active = (attrs->ndim > 0);
         for (size_t idim = 0; idim < attrs->ndim; idim++) {
             if (attrs->var[idim] == VAR_S) {
@@ -589,27 +584,27 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
                 ranges.cos_max = std::min(ranges.cos_max, static_cast<double>(attrs->smax[idim]));
             }
         }
-        fill.with_s |= ranges.with_s;
-        fill.with_theta |= ranges.with_theta;
+        leg.with_s |= ranges.with_s;
+        leg.with_theta |= ranges.with_theta;
     }
-    fill.with_theta |= (fill.var == VAR_THETA);
-    if (fill.selection.with_s) cull_s2 = std::min(cull_s2, fill.selection.s2_max);
-    fill.cull_s2 = cull_s2 * (1. + 1e-5);
-    fill.norders = (nprojs == 0) ? 1 : batch.norders;
-    fill.ellmax = (nprojs == 0) ? 0 : ellmax;
+    leg.with_theta |= (leg.var == VAR_THETA);
+    if (leg.selection.with_s) cull_s2 = std::min(cull_s2, leg.selection.s2_max);
+    leg.cull_s2 = cull_s2 * (1. + 1e-5);
+    leg.norders = (nprojs == 0) ? 1 : batch.norders;
+    leg.ellmax = (nprojs == 0) ? 0 : ellmax;
     for (int ell = 0; ell < MMAX_SIZE; ell++)
         for (int m = 0; m < MMAX_SIZE; m++)
             for (int part = 0; part < 2; part++) {
-                fill.slot[ell][m][part] = -1;
-                if (m >= fill.norders || ell > fill.ellmax || (part == 1 && m == 0)) continue;
-                const int column = batch.column[leg][ell][m][part];
+                leg.slot[ell][m][part] = -1;
+                if (m >= leg.norders || ell > leg.ellmax || (part == 1 && m == 0)) continue;
+                const int column = batch.column[ileg][ell][m][part];
                 if (column < 0) continue;
-                fill.slot[ell][m][part] = static_cast<int>(fill.slot_column.size());
-                fill.slot_column.push_back(static_cast<size_t>(column));
-                fill.slot_stride.push_back(batch.bin_stride[leg][m]);
+                leg.slot[ell][m][part] = static_cast<int>(leg.slot_column.size());
+                leg.slot_column.push_back(static_cast<size_t>(column));
+                leg.slot_stride.push_back(batch.bin_stride[ileg][m]);
             }
-    fill.pbar_recursion = make_count3_pbar_recursion();
-    return fill;
+    leg.pbar_recursion = make_count3_pbar_recursion();
+    return leg;
 }
 
 }  // namespace
@@ -634,7 +629,7 @@ void count3(const Count3Args& args) {
         make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, battrs23, args.attrs.ells);
     const Count3Batch batch = make_count3_batch(layout, args.attrs.battrs12, args.attrs.battrs13, count3_same_legs(args.attrs));
     const Count3Plan plan = make_count3_plan(batch, layout);
-    const LOS_TYPE los = get_count3_los(args.attrs.battrs12, args.attrs.battrs13);
+    const LOS_TYPE los = pairmath::get_count3_los(args.attrs.battrs12, args.attrs.battrs13);
 
     // The primaries that count: those of nonzero weight (a subset of the
     // randoms is often passed as the rest at zero weight).
@@ -695,7 +690,7 @@ void count3(const Count3Args& args) {
                 std::fill(row3, row3 + ncols3, 0.);
 
                 double local_frame[3][3];
-                build_los_frame(sposition1, los, local_frame);
+                pairmath::build_los_frame(sposition1, los, local_frame);
 
                 if (!batch.same_legs) sweep_leg(leg12, position1, sposition1, local_frame, w1, row2, scratch);
                 sweep_leg(leg13, position1, sposition1, local_frame, 1., row3, scratch);

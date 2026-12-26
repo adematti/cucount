@@ -46,7 +46,7 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
             CUDA_CHECK(cudaSetDevice(device));
             cudaStream_t stream;
             CUDA_CHECK(cudaStreamCreate(&stream));
-            DeviceMemoryBuffer* membuffer = NULL;  // the internal allocator
+            DeviceMemoryBuffer* membuffer = NULL;  // No buffer: every allocation goes to cudaMalloc.
 
             Particles host_particles[MAX_NMESH] = {}, device_particles[MAX_NMESH] = {};
             for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) host_particles[icatalogue] = catalogues[icatalogue];
@@ -55,7 +55,7 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
             slice.positions += start * NDIM;
             if (slice.values != nullptr) slice.values += start * slice.index_value.size;
             for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
-                copy_particles_to_device(host_particles[icatalogue], &device_particles[icatalogue], 2);
+                device_particles[icatalogue] = copy_particles_to_device(host_particles[icatalogue]);
 
             // set_mesh and the counts synchronize internally, so the host
             // clock needs no barrier of its own.

@@ -47,11 +47,7 @@ const char* current_target() { return HWY_DYNAMIC_DISPATCH(KernelTarget)(); }
 
 std::vector<const char*> available_targets() {
     std::vector<const char*> names;
-    const int64_t supported = hwy::SupportedTargets();
-    for (int i = 0; i < 63; ++i) {
-        const int64_t bit = int64_t{1} << i;
-        if (supported & bit) names.push_back(hwy::TargetName(bit));
-    }
+    for (const int64_t target : hwy::SupportedAndGeneratedTargets()) names.push_back(hwy::TargetName(target));
     return names;
 }
 
@@ -59,14 +55,13 @@ std::vector<const char*> available_targets() {
 // check that every ISA agrees; there is no other way to reach a narrower
 // target on a machine that supports a wider one.
 const char* set_target(const char* name) {
-    if (name == nullptr || name[0] == '\0') {
-        hwy::SetSupportedTargetsForTest(0);
-        return current_target();
-    }
-    for (int i = 0; i < 63; ++i) {
-        const int64_t bit = int64_t{1} << i;
-        if (std::strcmp(hwy::TargetName(bit), name) == 0) {
-            hwy::SetSupportedTargetsForTest(bit);
+    // The test mock replaces CPU detection, so it is cleared first, and only a
+    // target both compiled and supported here may be pinned.
+    hwy::SetSupportedTargetsForTest(0);
+    if (name == nullptr || name[0] == '\0') return current_target();
+    for (const int64_t target : hwy::SupportedAndGeneratedTargets()) {
+        if (std::strcmp(hwy::TargetName(target), name) == 0) {
+            hwy::SetSupportedTargetsForTest(target);
             return current_target();
         }
     }

@@ -20,7 +20,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install build and test dependencies
-        run: pip install numpy pytest pybind11 scikit-build-core cmake ninja
+        run: pip install numpy scipy pytest pybind11 scikit-build-core cmake ninja
 
       # No build isolation: the pyproject build requirements include jax (for
       # the CUDA FFI module, disabled here), which this job must not pull in.
@@ -28,4 +28,4 @@ jobs:
         run: pip install . -v --no-build-isolation -C cmake.define.CUCOUNT_BUILD_CUDA=OFF
 
       - name: Run the CPU suite
-        run: pytest tests/test_cpu.py -q
+        run: pytest tests/test_cpu.py tests/test_cpu_triplet.py -q
