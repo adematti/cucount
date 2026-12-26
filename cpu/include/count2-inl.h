@@ -2,7 +2,7 @@
 // shared by the generic count2 sweep (cpu/src/count2.cpp) and the triplet fill
 // (cpu/src/count3.cpp): theta from cos(theta), and the bin of a value, with the
 // lanes near an edge flagged for the scalar code to decide. And the nearest
-// periodic image of the triplet sweeps (cpu/src/count3.cpp, count3close.cpp).
+// periodic image of every vector sweep.
 //
 // Per-target code, included by a translation unit once per SIMD target after
 // hwy/highway.h, hence the toggling include guard of Highway's -inl.h headers.
@@ -40,11 +40,10 @@ HWY_INLINE hn::Vec<D> Theta(D d, hn::Vec<D> costheta) {
     return hn::IfThenElse(hn::IsNaN(costheta), costheta, theta);
 }
 
-// The nearest periodic image of a separation, dx - boxsize Round(dx / boxsize).
-// At exactly half a box, dx keeps its sign, where the scalar
-// wrap_periodic_float of the CUDA kernels flips it to -boxsize / 2.
+// The nearest periodic image of a separation, dx - boxsize Round(dx / boxsize),
+// lane by lane as wrap_periodic_float (include/mesh_math.h) computes it.
 template <class D>
-HWY_INLINE hn::Vec<D> NearestImage(D d, hn::Vec<D> dx, double boxsize) {
+HWY_INLINE hn::Vec<D> NearestImage(D d, hn::Vec<D> dx, hn::TFromD<D> boxsize) {
     const auto box = hn::Set(d, boxsize);
     return hn::Sub(dx, hn::Mul(box, hn::Round(hn::Div(dx, box))));
 }

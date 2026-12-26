@@ -33,13 +33,15 @@ CUCOUNT_HOST_DEVICE inline int mesh_axis_index(int idx, int meshsize, bool perio
 }
 
 
-// The separation along one axis, brought back to the nearest image.
+// The separation along one axis, brought back to the nearest image: within
+// [-boxsize / 2, boxsize / 2], half a box keeping its sign (llrint rounds
+// halves to even), and exact for positions inside the box. NearestImage
+// (cpu/include/count2-inl.h) is its vector form. llrint rather than rint: the
+// scalar CPU code compiles for baseline x86-64, where rint becomes a sequence
+// holding three more vector registers, which slows the loop over the triplets
+// of count3close even on non-periodic meshes.
 CUCOUNT_HOST_DEVICE inline double wrap_periodic_float(double dxyz, double boxsize) {
-    double half = 0.5 * boxsize;
-    double x = dxyz + half;
-    x = fmod(x, boxsize);
-    if (x < 0) x += boxsize;
-    return x - half;
+    return dxyz - boxsize * static_cast<double>(llrint(dxyz / boxsize));
 }
 
 

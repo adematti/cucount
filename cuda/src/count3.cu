@@ -40,6 +40,10 @@ static __device__ __constant__ Count3PbarRecursion device_pbar;
 // Threads of the phase 1 kernel, one block per primary; also the cells of a
 // chunk of the sweep, whose particles the threads share.
 #define COUNT3_HISTOGRAM_THREADS 512
+// Registers for COUNT3_HISTOGRAM_MIN_BLOCKS blocks of the phase 1 kernel per
+// multiprocessor: 64 per thread, so that 32 warps run on each multiprocessor
+// (left free, the compiler takes 115 and runs 16).
+#define COUNT3_HISTOGRAM_MIN_BLOCKS 2
 // Phase 2 computes the products in tiles of COUNT3_GEMM_TILE x COUNT3_GEMM_TILE,
 // COUNT3_GEMM_DEPTH primaries of the batch at a time, with COUNT3_GEMM_THREADS
 // threads of 4 x 4 products each; it splits the batch until there are at least
@@ -286,7 +290,7 @@ __device__ inline void sweep_leg(
 // the primary's weight is that of hist2. The rows are in global memory, not
 // shared memory: on sm_80 an FP64 atomicAdd to shared memory is a
 // compare-and-swap loop, one to global memory a reduction that L2 carries out.
-__global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS) count3_histogram_kernel(
+__global__ void __launch_bounds__(COUNT3_HISTOGRAM_THREADS, COUNT3_HISTOGRAM_MIN_BLOCKS) count3_histogram_kernel(
     const unsigned int *primaries,
     size_t start,
     FLOAT *hist2,

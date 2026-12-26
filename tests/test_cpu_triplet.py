@@ -98,7 +98,7 @@ def separation(positions1, positions2, boxsize=None):
     """The separation vectors positions2 - positions1, nearest image in a periodic box."""
     diff = positions2 - positions1
     if boxsize is not None:
-        diff = (diff + boxsize / 2.) % boxsize - boxsize / 2.
+        diff = diff - boxsize * np.rint(diff / boxsize)
     return diff
 
 

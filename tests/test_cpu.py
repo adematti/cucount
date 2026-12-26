@@ -1239,8 +1239,7 @@ def test_generic_and_vectorized_paths_agree(kind, los, periodic):
 
     This is the sharpest check the two have: same catalogues, same binning,
     same mesh, and the only difference is which path runs. It also covers the
-    periodic wrap, which the two reach by different routes -- the kernel folds
-    with Round, the generic path with the fmod form the CUDA kernel uses.
+    periodic wrap of both.
     """
     n = 400
     pos1, w1, sp1 = _split_catalog(35, n, 1)

@@ -118,7 +118,7 @@ inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
         if (periodic) {
             const Float boxsize_axis = boxsize[axis];
             Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
-            dcenter -= boxsize_axis * std::round(dcenter / boxsize_axis);
+            dcenter -= boxsize_axis * std::rint(dcenter / boxsize_axis);
             const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
             gap = std::abs(dcenter) - half - Float(1e-6) * boxsize_axis;
         } else {

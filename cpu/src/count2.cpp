@@ -152,15 +152,6 @@ struct BinEdges {
     }
 };
 
-// Nearest-image convention. Valid because |dx| < 1.5 * boxsize always holds
-// for points inside the box, which Round then folds to the [-boxsize/2, boxsize/2) branch.
-template <class D>
-static HWY_INLINE hn::VFromD<D> WrapPeriodic(D d, hn::VFromD<D> dx,
-                                             hn::VFromD<D> box,
-                                             hn::VFromD<D> inv_box) {
-    return dx - box * hn::Round(dx * inv_box);
-}
-
 // set_legendre on a vector of mu: P_ell(mu) into legendre[ell * lanes], for the
 // orders set_legendre fills (from ellmin by ellstep with even orders only, else
 // every order up to ellmax).
@@ -309,7 +300,6 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
     const Float boxsize[3] = {static_cast<Float>(mattrs.boxsize[0]),
                          static_cast<Float>(mattrs.boxsize[1]),
                          static_cast<Float>(mattrs.boxsize[2])};
-    const Float inv_boxsize[3] = {Float(1) / boxsize[0], Float(1) / boxsize[1], Float(1) / boxsize[2]};
 
     // Pairs further apart than this are in no bin, or not selected; the margin
     // is for the rounding of the separation in the kernel.
@@ -453,12 +443,9 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 auto dz = z2 - z1;
 
                                 if constexpr (Periodic) {
-                                    dx = WrapPeriodic(d, dx, hn::Set(d, boxsize[0]),
-                                                      hn::Set(d, inv_boxsize[0]));
-                                    dy = WrapPeriodic(d, dy, hn::Set(d, boxsize[1]),
-                                                      hn::Set(d, inv_boxsize[1]));
-                                    dz = WrapPeriodic(d, dz, hn::Set(d, boxsize[2]),
-                                                      hn::Set(d, inv_boxsize[2]));
+                                    dx = NearestImage(d, dx, boxsize[0]);
+                                    dy = NearestImage(d, dy, boxsize[1]);
+                                    dz = NearestImage(d, dz, boxsize[2]);
                                 }
 
                                 const auto s2 = dx * dx + dy * dy + dz * dz;
@@ -865,19 +852,6 @@ using D = hn::ScalableTag<double>;
 using V = hn::Vec<D>;
 using M = hn::Mask<D>;
 
-// The nearest periodic image of a separation, as wrap_periodic_float computes
-// it. Its fmod is exact, and for delta + boxsize / 2 in [-boxsize, 2 boxsize)
-// amounts to subtracting boxsize or nothing; outside, which separations of
-// positions inside the box never reach, a lane is flagged in outside.
-HWY_INLINE V WrapPeriodic(D d, V delta, double boxsize, M& outside) {
-    const V box = hn::Set(d, boxsize), half = hn::Set(d, 0.5 * boxsize);
-    V shifted = delta + half;
-    outside = hn::Or(outside, hn::Or(hn::Ge(shifted, box + box), hn::Lt(shifted, hn::Neg(box))));
-    shifted = hn::IfThenElse(hn::Ge(shifted, box), shifted - box, shifted);
-    shifted = hn::IfThenElse(hn::Lt(shifted, hn::Zero(d)), shifted + box, shifted);
-    return shifted - half;
-}
-
 // Sweeps the candidates of primary i1 a vector at a time, and accumulates
 // them into counts through flush_generic: see the generic path in cpu/include/count2.h.
 void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratch, double* counts) {
@@ -929,14 +903,9 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
                 dy = y2 - y1;
                 dz = z2 - z1;
                 if (mattrs.periodic) {
-                    M outside = hn::MaskFalse(d);
-                    dx = WrapPeriodic(d, dx, mattrs.boxsize[0], outside);
-                    dy = WrapPeriodic(d, dy, mattrs.boxsize[1], outside);
-                    dz = WrapPeriodic(d, dz, mattrs.boxsize[2], outside);
-                    if (!hn::AllFalse(d, hn::And(outside, valid))) {
-                        nambiguous += hn::CompressStore(index, hn::RebindMask(di, valid), di, &scratch.ambiguous[nambiguous]);
-                        continue;
-                    }
+                    dx = NearestImage(d, dx, mattrs.boxsize[0]);
+                    dy = NearestImage(d, dy, mattrs.boxsize[1]);
+                    dz = NearestImage(d, dz, mattrs.boxsize[2]);
                 }
                 s2 = dx * dx + dy * dy + dz * dz;
                 alive = hn::AndNot(hn::Gt(s2, cull_s2), alive);
