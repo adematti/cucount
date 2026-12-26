@@ -805,6 +805,10 @@ void Count2Part(const Count2KernelArgs& args) {
     if constexpr (kNDim == 2) {
         mubins.set(args.muedges, args.nmubins, /*squared=*/false);
         mubins.inv_step = static_cast<Float>(1.0 / (args.muedges[1] - args.muedges[0]));
+        // The last mu bin includes its upper edge, as get_sep_bin_index closes
+        // it: a mu is in the bins below the next value above that edge, and
+        // the index of the edge itself is clamped to the last bin.
+        mubins.hi = std::nextafter(mubins.hi, std::numeric_limits<Float>::infinity());
     }
 
     // Every resolution gives the same counts, so which one ran is invisible

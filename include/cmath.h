@@ -305,14 +305,19 @@ CUCOUNT_HOST_DEVICE inline int search_bin_index(
 }
 
 
+// closed: the last bin includes its upper edge, as the mu axis does, so that
+// a pair along the line of sight (mu = 1 from one end, -1 from the other) is
+// counted from both ends.
 CUCOUNT_HOST_DEVICE inline int get_sep_bin_index(
     double value,
     const double *sep,
     int shape,
     BIN_TYPE bin,
-    bool sep_is_edges)
+    bool sep_is_edges,
+    bool closed = false)
 {
     const int nbins = sep_is_edges ? shape : shape - 1;
+    if (closed && nbins > 0 && value == sep[nbins]) return nbins - 1;
 
     if (bin == BIN_CUSTOM) {
         return search_bin_index(value, sep, nbins);

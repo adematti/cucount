@@ -201,7 +201,7 @@ CUCOUNT_HOST_DEVICE inline void add_weight2(Add &&add, Bessel &&bessel,
         else if (var == VAR_THETA) value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
         else if (var == VAR_PI) value = mu * s;
         else if (var == VAR_RP) value = (s2 <= 0.) ? 0. : sqrt(s2 - s2 * mu2);
-        const int ibin_loc = get_sep_bin_index(value, battrs.array[idim], (int)battrs.shape[idim], battrs.bin[idim], true);
+        const int ibin_loc = get_sep_bin_index(value, battrs.array[idim], (int)battrs.shape[idim], battrs.bin[idim], true, var == VAR_MU);
         if (ibin_loc < 0) return;
         ibin = ibin * (size_t)battrs.shape[idim] + (size_t)ibin_loc;
     }

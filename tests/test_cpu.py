@@ -64,13 +64,15 @@ def catalog(seed, n=800):
     return rng.uniform(0.0, BOX, (n, 3)), rng.uniform(0.5, 1.5, n)
 
 
-def _bin_index(v, edges):
-    """Half-open [lo, hi) for every bin, matching the kernel.
+def _bin_index(v, edges, closed=False):
+    """Half-open [lo, hi) for every bin, matching the kernel; with closed, the
+    last bin includes its upper edge, as the mu axis does.
 
-    np.histogram would fold the rightmost edge into the last bin instead.
+    np.histogram would fold the rightmost edge into the last bin for every axis.
     """
     idx = np.searchsorted(edges, v, side='right') - 1
-    return idx, (v >= edges[0]) & (v < edges[-1])
+    upper = (v <= edges[-1]) if closed else (v < edges[-1])
+    return np.where(v == edges[-1], len(edges) - 2, idx), (v >= edges[0]) & upper
 
 
 def brute(pos1, w1, pos2, w2, sedges, muedges=None, los='z', periodic=False):
@@ -105,7 +107,7 @@ def brute(pos1, w1, pos2, w2, sedges, muedges=None, los='z', periodic=False):
         mu = np.where(den > 0, num / np.where(den > 0, den, 1.0), -2.0)
     mu[s == 0] = 0.0
 
-    mi, mok = _bin_index(mu, muedges)
+    mi, mok = _bin_index(mu, muedges, closed=True)
     nm = len(muedges) - 1
     ok = sok & mok
     return np.bincount(si[ok] * nm + mi[ok], weights=w[ok],
@@ -170,6 +172,32 @@ def test_self_pairs_bin_at_mu_zero(los):
     imu0 = np.searchsorted(MU, 0.0, side='right') - 1
     assert got[0, imu0] >= (w * w).sum() * (1 - 1e-12)
     # compare mode raises if the CUDA backend disagrees on the convention
+    if CUDA:
+        count2(p, p, battrs=battrs, mattrs=mattrs, backend='compare')
+
+
+@pytest.mark.parametrize('mubin', ['lin', 'custom'])
+def test_pairs_along_the_line_of_sight(mubin):
+    """On a lattice, pairs along the line of sight have mu = 1 from one end and
+    -1 from the other: the last mu bin includes mu = 1, so that an auto count is
+    symmetric in mu, on both backends."""
+    # A 10^3 lattice of spacing 100 in the box; no lattice separation or mu
+    # falls on an edge other than mu = -1 and 1.
+    grid = np.arange(10) * BOX / 10
+    pos = np.stack(np.meshgrid(grid, grid, grid, indexing='ij'), axis=-1).reshape(-1, 3)
+    w = np.ones(len(pos))
+    p = Particles(pos, w)
+    sedges = np.linspace(60., 260., 5)
+    muedges = np.linspace(-1., 1., 6) if mubin == 'lin' else np.array([-1., -0.6, 0.1, 0.5, 1.])
+    battrs = BinAttrs(s=sedges, mu=(muedges, 'z'))
+    mattrs = MeshAttrs(p, p, boxsize=BOX, battrs=battrs, periodic=True)
+    got = count2(p, p, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
+    want = brute(pos, w, pos, w, sedges, muedges, 'z', periodic=True)
+    assert np.allclose(got, want, rtol=1e-12, atol=0)
+    if mubin == 'lin':
+        assert np.array_equal(got, got[:, ::-1])
+    # Each point has one neighbour at s = 100 along +z (mu = 1), one along -z (mu = -1).
+    assert got[0, -1] == got[0, 0] == len(pos)
     if CUDA:
         count2(p, p, battrs=battrs, mattrs=mattrs, backend='compare')
 
@@ -543,7 +571,7 @@ def _brute_multi(pos1, pos2, wmats, sedges, muedges=None, los='z'):
         with np.errstate(invalid='ignore', divide='ignore'):
             mu = np.where(den > 0, num / np.where(den > 0, den, 1.0), -2.0)
         mu[s == 0] = 0.0
-        mi, mok = _bin_index(mu, muedges)
+        mi, mok = _bin_index(mu, muedges, closed=True)
         nm = len(muedges) - 1
         ok = ok & mok
         shape, idx = (nb, nm), si * nm + mi
@@ -1020,7 +1048,7 @@ def binned_reference(pos1, w1, pos2, w2, axes, los='z'):
     flat = np.zeros(s.shape, dtype=np.int64)
     ok = np.ones(s.shape, dtype=bool)
     for (name, edges), nbins in zip(axes, shape):
-        idx, good = _bin_index(var_values(name, s, mu, ct), edges)
+        idx, good = _bin_index(var_values(name, s, mu, ct), edges, closed=(name == 'mu'))
         flat = flat * nbins + np.where(good, idx, 0)
         ok &= good
     return np.bincount(flat[ok], weights=w[ok],

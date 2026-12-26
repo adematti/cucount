@@ -666,6 +666,8 @@ class BinAttrs(cucount_attrs.BinAttrs):
     - rp = (edge array or (min, max, step), line-of-sight (midpoint, firstpoint, endpoint, x, y, z))
     - pi = (edge array or (min, max, step), line-of-sight (midpoint, firstpoint, endpoint, x, y, z))
     - theta = edge array or (min, max, step)  # in degrees
+    Each bin is [lo, hi), except the last mu bin, which includes its upper edge: a pair along the line
+    of sight (mu = 1 from one end, -1 from the other) is counted from both ends.
     """
     def edges(self, name=None):
         def edge(array, name):
