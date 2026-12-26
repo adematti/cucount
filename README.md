@@ -16,6 +16,10 @@ pip install git+https://github.com/adematti/cucount.git
 
 The JAX API (through FFI) will be built automatically if the `jax.ffi` library is found during installation.
 
+[examples/](examples/) holds runnable scripts, on toy catalogues with known correlation functions:
+two- and three-point correlation functions in a box and in a survey, jackknife errors, angular
+clustering and shear, PIP and angular weights, and the JAX API.
+
 ---
 
 ## 🧮 NumPy API

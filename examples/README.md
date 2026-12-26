@@ -1,0 +1,27 @@
+# Examples
+
+Each script runs on its own, on toy catalogues it generates (`mocks.py`), and compares what
+cucount measures with the analytic value where there is one. They run on the CUDA backend if a
+GPU is visible, else on the CPU backend; `--backend cpu` or `--backend cuda` picks one, and
+`--plot <file>` saves a figure. Run them from the repository root or from this directory:
+
+```bash
+python examples/box_correlation.py --plot box_correlation.png
+```
+
+| Script | Shows |
+|---|---|
+| [box_correlation.py](box_correlation.py) | 2PCF of a periodic box: (s, mu), (s, pole) and (rp, pi) binnings, analytic random counts, multipoles and w_p, against the analytic value |
+| [survey_correlation.py](survey_correlation.py) | 2PCF of a survey with randoms: Landy-Szalay multipoles with the midpoint line of sight, and jackknife errors from `splits` and `SplitAttrs` |
+| [angular_shear.py](angular_shear.py) | Angular clustering w(theta), galaxy-shear (spin 0 x 2) and shear-shear (spin 2 x 2) correlations, with the sign convention of the ellipticities, and an optional comparison with TreeCorr |
+| [pip_weights.py](pip_weights.py) | Bitwise (PIP) weights and angular upweights correcting a toy fibre assignment |
+| [three_point.py](three_point.py) | 3PCF multipoles of a periodic box with `count3`, Landy-Szalay with randoms, against the analytic value; `count3close` binning the third side |
+| [jax_counts.py](jax_counts.py) | The JAX API: jitted counts on one device, and sharded over several |
+
+All but `jax_counts.py` use [lsstypes](https://github.com/cosmodesi/lsstypes) to form the
+estimators, through `cucount.types`; `--plot` needs matplotlib, `angular_shear.py --treecorr`
+needs TreeCorr.
+
+The toy catalogues are Thomas processes: parents uniform in a box, each with a Poisson number of
+children offset by a Gaussian; only the children are kept. Their two- and three-point correlation
+functions are analytic, see `mocks.py`.
