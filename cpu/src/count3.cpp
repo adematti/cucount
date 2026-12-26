@@ -127,7 +127,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     keep = hn::AndNot(vetoed, keep);
                 }
                 if (hn::AllFalse(d, keep)) continue;
-                const auto weight = hn::LoadN(d, &mesh.w[j], n) * weight1_vector;
+                const auto weight = hn::LoadN(d, &mesh.weight[j], n) * weight1_vector;
                 if (binned_in_theta) {
                     auto alive = keep, sure = keep;
                     auto flat = hn::Zero(d);
@@ -618,9 +618,9 @@ void count3(const Count3Args& args) {
     const bool same_mesh23 = args.attrs.symmetric && same_mesh_attrs(args.attrs.mattrs2, args.attrs.mattrs3);
     Mesh mesh1{}, mesh2{}, mesh3{};
     const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
-    mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
-    mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
-    if (!same_mesh23) mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
+    mesh1 = set_mesh(args.particles1, args.attrs.mattrs1, args.nthreads);
+    mesh2 = set_mesh(args.particles2, args.attrs.mattrs2, args.nthreads);
+    if (!same_mesh23) mesh3 = set_mesh(args.particles3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 
@@ -636,10 +636,10 @@ void count3(const Count3Args& args) {
     std::vector<size_t> primaries;
     std::vector<double> weights1;
     for (size_t i1 = 0; i1 < mesh1.total_nparticles; i1++) {
-        const double w1 = pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value);
-        if (w1 == 0.) continue;
+        const double weight1 = pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value);
+        if (weight1 == 0.) continue;
         primaries.push_back(i1);
-        weights1.push_back(w1);
+        weights1.push_back(weight1);
     }
 
     if (batch.norders > 0 && !primaries.empty()) {
@@ -681,7 +681,7 @@ void count3(const Count3Args& args) {
                 Count3Scratch& scratch = scratches[0];
 #endif
                 const size_t i1 = primaries[start + static_cast<size_t>(irow)];
-                const double w1 = weights1[start + static_cast<size_t>(irow)];
+                const double weight1 = weights1[start + static_cast<size_t>(irow)];
                 const double* position1 = mesh_position(mesh1, i1);
                 const double* sposition1 = mesh_sposition(mesh1, i1);
                 double* row2 = hist2.data() + static_cast<size_t>(irow) * ncols2;
@@ -692,10 +692,10 @@ void count3(const Count3Args& args) {
                 double local_frame[3][3];
                 pairmath::build_los_frame(sposition1, los, local_frame);
 
-                if (!batch.same_legs) sweep_leg(leg12, position1, sposition1, local_frame, w1, row2, scratch);
+                if (!batch.same_legs) sweep_leg(leg12, position1, sposition1, local_frame, weight1, row2, scratch);
                 sweep_leg(leg13, position1, sposition1, local_frame, 1., row3, scratch);
                 if (batch.same_legs)
-                    for (size_t icol = 0; icol < ncols3; icol++) row2[icol] = w1 * row3[icol];
+                    for (size_t icol = 0; icol < ncols3; icol++) row2[icol] = weight1 * row3[icol];
             }
 
             count3_gemm(plan.products.data(), plan.products.size(), hist2.data(), ncols2, hist3.data(), ncols3,

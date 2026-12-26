@@ -46,7 +46,7 @@ using meshmath::is_selected_pair;
 // the Highway kernels.
 template <class Float>
 struct VectorMesh {
-    std::vector<Float> x, y, z, w;
+    std::vector<Float> x, y, z, weight;
     // Unit-sphere positions, filled when a pair needs them (spin projection,
     // angular weight, theta selection or binning, first- or end-point line of
     // sight); and this catalogue's two spin components, filled only where
@@ -56,10 +56,10 @@ struct VectorMesh {
     // Filled only for PIP weighting: nbitwise 64-bit realization masks per
     // particle, interleaved, kept as doubles (the wire format's bit patterns)
     // whatever the working precision; and the optional negative-weight column.
-    std::vector<double> bw;
-    std::vector<Float> nw;
+    std::vector<double> bitwise_weight;
+    std::vector<Float> negative_weight;
     // Particles of one cell that share a jackknife split (all those of the cell
-    // without splits), contiguous in x/y/z/w, with the box that bounds them.
+    // without splits), contiguous in x/y/z/weight, with the box that bounds them.
     struct Run {
         size_t begin, end;
         size_t split;
@@ -81,11 +81,11 @@ inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
     for (int axis = 0; axis < 3; ++axis) {
         Float gap;
         if (periodic) {
-            const Float L = boxsize[axis];
+            const Float boxsize_axis = boxsize[axis];
             Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
-            dcenter -= L * std::round(dcenter / L);
+            dcenter -= boxsize_axis * std::round(dcenter / boxsize_axis);
             const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
-            gap = std::abs(dcenter) - half - Float(1e-6) * L;
+            gap = std::abs(dcenter) - half - Float(1e-6) * boxsize_axis;
         } else {
             gap = std::max(lo2[axis] - hi1[axis], lo1[axis] - hi2[axis]);
         }

@@ -228,10 +228,10 @@ struct BinAttrs_py {
     std::vector<size_t> shape() const {
         std::vector<size_t> sizes;
         for (size_t i = 0; i < var.size(); i++) {
-            size_t s = array[i].shape(0) - 1;
-            if (var[i] == VAR_K) s += 1;  // k-values, not edges
-            if (var[i] == VAR_POLE) s += 1;  // poles, not edges
-            sizes.push_back(s);
+            size_t nbins = array[i].shape(0) - 1;
+            if (var[i] == VAR_K) nbins += 1;  // k-values, not edges
+            if (var[i] == VAR_POLE) nbins += 1;  // poles, not edges
+            sizes.push_back(nbins);
         }
         return sizes;
     }
@@ -252,7 +252,7 @@ struct BinAttrs_py {
     std::vector<std::string> varnames() const {
         std::vector<std::string> out;
         out.reserve(var.size());
-        for (auto v : var) out.push_back(var_type_to_string(v));
+        for (auto var_type : var) out.push_back(var_type_to_string(var_type));
         return out;
     }
 
@@ -260,7 +260,7 @@ struct BinAttrs_py {
     std::vector<std::string> losnames() const {
         std::vector<std::string> out;
         out.reserve(los.size());
-        for (auto v : los) out.push_back(los_type_to_string(v));
+        for (auto los_type : los) out.push_back(los_type_to_string(los_type));
         return out;
     }
 
@@ -330,7 +330,7 @@ struct SelectionAttrs_py {
     std::vector<std::string> varnames() const {
         std::vector<std::string> out;
         out.reserve(var.size());
-        for (auto v : var) out.push_back(var_type_to_string(v));
+        for (auto var_type : var) out.push_back(var_type_to_string(var_type));
         return out;
     }
 
@@ -385,8 +385,8 @@ struct WeightAttrs_py {
                 if (!py::isinstance<py::iterable>(item.second)) {
                     throw std::invalid_argument("Invalid type for 'spin' (expected iterable)");
                 }
-                for (auto v : py::cast<py::iterable>(item.second)) {
-                    spin.push_back(py::cast<size_t>(v));
+                for (auto order : py::cast<py::iterable>(item.second)) {
+                    spin.push_back(py::cast<size_t>(order));
                 }
             }
 
@@ -395,11 +395,11 @@ struct WeightAttrs_py {
                     throw std::invalid_argument("Invalid type for 'angular' (expected dict)");
                 }
 
-                py::dict d = py::cast<py::dict>(item.second);
+                py::dict angular = py::cast<py::dict>(item.second);
 
-                const bool has_sep = d.contains("sep");
-                const bool has_edges = d.contains("edges");
-                const bool has_weight = d.contains("weight");
+                const bool has_sep = angular.contains("sep");
+                const bool has_edges = angular.contains("edges");
+                const bool has_weight = angular.contains("weight");
 
                 if (!has_weight) {
                     throw std::invalid_argument("'angular' dict must contain key 'weight'");
@@ -409,20 +409,20 @@ struct WeightAttrs_py {
                         "'angular' dict must contain exactly one of 'sep' or 'edges'");
                 }
 
-                angular_weight = py::array_t<FLOAT>(d["weight"].attr("copy")());
+                angular_weight = py::array_t<FLOAT>(angular["weight"].attr("copy")());
 
                 if (!angular_weight.size()) {
                     throw std::invalid_argument(
                         "'angular.weight' must be provided and non-empty");
                 }
 
-                py::buffer_info winfo = angular_weight.request();
-                if (winfo.ndim < 1 || winfo.ndim > (int) MAX_NBIN) {
+                py::buffer_info weight_info = angular_weight.request();
+                if (weight_info.ndim < 1 || weight_info.ndim > (int) MAX_NBIN) {
                     throw std::invalid_argument(
                         "'angular.weight' must have ndim between 1 and MAX_NBIN");
                 }
 
-                py::object sep_obj = has_sep ? d["sep"] : d["edges"];
+                py::object sep_obj = has_sep ? angular["sep"] : angular["edges"];
                 const bool sep_is_edges = has_edges;
 
                 if (!py::isinstance<py::iterable>(sep_obj)) {
@@ -433,31 +433,31 @@ struct WeightAttrs_py {
                 }
 
                 for (auto obj : py::cast<py::iterable>(sep_obj)) {
-                    auto arr = py::array_t<FLOAT>(
+                    auto sep = py::array_t<FLOAT>(
                         py::cast<py::object>(obj).attr("copy")()
                     );
 
-                    if (arr.ndim() != 1) {
+                    if (sep.ndim() != 1) {
                         throw std::invalid_argument(
                             has_sep
                                 ? "Each entry of 'angular.sep' must be a 1D array"
                                 : "Each entry of 'angular.edges' must be a 1D array");
                     }
 
-                    angular_sep.push_back(std::move(arr));
+                    angular_sep.push_back(std::move(sep));
                     angular_sep_is_edges.push_back(sep_is_edges);
                 }
 
-                if ((ssize_t) angular_sep.size() != winfo.ndim) {
+                if ((ssize_t) angular_sep.size() != weight_info.ndim) {
                     throw std::invalid_argument(
                         has_sep
                             ? "'angular.sep' must contain one 1D array per weight dimension"
                             : "'angular.edges' must contain one 1D array per weight dimension");
                 }
 
-                for (ssize_t i = 0; i < winfo.ndim; i++) {
+                for (ssize_t i = 0; i < weight_info.ndim; i++) {
                     const ssize_t expected =
-                        sep_is_edges ? winfo.shape[i] + 1 : winfo.shape[i];
+                        sep_is_edges ? weight_info.shape[i] + 1 : weight_info.shape[i];
 
                     if ((ssize_t) angular_sep[i].size() != expected) {
                         throw std::invalid_argument(
@@ -476,33 +476,33 @@ struct WeightAttrs_py {
                         "'p_correction_nbits'");
                 }
 
-                py::dict d = py::cast<py::dict>(item.second);
+                py::dict bitwise = py::cast<py::dict>(item.second);
 
-                if (d.contains("default_value")) {
-                    bitwise_default_value = py::cast<FLOAT>(d["default_value"]);
+                if (bitwise.contains("default_value")) {
+                    bitwise_default_value = py::cast<FLOAT>(bitwise["default_value"]);
                 }
-                if (d.contains("nrealizations")) {
-                    bitwise_nrealizations = py::cast<FLOAT>(d["nrealizations"]);
+                if (bitwise.contains("nrealizations")) {
+                    bitwise_nrealizations = py::cast<FLOAT>(bitwise["nrealizations"]);
                 }
-                if (d.contains("noffset")) {
-                    bitwise_noffset = py::cast<int>(d["noffset"]);
+                if (bitwise.contains("noffset")) {
+                    bitwise_noffset = py::cast<int>(bitwise["noffset"]);
                 }
-                if (d.contains("p_correction_nbits")) {
-                    auto pcorr = py::cast<py::array_t<FLOAT>>(
-                        d["p_correction_nbits"]
+                if (bitwise.contains("p_correction_nbits")) {
+                    auto p_correction = py::cast<py::array_t<FLOAT>>(
+                        bitwise["p_correction_nbits"]
                     );
 
-                    if (pcorr.ndim() != 2) {
+                    if (p_correction.ndim() != 2) {
                         throw std::invalid_argument(
                             "'p_correction_nbits' must be a 2D array");
                     }
-                    if (pcorr.shape(0) != pcorr.shape(1)) {
+                    if (p_correction.shape(0) != p_correction.shape(1)) {
                         throw std::invalid_argument(
                             "'p_correction_nbits' must be a square array");
                     }
 
                     bitwise_p_correction_nbits =
-                        py::array_t<FLOAT>(pcorr.attr("copy")());
+                        py::array_t<FLOAT>(p_correction.attr("copy")());
                 }
             }
 
@@ -523,16 +523,16 @@ struct WeightAttrs_py {
 
         // Angular weights. An axis is linear or logarithmic only if all its edges (or points) are.
         if (angular_weight.size()) {
-            py::buffer_info winfo = angular_weight.request();
+            py::buffer_info weight_info = angular_weight.request();
 
-            wattrs.angular.ndim = static_cast<size_t>(winfo.ndim);
+            wattrs.angular.ndim = static_cast<size_t>(weight_info.ndim);
             wattrs.angular.size = static_cast<size_t>(angular_weight.size());
             wattrs.angular.weight = angular_weight.mutable_data();
 
-            for (ssize_t i = 0; i < winfo.ndim; i++) {
+            for (ssize_t i = 0; i < weight_info.ndim; i++) {
                 wattrs.angular.sep[i] = angular_sep[i].mutable_data();
                 wattrs.angular.sep_is_edges[i] = angular_sep_is_edges[i];
-                wattrs.angular.shape[i] = static_cast<size_t>(winfo.shape[i]);
+                wattrs.angular.shape[i] = static_cast<size_t>(weight_info.shape[i]);
 
                 const FLOAT *sep = wattrs.angular.sep[i];
                 const size_t shape = wattrs.angular.shape[i];

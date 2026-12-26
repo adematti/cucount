@@ -31,8 +31,8 @@ ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positio
     (void)buffer;  // device scratch on the CUDA side; unused here
     return run_request<Count2Request>(request_bytes, [&](const Count2Request& request) {
         Count2Args args;
-        args.p1 = ffi_particles(positions1, values1, request.index_value[0]);
-        args.p2 = ffi_particles(positions2, values2, request.index_value[1]);
+        args.particles1 = ffi_particles(positions1, values1, request.index_value[0]);
+        args.particles2 = ffi_particles(positions2, values2, request.index_value[1]);
         args.attrs = request.attrs;
         args.nthreads = request.nthreads;
         args.out = counts->typed_data();
@@ -58,9 +58,9 @@ ffi::Error count3_handler(F64Buffer positions1, F64Buffer values1, F64Buffer pos
     (void)buffer;
     return run_request<Count3Request>(request_bytes, [&](const Count3Request& request) {
         Count3Args args;
-        args.p1 = ffi_particles(positions1, values1, request.index_value[0]);
-        args.p2 = ffi_particles(positions2, values2, request.index_value[1]);
-        args.p3 = ffi_particles(positions3, values3, request.index_value[2]);
+        args.particles1 = ffi_particles(positions1, values1, request.index_value[0]);
+        args.particles2 = ffi_particles(positions2, values2, request.index_value[1]);
+        args.particles3 = ffi_particles(positions3, values3, request.index_value[2]);
         args.attrs = request.attrs;
         args.nthreads = request.nthreads;
         args.close_pair = request.close_pair;

@@ -36,9 +36,9 @@ namespace cpu {
 // count3 is count3close without a (2, 3) axis: it simply leaves the (2, 3)
 // members of Count3Attrs default.
 struct Count3Args {
-    Particles p1;
-    Particles p2;
-    Particles p3;
+    Particles particles1;
+    Particles particles2;
+    Particles particles3;
 
     Count3Attrs attrs;
 

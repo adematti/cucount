@@ -56,8 +56,8 @@ enum class ScatterKind { Scalar, BinMajor };
 // it with. Plain descriptors holding borrowed pointers into
 // buffers the caller keeps alive for the duration of the call.
 struct Count2Args {
-    Particles p1;
-    Particles p2;
+    Particles particles1;
+    Particles particles2;
     Count2Attrs attrs;
 
     int nthreads = 1;
@@ -135,12 +135,12 @@ struct BinSpec {
 // Everything the entry point needs, in double regardless of the working
 // precision; conversion happens once the Float type has been chosen.
 struct Count2KernelArgs {
-    const double* pos1 = nullptr;  // interleaved xyz, n1 * 3
-    const double* w1 = nullptr;
-    size_t n1 = 0;
-    const double* pos2 = nullptr;
-    const double* w2 = nullptr;
-    size_t n2 = 0;
+    const double* positions1 = nullptr;  // interleaved xyz, nparticles1 * 3
+    const double* weights1 = nullptr;
+    size_t nparticles1 = 0;
+    const double* positions2 = nullptr;
+    const double* weights2 = nullptr;
+    size_t nparticles2 = 0;
 
     const double* sedges = nullptr;
     size_t nsbins = 0;
@@ -160,8 +160,8 @@ struct Count2KernelArgs {
     // particle stored as doubles, interleaved; applied only when both sides
     // carry them, like the CUDA kernel. The correction table, when present,
     // is (p_nbits x p_nbits) doubles indexed by the per-particle popcounts.
-    const double* bw1 = nullptr;
-    const double* bw2 = nullptr;
+    const double* bitwise_weights1 = nullptr;
+    const double* bitwise_weights2 = nullptr;
     size_t nbitwise = 0;
     double bitwise_default = 0.;
     double bitwise_nrealizations = 0.;
@@ -170,17 +170,17 @@ struct Count2KernelArgs {
     const double* bitwise_p_correction = nullptr;
 
     // Optional negative weights (one column per side; subtracted as
-    // nw1 * nw2 when both sides carry one, after the bitwise factor).
-    const double* nw1 = nullptr;
-    const double* nw2 = nullptr;
+    // negative_weights1 * negative_weights2 when both sides carry one, after the bitwise factor).
+    const double* negative_weights1 = nullptr;
+    const double* negative_weights2 = nullptr;
 
     // Optional pair selections (VAR_S / VAR_THETA), INCLUSIVE on both ends
     // like is_selected_pair. A selection routes the request through the
     // scalar tail, so the plain vector path stays untouched.
-    bool sel_s = false;
-    double sel_s_min = 0., sel_s_max = 0.;
-    bool sel_theta = false;
-    double sel_ct_min = 0., sel_ct_max = 0.;
+    bool select_s = false;
+    double select_s_min = 0., select_s_max = 0.;
+    bool select_theta = false;
+    double costheta_min = 0., costheta_max = 0.;
 
     // Optional multipole axis (VAR_POLE). It is the FASTEST bin axis: for
     // each pair the kernel adds (2 ell + 1) P_ell(mu) into nells consecutive
@@ -219,7 +219,7 @@ struct Count2KernelArgs {
     // is honoured.
     MeshAttrs mattrs = {};
 
-    Config cfg;
+    Config config;
     int nthreads = 1;
 
     // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators
@@ -299,9 +299,9 @@ struct GenericPlan {
     bool tail_s = false, tail_mu = false, tail_mu2 = false;
     // Pairs weighted by the product of the individual weights alone, and
     // accumulated plainly: the sweep computes the weight, and the tail is a
-    // single add. w holds the second catalogue's individual weights, if any.
+    // single add. weight2 holds the second catalogue's individual weights, if any.
     bool plain_weights = false;
-    std::vector<double> w;
+    std::vector<double> weight2;
     // The k of a (k, pole) tail.
     std::vector<double> k;
 
@@ -311,15 +311,15 @@ struct GenericPlan {
     std::vector<double> x, y, z, sx, sy, sz;
 
     // The selections of is_selected_pair, intersected: cos(theta) in
-    // [ct_min, ct_max], s^2 in [s2_min, s2_max], each with its guard.
+    // [costheta_min, costheta_max], s^2 in [s2_min, s2_max], each with its guard.
     bool select_theta = false, select_s = false;
-    double ct_min = 0., ct_max = 0., ct_guard = 0.;
+    double costheta_min = 0., costheta_max = 0., costheta_guard = 0.;
     double s2_min = 0., s2_max = 0., s2_guard = 0.;
 
     // Bounds no binned pair crosses, with a margin: candidates beyond them
     // are dropped before s, mu or theta are computed.
     double cull_s2 = 0.;                   // on s^2
-    double cull_ct_min = 0., cull_ct_max = 0.;  // on cos(theta)
+    double cull_costheta_min = 0., cull_costheta_max = 0.;  // on cos(theta)
 };
 
 // The candidates of one primary as the sweep sorts them: those it binned,
@@ -338,10 +338,10 @@ struct GenericScratch {
 GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
                               const Count2PoleLayout& layout);
 
-// Accumulates the candidates of primary ii in scratch into counts: the first
+// Accumulates the candidates of primary i1 in scratch into counts: the first
 // nbinned with the bins the sweep found, the first nambiguous through the
 // scalar add_weight2.
-void flush_generic(const GenericPlan& plan, size_t ii, GenericScratch& scratch, size_t nbinned,
+void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, size_t nbinned,
                    size_t nambiguous, double* counts);
 
 // The counts of any request count2 accepts, one primary's candidates at a time

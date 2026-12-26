@@ -24,14 +24,14 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
                      const std::string& scatter, const bool symmetric,
                      const bool return_timings) {
     Count2Args args;
-    args.p1 = particles1.data();
-    args.p2 = particles2.data();
+    args.particles1 = particles1.data();
+    args.particles2 = particles2.data();
     args.attrs = Count2Attrs{mattrs.data(), battrs.data(), wattrs.data(), sattrs.data(), spattrs.data()};
     args.nthreads = nthreads;
-    validate_count2(args.attrs, args.p1.index_value, args.p2.index_value);
+    validate_count2(args.attrs, args.particles1.index_value, args.particles2.index_value);
     if (scatter != "scalar" && scatter != "binmajor") throw std::invalid_argument("scatter must be one of: scalar, binmajor");
     const Count2Tuning tuning{symmetric, float32, (scatter == "binmajor") ? ScatterKind::BinMajor : ScatterKind::Scalar};
-    const Count2Layout layout = get_count2_layout(args.p1.index_value, args.p2.index_value,
+    const Count2Layout layout = get_count2_layout(args.particles1.index_value, args.particles2.index_value,
                                                   args.attrs.battrs, args.attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         args.out = output.counts;
@@ -44,9 +44,9 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
 struct CpuBackend {
     static Count3Args args(const Count3Call& call, const CountOutput& output) {
         Count3Args args;
-        args.p1 = call.particles[0];
-        args.p2 = call.particles[1];
-        args.p3 = call.particles[2];
+        args.particles1 = call.particles[0];
+        args.particles2 = call.particles[1];
+        args.particles3 = call.particles[2];
         args.attrs = call.attrs;
         args.nthreads = call.nthreads;
         args.close_pair = call.close_pair;

@@ -562,9 +562,9 @@ void count3close(const Count3Args& args) {
 
     Mesh mesh1{}, mesh2{}, mesh3{};
     const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
-    mesh1 = set_mesh(args.p1, args.attrs.mattrs1, args.nthreads);
-    mesh2 = set_mesh(args.p2, args.attrs.mattrs2, args.nthreads);
-    mesh3 = set_mesh(args.p3, args.attrs.mattrs3, args.nthreads);
+    mesh1 = set_mesh(args.particles1, args.attrs.mattrs1, args.nthreads);
+    mesh2 = set_mesh(args.particles2, args.attrs.mattrs2, args.nthreads);
+    mesh3 = set_mesh(args.particles3, args.attrs.mattrs3, args.nthreads);
 
     const auto t1 = Clock::now();
 

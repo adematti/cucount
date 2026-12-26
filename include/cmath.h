@@ -651,16 +651,16 @@ CUCOUNT_HOST_DEVICE inline void build_local_frame(const Float *ez_in,
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) local_frame[0][icoord] = ez_in[icoord];
 
-    Float proj = (Float)0.;
+    Float projection = (Float)0.;
     CUCOUNT_UNROLL
-    for (int icoord = 0; icoord < 3; icoord++) proj += ref[icoord] * local_frame[0][icoord];
+    for (int icoord = 0; icoord < 3; icoord++) projection += ref[icoord] * local_frame[0][icoord];
 
-    Float tmp[3];
+    Float orthogonal[3];
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++)
-        tmp[icoord] = ref[icoord] - proj * local_frame[0][icoord];
+        orthogonal[icoord] = ref[icoord] - projection * local_frame[0][icoord];
 
-    normalize3(local_frame[1], tmp);
+    normalize3(local_frame[1], orthogonal);
     cross3(local_frame[2], local_frame[0], local_frame[1]);
 }
 

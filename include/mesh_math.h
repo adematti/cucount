@@ -137,29 +137,29 @@ CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, cons
     double th_lo = acos(-1.0 + 2.0 * ((double)(icth + 1.0)) / mattrs.meshsize[0]);
     double phi_hi = 2 * M_PI * ((double)(iphi + 1.0) / mattrs.meshsize[1]);
     double phi_lo = 2 * M_PI * ((double)(iphi + 0.0) / mattrs.meshsize[1]);
-    double smax = acos(mattrs.smax);
+    double theta_max = acos(mattrs.smax);
 
     double cth_max, cth_min;
 
-    if (th_hi > M_PI - smax) {
+    if (th_hi > M_PI - theta_max) {
         cth_min = -1;
-        // The window may also wrap the north pole: cos(th_lo - smax) is even in
+        // The window may also wrap the north pole: cos(th_lo - theta_max) is even in
         // its argument and would describe a spurious southern cap instead.
-        cth_max = (th_lo < smax) ? 1. : cos(th_lo - smax);
+        cth_max = (th_lo < theta_max) ? 1. : cos(th_lo - theta_max);
         bounds[2] = 0;
         bounds[3] = (int)mattrs.meshsize[1] - 1;
     }
-    else if (th_lo < smax) {
-        cth_min = (th_hi + smax > M_PI) ? -1. : cos(th_hi + smax);
+    else if (th_lo < theta_max) {
+        cth_min = (th_hi + theta_max > M_PI) ? -1. : cos(th_hi + theta_max);
         cth_max = 1;
         bounds[2] = 0;
         bounds[3] = (int)mattrs.meshsize[1] - 1;
     }
     else {
         double dphi;
-        double calpha = cos(smax);
-        cth_min = cos(th_hi + smax);
-        cth_max = cos(th_lo - smax);
+        double calpha = cos(theta_max);
+        cth_min = cos(th_hi + theta_max);
+        cth_max = cos(th_lo - theta_max);
 
         if (theta < 0.5 * M_PI) {
             double cth_lo = cos(th_lo);
