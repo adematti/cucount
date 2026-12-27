@@ -28,7 +28,8 @@ try:
     from cucountlib import ffi_cpu as ffi_cpulib
 except ImportError:
     ffi_cpulib = None
-from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _stack_values, count2_analytic, setup_logging
+# _make_list_weights is not used here: jaxpower imports it from cucount.jax (particle2.convert_particles, particle3).
+from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values, count2_analytic, setup_logging
 from cucount import numpy
 
 
