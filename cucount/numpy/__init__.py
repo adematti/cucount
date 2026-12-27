@@ -15,17 +15,11 @@ from cucountlib import attrs as cucount_attrs
 logger = logging.getLogger('cucount')
 
 
-BACKENDS = ('cuda', 'cpu', 'compare')
+BACKENDS = ('cuda', 'cpu')
 """Backends selected with the backend= keyword or the CUCOUNT_BACKEND variable.
 
-'cuda' runs the CUDA backend, 'cpu' the CPU one, and 'compare' runs both and raises if they disagree.
 With neither given, the backend is 'cuda' when this build has it and the process sees a GPU, else 'cpu'.
 """
-
-# The two backends accumulate in different orders (per-thread histograms on the
-# GPU, SIMD lanes and threads on the CPU), so compare mode checks their counts
-# to this relative tolerance rather than for equality.
-COMPARE_RTOL = float(os.environ.get('CUCOUNT_COMPARE_RTOL', 1e-9))
 
 # Either extension may be absent, and this module serves whichever is there:
 # a -DCUCOUNT_BUILD_CUDA=OFF build still serves backend='cpu'.
@@ -112,19 +106,11 @@ def _resolve_backend(backend=None):
 def _resolve_tuning(mode, tuning, nthreads=1, count2=True):
     """Return (cuda_tuning, cpu_tuning) for the resolved backend mode.
 
-    ``tuning`` is a flat dict addressed to the selected backend; ``compare`` runs both backends, so there it must be
-    nested as ``{'cpu': {...}, 'cuda': {...}}``. Each backend rejects the keys it does not know by name, before any
-    kernel runs; ``scatter`` and ``float32`` are count2 keys only.
+    ``tuning`` is a flat dict addressed to the selected backend. Each backend rejects the keys it does not know by
+    name, before any kernel runs; ``scatter`` and ``float32`` are count2 keys only.
     """
     tuning = dict(tuning or {})
-    if mode == 'compare':
-        unknown = set(tuning) - {'cuda', 'cpu'}
-        if unknown:
-            raise ValueError(
-                f"backend='compare' runs both backends, so tuning must be nested as "
-                f"{{'cpu': {{...}}, 'cuda': {{...}}}}; got extra keys {sorted(unknown)}")
-        cuda, cpu = dict(tuning.get('cuda') or {}), dict(tuning.get('cpu') or {})
-    elif mode == 'cuda':
+    if mode == 'cuda':
         cuda, cpu = tuning, {}
     else:
         cuda, cpu = {}, tuning
@@ -229,56 +215,32 @@ def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
 def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None):
     """Run the count ``name`` of the extension of the backend ``mode``, and return its named counts.
 
-    ``args`` and ``kwargs`` go to the call on either backend, ``cpu_kwargs`` to the CPU one only. With
-    ``mode='compare'``, both backends run, and their counts must agree to COMPARE_RTOL.
+    ``args`` and ``kwargs`` go to the call on either backend, ``cpu_kwargs`` to the CPU one only.
     """
+    lib = {'cuda': cudalib, 'cpu': cpulib}[mode]
     # A backend that is not built is refused rather than replaced by the other one
-    for backend in (('cuda', 'cpu') if mode == 'compare' else (mode,)):
-        if {'cuda': cudalib, 'cpu': cpulib}[backend] is None:
-            raise NotImplementedError(f'{backend.upper()} backend: not built (-DCUCOUNT_BUILD_{backend.upper()}=ON)')
-
-    def run(backend):
-        if backend == 'cuda':
-            # nthreads counts GPUs on the CUDA backend
-            lib, tuning, backend_kwargs = cudalib, cuda_tuning, dict(nthreads=cuda_tuning.get('nthreads', 1))
-        else:
-            lib, tuning = cpulib, cpu_tuning
-            backend_kwargs = dict(cpu_kwargs or {}, nthreads=cpu_tuning.get('nthreads') or cpu_nthreads())
-            backend_kwargs.update({key: cpu_tuning[key] for key in ('scatter', 'float32') if key in cpu_tuning})
-        # The Highway target is process-global state of the extension, so it is restored even if the call raises
-        isa = tuning.get('isa')
-        if isa is not None and cpulib.set_target(isa) is None:
-            cpulib.set_target('')
-            raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; '
-                             f'available: {cpulib.available_targets()}')
-        try:
-            result, timings = getattr(lib, name)(*args, **kwargs, **backend_kwargs, return_timings=True)
-        finally:
-            if isa is not None: cpulib.set_target('')
-        # On CUDA the devices run concurrently, so the timings are those of the slowest
-        logger.debug(f'{backend} backend: mesh {timings[0] * 1e3:.1f} ms, count {timings[1] * 1e3:.1f} ms')
-        return result
-
-    if mode in ('cuda', 'cpu'):
-        return run(mode)
-
-    # Time both backends, then compare their counts
-    start = time.perf_counter()
-    cpu = run('cpu')
-    cpu_seconds = time.perf_counter() - start
-    start = time.perf_counter()
-    reference = run('cuda')
-    cuda_seconds = time.perf_counter() - start
-    ratio = cuda_seconds / cpu_seconds if cpu_seconds > 0 else float('inf')
-    logger.info(f"compare: cpu {cpu_seconds:.4f} s, cuda {cuda_seconds:.4f} s -- cpu {max(ratio, 1. / ratio):.2f}x "
-                f"{'faster' if ratio >= 1 else 'slower'}")
-
-    from numpy.testing import assert_allclose
-
-    for key, want in reference.items():
-        assert_allclose(cpu[key], want, rtol=COMPARE_RTOL, atol=0,
-                        err_msg=f'CPU and CUDA backends disagree on {key!r}')
-    return reference
+    if lib is None:
+        raise NotImplementedError(f'{mode.upper()} backend: not built (-DCUCOUNT_BUILD_{mode.upper()}=ON)')
+    if mode == 'cuda':
+        # nthreads counts GPUs on the CUDA backend
+        tuning, backend_kwargs = cuda_tuning, dict(nthreads=cuda_tuning.get('nthreads', 1))
+    else:
+        tuning = cpu_tuning
+        backend_kwargs = dict(cpu_kwargs or {}, nthreads=cpu_tuning.get('nthreads') or cpu_nthreads())
+        backend_kwargs.update({key: cpu_tuning[key] for key in ('scatter', 'float32') if key in cpu_tuning})
+    # The Highway target is process-global state of the extension, so it is restored even if the call raises
+    isa = tuning.get('isa')
+    if isa is not None and cpulib.set_target(isa) is None:
+        cpulib.set_target('')
+        raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; '
+                         f'available: {cpulib.available_targets()}')
+    try:
+        result, timings = getattr(lib, name)(*args, **kwargs, **backend_kwargs, return_timings=True)
+    finally:
+        if isa is not None: cpulib.set_target('')
+    # On CUDA the devices run concurrently, so the timings are those of the slowest
+    logger.debug(f'{mode} backend: mesh {timings[0] * 1e3:.1f} ms, count {timings[1] * 1e3:.1f} ms')
+    return result
 
 
 def _setup_cucount_logging(*libs):
@@ -927,10 +889,7 @@ class MeshAttrs(object):
         # about 5 particles, averaged over the box, below which coarser cells win. It is kept
         # an integer, as the window is a whole number of cells. The angular CPU value is
         # untested and keeps the CUDA one.
-        # 'compare' runs both on one mesh and so cannot suit either: anchor it on the
-        # reference implementation, which costs the comparison nothing but timings.
         mesh_backend = _resolve_backend(backend)
-        if mesh_backend == 'compare': mesh_backend = 'cuda'
         # Without positions the particles per cell are unknown, hence the coarser CPU mesh
         cells_per_smax = {'cartesian': {'cuda': 6., 'cpu': 4. if nparticles is not None else 2.},
                           'angular': {'cuda': 5., 'cpu': 5.}}[mesh_type][mesh_backend]
@@ -1260,14 +1219,13 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
         Use ``tuning={'nthreads': ...}`` instead.
     backend : str, optional
         Override the CUCOUNT_BACKEND environment variable for this call:
-        'cuda', 'cpu' or 'compare' (default: 'cuda' if a GPU is visible, else 'cpu'). See BACKENDS.
+        'cuda' or 'cpu' (default: 'cuda' if a GPU is visible, else 'cpu'). See BACKENDS.
     tuning : dict, optional
         Tuning options for the selected backend; unknown keys are rejected by
         name. CUDA accepts ``nthreads`` (number of GPUs); the CPU backend accepts
         ``nthreads`` (CPU threads), ``isa`` (e.g. 'AVX2', pinning Highway for this
         call), ``scatter`` ('scalar' or 'binmajor') and ``float32`` (see
-        CPU_TUNING_KEYS). With ``backend='compare'``, nest per backend:
-        ``{'cpu': {...}, 'cuda': {...}}``. None of them but ``float32`` changes the result.
+        CPU_TUNING_KEYS). None of them but ``float32`` changes the result.
 
         On ``scatter``: SIMD can compute a vector of bin indices but cannot
         scatter-accumulate into a histogram, since two lanes may fall in the
@@ -1470,7 +1428,7 @@ def count3close(*particles: Particles,
         Deprecated: number of GPUs (within the same node) to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
     backend : str, optional
-        'cuda', 'cpu' or 'compare', as for :func:`count2`.
+        'cuda' or 'cpu', as for :func:`count2`.
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2` but
         without ``scatter`` and ``float32``.
@@ -1567,7 +1525,7 @@ def count3(*particles: Particles,
         Deprecated: number of GPUs within the same node to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
     backend : str, optional
-        'cuda', 'cpu' or 'compare', as for :func:`count2`.
+        'cuda' or 'cpu', as for :func:`count2`.
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2` but
         without ``scatter`` and ``float32``.

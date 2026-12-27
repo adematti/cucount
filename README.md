@@ -74,9 +74,6 @@ counts = count2(particles1, particles2, battrs=battrs, backend='cpu',
                 tuning={'nthreads': 32, 'isa': 'AVX2'})
 ```
 
-`backend='compare'` runs both backends, so there the dict nests per backend:
-`tuning={'cpu': {...}, 'cuda': {...}}`.
-
 ### CPU Backend
 Every count of the NumPy and JAX APIs also runs on an experimental CPU backend:
 
@@ -104,7 +101,7 @@ and (s, pole) on a cartesian mesh, and a generic path for everything else.
 Which one runs is an implementation detail; the result is the same either way,
 and the `tuning` knobs above (`isa`, `scatter`, `float32`) only reach the
 vectorised one.
-`backend='compare'` runs both backends and raises if they disagree. More features are
+More features are
 expected to be added over time; please open an issue if a particular feature is
 important to you. See [cpu/README.md](cpu/README.md) for details.
 
@@ -123,8 +120,7 @@ Highway backend) — while backend-neutral code lives at the root: `include/attr
 The Python frontend does not mirror that split: `cucount/numpy/` and
 `cucount/jax/` each hold both backends in one module. Per backend there is
 only the extension handle, its tuning keys and the call itself; the attribute
-classes, `Particles`, the request checks, the dispatch and the compare mode
-are shared.
+classes, `Particles`, the request checks and the dispatch are shared.
 
 ---
 
@@ -140,8 +136,7 @@ Use the JAX interface if JAX is already part of your codebase.
 
 ### Backend selection
 
-The JAX API takes the same `backend=` keyword as the NumPy one, except that
-there is no `'compare'`: a traced computation runs one backend throughout.
+The JAX API takes the same `backend=` keyword as the NumPy one.
 
 ```python
 counts = cucount.jax.count2(*particles, battrs=battrs, mattrs=mattrs, backend='cpu')

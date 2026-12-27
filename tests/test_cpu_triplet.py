@@ -15,25 +15,15 @@ import numpy as np
 import pytest
 from scipy.special import factorial, lpmv
 
-import cucount.numpy
 from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs, WeightAttrs,
                            cpu_available, cpulib, count3, count3close)
+
+from cuda_oracle import compare_backends, needs_cuda
 
 pytestmark = pytest.mark.skipif(
     not cpu_available(), reason='CPU backend not built (-DCUCOUNT_BUILD_CPU=ON)')
 
 
-def _cuda_available():
-    try:
-        import cucountlib.cuda  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-# Built is not enough: on a node without a GPU the CUDA kernels exit the process.
-CUDA = _cuda_available() and cucount.numpy.cudalib.device_count() > 0
-needs_cuda = pytest.mark.skipif(not CUDA, reason='CUDA extension not built, or no GPU visible')
 BACKENDS = ['cpu', pytest.param('cuda', marks=needs_cuda)]
 
 E12 = np.linspace(10., 400., 5)
@@ -448,14 +438,14 @@ def test_unsupported_triplets_are_declined(feature):
 @pytest.mark.parametrize('ells', [None, ([0, 2], [0, 2])])
 def test_matches_cuda(ells):
     particles, kw, _ = _setup(n=120, ells=ells)
-    count3(*particles, backend='compare', **kw)
+    compare_backends(count3, *particles, **kw)
 
 
 @needs_cuda
 def test_matches_cuda_with_selection():
     particles, kw, _ = _setup(n=120)
-    count3(*particles, backend='compare', sattrs12=SelectionAttrs(s=(10., 200.)),
-           veto13=SelectionAttrs(s=(0., 50.)), **kw)
+    compare_backends(count3, *particles, sattrs12=SelectionAttrs(s=(10., 200.)),
+                     veto13=SelectionAttrs(s=(0., 50.)), **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -929,7 +919,7 @@ def test_close_matches_cuda(case, angular_mesh):
         kwargs['wattrs'] = WeightAttrs(angular=dict(sep=[sep, sep, sep], weight=rng.uniform(0.5, 1.5, (sep.size,) * 3)))
     else:
         particles, kw, _ = _close_setup(n=60, angular_mesh=angular_mesh)
-    count3close(*particles, backend='compare', **kw, **kwargs)
+    compare_backends(count3close, *particles, **kw, **kwargs)
 
 
 @needs_cuda
@@ -937,7 +927,7 @@ def test_close_matches_cuda(case, angular_mesh):
 def test_close_pair_choice_matches_cuda(close_pair):
     """Every close_pair, on a cartesian mesh: all three used to exit."""
     particles, kw, _ = _close_setup(n=60)
-    count3close(*particles, backend='compare', close_pair=close_pair, **kw)
+    compare_backends(count3close, *particles, close_pair=close_pair, **kw)
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

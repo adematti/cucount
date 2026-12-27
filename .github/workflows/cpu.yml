@@ -1,6 +1,6 @@
 # CPU-only CI: builds without nvcc (CUCOUNT_BUILD_CUDA=OFF) and runs the CPU
 # backend suite against the numpy brute-force oracle. The CUDA-oracle tests
-# (compare mode, spin-vs-CUDA) skip themselves when the CUDA extension is
+# (tests/cuda_oracle.py, spin-vs-CUDA) skip themselves when the CUDA extension is
 # absent; those run on a GPU machine instead.
 name: cpu
 

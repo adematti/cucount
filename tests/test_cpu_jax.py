@@ -343,9 +343,6 @@ def test_unknown_backend_is_rejected():
     mattrs = cj.MeshAttrs(*p, battrs=battrs)
     with pytest.raises(ValueError, match='backend must be one of'):
         cj.count2(*p, battrs=battrs, mattrs=mattrs, backend='gpu')
-    # compare mode belongs to the numpy frontend; a traced computation runs one
-    with pytest.raises(ValueError, match='numpy-frontend mode'):
-        cj.count2(*p, battrs=battrs, mattrs=mattrs, backend='compare')
 
 
 def test_cpu_nthreads_default_and_override(monkeypatch):

@@ -77,7 +77,6 @@ change to calling code. Select with `CUCOUNT_BACKEND` or a `backend=` keyword:
 |---|---|
 | `cuda` | CUDA backend |
 | `cpu` | CPU backend, raising a precise reason if it cannot serve the request |
-| `compare` | run both and raise if they disagree |
 
 With neither, `cucount.numpy` picks `cuda` when the build has it and the
 process sees a GPU (asked of the driver, no context created), else
@@ -86,22 +85,19 @@ each FFI target is registered for one platform only. Either way the default
 `MeshAttrs` is sized for the backend that will run, so a CPU node needs no
 setting at all.
 
-```bash
-CUCOUNT_BACKEND=compare pytest tests/   # differential-test the CPU backend
-CUCOUNT_BACKEND=cpu pytest tests/       # report what it cannot yet serve
-```
+The tests check the CPU backend against a numpy brute force and, where a GPU
+is visible, against the CUDA backend: `compare_backends` of
+`tests/cuda_oracle.py` runs the same count on both and asserts that they agree.
 
-`compare` turns the existing suite into a differential test against CUDA with
-no test edits. It also logs wall-clock for both backends:
+Each count logs the time of its two phases at the `DEBUG` level:
 
 ```
-INFO   compare: cpu 0.0970 s, cuda 0.0417 s -- cpu 2.32x slower
 DEBUG  cpu backend: mesh 40.7 ms, count 53.9 ms
 ```
 
-Enable with `cucount.numpy.setup_logging(logging.INFO)` (or `DEBUG` for the
-per-phase split). Note the first CUDA call of a process includes context
-creation, which can add ~100 ms; warm it up before reading the ratio.
+Enable with `cucount.numpy.setup_logging(logging.DEBUG)`. Note the first CUDA
+call of a process includes context creation, which can add ~100 ms; warm it up
+before comparing timings.
 
 Per-call tuning goes through `count2(..., tuning={...})`, addressed to the
 selected backend: the CPU backend accepts `nthreads` (CPU threads), `isa`
@@ -109,15 +105,14 @@ selected backend: the CPU backend accepts `nthreads` (CPU threads), `isa`
 geometry in single precision, for twice the lanes per vector; the
 accumulators stay double, and count2 alone serves it). Defaults remain
 `CUCOUNT_CPU_NTHREADS` (else the affinity mask), automatic ISA selection,
-`'scalar'` and double precision. In `compare` mode the dict nests per backend:
-`tuning={'cpu': {...}, 'cuda': {...}}`.
+`'scalar'` and double precision.
 
 This backend declines nothing the other serves. What cannot be served --
 N-dimensional angular weights for `count2`, spin with other than two
 components, multipoles above `MAX_POLE` -- is a limit of both kernels alike,
 so it is checked once in the backend-neutral frontend before a backend is
-chosen. Ask for it on `cuda`, `cpu` or `compare` and you get the same refusal;
-`tests/test_cpu.py` asserts that across all three.
+chosen. Ask for it on `cuda` or `cpu` and you get the same refusal;
+`tests/test_cpu.py` asserts that on both.
 
 Two paths sit behind that one entry point. The Highway kernel serves the
 shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a

@@ -36,9 +36,7 @@ MAX_NBLOCKS = 256
 BACKENDS = ('cuda', 'cpu')
 """Backend selection, via a backend= keyword or the CUCOUNT_BACKEND variable.
 
-The numpy frontend also accepts 'compare'; here there is nothing to compare
-against inside a traced computation, so a run picks one backend and stays on
-it. With neither given, see _resolve_backend().
+With neither given, see _resolve_backend().
 """
 
 
@@ -75,9 +73,6 @@ del _name, _mode, _module, _platform
 def _resolve_ffi_backend(backend=None):
     """Return (mode, ffi module) for the selected backend."""
     mode = _resolve_backend(backend)
-    if mode == 'compare':
-        raise ValueError("backend='compare' is a numpy-frontend mode; the jax "
-                         "frontend runs one backend per computation")
     if mode not in BACKENDS:
         raise ValueError(f'backend must be one of {BACKENDS}, got {mode!r}')
     module = _FFI_BACKENDS[mode][0]

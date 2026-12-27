@@ -3,7 +3,7 @@
 Exercised through the public numpy API, so this covers the whole stack --
 Particles packing, BinAttrs/MeshAttrs marshalling and the backend shim -- not
 just the kernel. Two independent oracles are used: a numpy O(N^2) brute force,
-and the CUDA backend via compare mode.
+and the CUDA backend (compare_backends of tests/cuda_oracle.py).
 
 Requests are made with backend='cpu' explicitly: the default is 'cuda', so
 without it these would pass without ever running the code under test.
@@ -22,23 +22,11 @@ from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs,
                            SplitAttrs, WeightAttrs, count2, cpu_available,
                            cpulib, cudalib, _to_c_particles)
 
+from cuda_oracle import CUDA, compare_backends, cuda_available, needs_cuda
+
 pytestmark = pytest.mark.skipif(
     not cpu_available(), reason='CPU backend not built (-DCUCOUNT_BUILD_CPU=ON)')
 
-
-def _cuda_available():
-    try:
-        import cucountlib.cuda  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
-# CUDA-oracle checks are skipped on a CUDA-less build (-DCUCOUNT_BUILD_CUDA=OFF)
-# so the suite still validates the CPU backend against the numpy brute force.
-# Built is not enough: on a node without a GPU the CUDA kernels exit the process.
-CUDA = _cuda_available() and cucount.numpy.cudalib.device_count() > 0
-needs_cuda = pytest.mark.skipif(not CUDA, reason='CUDA extension not built, or no GPU visible')
 
 BOX = 1000.0
 SMAX = 100.0
@@ -141,9 +129,9 @@ def test_matches_brute_force(kind, ndim, los, periodic):
 @needs_cuda
 @pytest.mark.parametrize('kind,ndim,los,periodic', MATRIX, ids=MATRIX_IDS)
 def test_matches_cuda(kind, ndim, los, periodic):
-    """compare mode raises if the two backends disagree."""
+    """The CPU counts match the CUDA ones."""
     particles, battrs, mattrs, _, _ = setup(kind, ndim, los, periodic)
-    count2(*particles, battrs=battrs, mattrs=mattrs, backend='compare')
+    compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs)
 
 
 def test_autocorrelation_self_pairs():
@@ -171,9 +159,9 @@ def test_self_pairs_bin_at_mu_zero(los):
     assert np.allclose(got, want, rtol=1e-9, atol=0)
     imu0 = np.searchsorted(MU, 0.0, side='right') - 1
     assert got[0, imu0] >= (w * w).sum() * (1 - 1e-12)
-    # compare mode raises if the CUDA backend disagrees on the convention
+    # and the CUDA backend agrees on the convention
     if CUDA:
-        count2(p, p, battrs=battrs, mattrs=mattrs, backend='compare')
+        compare_backends(count2, p, p, battrs=battrs, mattrs=mattrs)
 
 
 @pytest.mark.parametrize('mubin', ['lin', 'custom'])
@@ -199,7 +187,7 @@ def test_pairs_along_the_line_of_sight(mubin):
     # Each point has one neighbour at s = 100 along +z (mu = 1), one along -z (mu = -1).
     assert got[0, -1] == got[0, 0] == len(pos)
     if CUDA:
-        count2(p, p, battrs=battrs, mattrs=mattrs, backend='compare')
+        compare_backends(count2, p, p, battrs=battrs, mattrs=mattrs)
 
 
 def test_smax_much_smaller_than_box():
@@ -218,7 +206,7 @@ def test_smax_much_smaller_than_box():
     assert want.sum() > 0
     assert np.allclose(got, want, rtol=1e-9, atol=0)
     if CUDA:
-        count2(*particles, battrs=battrs, mattrs=mattrs, backend='compare')
+        compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs)
 
 
 def test_zero_bins_is_empty_result():
@@ -231,7 +219,7 @@ def test_zero_bins_is_empty_result():
         got = count2(p, p, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
         assert got.shape == battrs.shape and got.size == 0
         if CUDA:
-            count2(p, p, battrs=battrs, mattrs=mattrs, backend='compare')
+            compare_backends(count2, p, p, battrs=battrs, mattrs=mattrs)
 
 
 @pytest.mark.parametrize('los', ['z', 'midpoint'])
@@ -247,7 +235,7 @@ def test_single_mu_bin(los):
     want = brute(pos1, w1, pos2, w2, EDGES['lin'], mu1, los, periodic=True)
     assert np.allclose(got, want, rtol=1e-9, atol=0)
     if CUDA:
-        count2(*particles, battrs=battrs, mattrs=mattrs, backend='compare')
+        compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs)
 
 
 def test_thread_count_invariance(monkeypatch):
@@ -354,10 +342,10 @@ def _limit_request(feature, n=200):
     return particles, kw, match
 
 
-@pytest.mark.parametrize('backend', ['cpu', 'cuda', 'compare'])
+@pytest.mark.parametrize('backend', ['cpu', 'cuda'])
 @pytest.mark.parametrize('feature', LIMITS)
 def test_kernel_limits_are_declined_on_every_backend(feature, backend):
-    """Refused before a backend is chosen, so all three refuse identically, even without the CUDA backend built."""
+    """Refused before a backend is chosen, so both refuse identically, even without the CUDA backend built."""
     particles, kw, match = _limit_request(feature)
     with pytest.raises(ValueError, match=match):
         count2(*particles, backend=backend, **kw)
@@ -420,15 +408,12 @@ def test_backend_env_var(monkeypatch):
     monkeypatch.setenv('CUCOUNT_BACKEND', 'cpu')
     got = count2(*particles, battrs=battrs, mattrs=mattrs)['weight']
     assert np.allclose(got, brute(*raw, sedges, periodic=True), rtol=1e-9)
-    if CUDA:
-        monkeypatch.setenv('CUCOUNT_BACKEND', 'compare')
-        count2(*particles, battrs=battrs, mattrs=mattrs)
 
 
 def test_default_backend_follows_visible_gpus(monkeypatch):
     """With no keyword and no CUCOUNT_BACKEND, a process without a GPU runs on the CPU."""
     monkeypatch.delenv('CUCOUNT_BACKEND', raising=False)
-    if _cuda_available():
+    if cuda_available():
         monkeypatch.setattr(cucount.numpy.cudalib, 'device_count', lambda: 0)
     assert cucount.numpy._resolve_backend() == 'cpu'
     particles, battrs, mattrs, raw, sedges = setup('lin', 1, 'z', True)
@@ -437,7 +422,7 @@ def test_default_backend_follows_visible_gpus(monkeypatch):
     # and the mesh is sized for the CPU kernel
     assert np.all(MeshAttrs(*particles, battrs=battrs).meshsize
                   == MeshAttrs(*particles, battrs=battrs, backend='cpu').meshsize)
-    if _cuda_available():
+    if cuda_available():
         monkeypatch.setattr(cucount.numpy.cudalib, 'device_count', lambda: 1)
         assert cucount.numpy._resolve_backend() == 'cuda'
 
@@ -474,7 +459,7 @@ def test_float32_close_to_double(ndim):
 
 # ---------------------------------------------------------------------------
 # Tuning plumbing: flat dict addressed to the selected backend, unknown keys
-# rejected by name, nested form for compare mode.
+# rejected by name.
 # ---------------------------------------------------------------------------
 
 def test_tuning_unknown_keys_rejected():
@@ -485,9 +470,6 @@ def test_tuning_unknown_keys_rejected():
     # The CUDA key check runs before any kernel launch, so it needs no GPU.
     with pytest.raises(ValueError, match='isa'):
         count2(*particles, backend='cuda', tuning={'isa': 'AVX2'}, **kw)
-    # compare mode runs both backends, so a flat dict is ambiguous there.
-    with pytest.raises(ValueError, match='nested'):
-        count2(*particles, backend='compare', tuning={'nthreads': 2}, **kw)
 
 
 def test_tuning_does_not_change_results():
@@ -704,9 +686,9 @@ def test_bitwise_matches_brute_force(mode, ndim):
 @pytest.mark.parametrize('ndim', [1, 2])
 @pytest.mark.parametrize('mode', ['pip', 'pip-negative'])
 def test_bitwise_matches_cuda(mode, ndim):
-    """Popcount math is exact on both sides, so compare mode's tight rtol holds."""
+    """Popcount math is exact on both sides, so the tight tolerance of compare_backends holds."""
     particles, kw, _ = _pip_setup(mode, ndim)
-    count2(*particles, backend='compare', **kw)
+    compare_backends(count2, *particles, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +743,7 @@ def test_angular_matches_brute_force(tabulation):
 @needs_cuda
 @pytest.mark.parametrize('tabulation', ['sep', 'edges'])
 def test_angular_matches_cuda(tabulation):
-    """Both backends run the same shared lookup, so compare mode's rtol holds."""
+    """Both backends run the same shared lookup, so the tolerance of compare_backends holds."""
     pos1, w1, _ = _unit_catalog(1)
     pos2, w2, _ = _unit_catalog(2)
     particles = (Particles(pos1, w1), Particles(pos2, w2))
@@ -772,8 +754,7 @@ def test_angular_matches_cuda(tabulation):
     wattrs = WeightAttrs(angular=kw)
     battrs = BinAttrs(s=np.linspace(0.05, 1.5, 11))
     mattrs = MeshAttrs(*particles, battrs=battrs)
-    count2(*particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs,
-           backend='compare')
+    compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs)
 
 
 @needs_cuda
@@ -793,8 +774,7 @@ def test_all_weight_schemes_combined_match_cuda():
                          angular=dict(sep=theta, weight=1. + theta / 60.))
     battrs = BinAttrs(s=EDGES['lin'])
     mattrs = MeshAttrs(*particles, battrs=battrs)
-    count2(*particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs,
-           backend='compare')
+    compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs)
 
 
 # ---------------------------------------------------------------------------
@@ -877,9 +857,9 @@ def test_poles_autocorrelation_match_brute_force(los, ells):
 @needs_cuda
 @pytest.mark.parametrize('los', ['firstpoint', 'endpoint', 'midpoint'])
 def test_poles_match_cuda(los):
-    """Both backends run the same set_legendre, so compare mode's rtol holds."""
+    """Both backends run the same set_legendre, so the tolerance of compare_backends holds."""
     particles, kw, _ = _pole_setup([0, 2, 4], los=los)
-    count2(*particles, backend='compare', **kw)
+    compare_backends(count2, *particles, **kw)
 
 
 @needs_cuda
@@ -898,8 +878,7 @@ def test_poles_with_weights_match_cuda():
     battrs = BinAttrs(s=np.linspace(1., 60., 13),
                       pole=(np.array([0, 2]), 'firstpoint'))
     mattrs = MeshAttrs(*particles, battrs=battrs)
-    count2(*particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs,
-           backend='compare')
+    compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs)
 
 
 
@@ -973,7 +952,7 @@ def test_selections_match_brute_force(kind):
 @pytest.mark.parametrize('kind', ['s', 'theta', 'both'])
 def test_selections_match_cuda(kind):
     particles, kw, _ = _selection_setup(kind)
-    count2(*particles, backend='compare', **kw)
+    compare_backends(count2, *particles, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -1321,7 +1300,7 @@ def test_generic_path_thread_count_invariance():
 @pytest.mark.parametrize('case', ['theta', 'rp-pi', 'k-pole', 'jackknife',
                                   'non-linear mu'])
 def test_generic_path_matches_cuda(case):
-    """Compare mode runs both backends and raises if they disagree."""
+    """The CPU counts match the CUDA ones on the generic path."""
     if case == 'jackknife':
         n = 300
         pos1, w1, sp1 = _split_catalog(41, n, 4)
@@ -1347,7 +1326,7 @@ def test_generic_path_matches_cuda(case):
                                       pole=(np.array([0, 2, 4]), 'firstpoint')))
     kw['mattrs'] = MeshAttrs(*particles, battrs=kw['battrs'],
                              sattrs=kw.get('sattrs'))
-    count2(*particles, backend='compare', **kw)
+    compare_backends(count2, *particles, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -1444,7 +1423,7 @@ def test_meshsize_matches_cuda(meshsize):
     particles = (Particles(*catalog(55)), Particles(*catalog(56)))
     battrs = BinAttrs(s=EDGES['lin'])
     mattrs = MeshAttrs(*particles, battrs=battrs, meshsize=meshsize)
-    count2(*particles, battrs=battrs, mattrs=mattrs, backend='compare')
+    compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs)
 
 
 def test_mesh_without_positions_is_not_one_cell():
