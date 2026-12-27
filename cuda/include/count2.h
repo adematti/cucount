@@ -1,354 +1,84 @@
-#ifndef _CUCOUNT_COUNT2_
-#define _CUCOUNT_COUNT2_
+#pragma once
 
-#include <math.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <sm_20_atomic_functions.h>
-#include "common.h"
+#include "device.h"
+#include "cmath.h"
+#include "mesh_math.h"
 #include "layout.h"
 #include "args.h"
 
 
-// count2.h helpers
-// code can be 100% faster (e.g. count3close) if e.g. for_each_candidate functions are defined at the same place at the kernels (not sure why)
-// so strategy is to define inline functions in macros
+namespace cucount {
+namespace cuda {
+
+// What count2 needs: the shared request bundle, plus what this backend runs
+// it with, as the CPU Count2Args: the meshes of the two catalogues, already on
+// the device, the buffer its device memory comes from and its stream.
+struct Count2Args {
+    Mesh mesh1;
+    Mesh mesh2;
+    Count2Attrs attrs;
+    DeviceMemoryBuffer* buffer = nullptr;
+    cudaStream_t stream = nullptr;
+    // The device histogram of the layout get_count2_layout describes, which count2 zeroes first.
+    FLOAT* out = nullptr;
+};
+
+void count2(const Count2Args& args);
+
+// The device memory (bytes) count2 takes from a buffer of at most nblocks blocks, beyond the meshes.
+size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_value1, const IndexValue &index_value2,
+                           size_t nblocks);
 
 
-// Count2PoleLayout and fill_ells live in the shared include/layout.h.
+// Adds the per-block histograms block_counts (nblocks x csize) to counts.
+// Defined in count2.cu, launched by count2 and count3close.
+__global__ void reduce_add_kernel(
+    const FLOAT *block_counts,
+    size_t nblocks,
+    FLOAT *counts,
+    size_t csize);
 
 
+// Device helpers of the count2, count3 and count3close kernels: the walk over
+// the mesh cells within reach of a particle. They are defined in this header
+// so that each kernel file inlines its own copy: a call into another file
+// would need relocatable device code, which cannot be inlined. The cell
+// windows, their walk and the pair geometry are those of the CPU backend too
+// (include/mesh_math.h).
+using cucount::meshmath::difference;
+using cucount::meshmath::is_selected_pair;
+using cucount::meshmath::CellWindow;
+using cucount::meshmath::get_cell_window;
+using cucount::meshmath::get_window_cell;
+using cucount::meshmath::for_each_window_cell;
+using cucount::meshmath::mesh_position;
+using cucount::meshmath::mesh_sposition;
+using cucount::meshmath::mesh_value;
 
-
-void count2(FLOAT* counts, const Mesh *list_mesh, const Count2Attrs &attrs,
-    DeviceMemoryBuffer *buffer, cudaStream_t stream);
-
-
-
-#define DEFINE_COMPUTE_UTILS                                                       \
-__device__ inline int wrap_periodic_int(int idx, int meshsize)                     \
-{                                                                                  \
-    int r = idx % meshsize;                                                        \
-    return (r < 0) ? r + meshsize : r;                                             \
-}                                                                                  \
-                                                                                   \
-__device__ inline FLOAT wrap_periodic_float(FLOAT dxyz, FLOAT boxsize)             \
-{                                                                                  \
-    FLOAT half = (FLOAT)0.5 * boxsize;                                             \
-    FLOAT x = dxyz + half;                                                         \
-    x = fmod(x, boxsize);                                                          \
-    if (x < 0) x += boxsize;                                                       \
-    return x - half;                                                               \
-}                                                                                  \
-                                                                                   \
-__device__ inline FLOAT dot(const FLOAT *position1, const FLOAT *position2)        \
-{                                                                                  \
-    FLOAT d = (FLOAT)0.;                                                           \
-    for (size_t axis = 0; axis < NDIM; axis++) {                                   \
-        d += position1[axis] * position2[axis];                                    \
-    }                                                                              \
-    return d;                                                                      \
-}                                                                                  \
-                                                                                   \
-__device__ inline void addition(                                                   \
-    FLOAT *add,                                                                    \
-    const FLOAT *position1,                                                        \
-    const FLOAT *position2)                                                        \
-{                                                                                  \
-    for (size_t axis = 0; axis < NDIM; axis++) {                                   \
-        add[axis] = position1[axis] + position2[axis];                             \
-    }                                                                              \
-}                                                                                  \
-                                                                                   \
-__device__ inline FLOAT clamp1(FLOAT x)                                            \
-{                                                                                  \
-    return MIN((FLOAT)1., MAX((FLOAT)-1., x));                                     \
-}                                                                                  \
-                                                                                   \
-__device__ inline void difference(                                                 \
-    FLOAT *diff,                                                                   \
-    const FLOAT *position1,                                                        \
-    const FLOAT *position2,                                                        \
-    const MeshAttrs &mattrs)                                                       \
-{                                                                                  \
-    _Pragma("unroll")                                                              \
-    for (int axis = 0; axis < NDIM; axis++) {                                      \
-        diff[axis] = position1[axis] - position2[axis];                            \
-        if (mattrs.periodic) {                                                     \
-            diff[axis] = wrap_periodic_float(diff[axis], mattrs.boxsize[axis]);    \
-        }                                                                          \
-    }                                                                              \
-}                                                                                  \
-                                                                                   \
-__device__ inline bool is_selected_pair(                                           \
-    FLOAT *sposition1,                                                             \
-    FLOAT *sposition2,                                                             \
-    FLOAT *position1,                                                              \
-    FLOAT *position2,                                                              \
-    const SelectionAttrs &sattrs,                                                  \
-    const MeshAttrs &mattrs)                                                       \
-{                                                                                  \
-    bool selected = true;                                                          \
-    for (size_t i = 0; i < sattrs.ndim; i++) {                                     \
-        int var = sattrs.var[i];                                                   \
-        if (var == VAR_THETA) {                                                    \
-            FLOAT costheta = dot(sposition1, sposition2);                          \
-            selected &= (costheta >= sattrs.smin[i]) &&                            \
-                        (costheta <= sattrs.smax[i]);                              \
-        }                                                                          \
-        if (var == VAR_S) {                                                        \
-            FLOAT diff[NDIM];                                                      \
-            difference(diff, position2, position1, mattrs);                        \
-            const FLOAT s2 = dot(diff, diff);                                      \
-            selected &= (s2 >= sattrs.smin[i] * sattrs.smin[i]) &&                 \
-                        (s2 <= sattrs.smax[i] * sattrs.smax[i]);                   \
-        }                                                                          \
-    }                                                                              \
-    return selected;                                                               \
-}                                                                                  \
-                                                                                   \
-__global__ static void reduce_add_kernel(                                          \
-    const FLOAT *block_counts,                                                     \
-    size_t nblocks,                                                                \
-    FLOAT *counts,                                                                 \
-    size_t csize)                                                                  \
-{                                                                                  \
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;                              \
-    size_t stride = gridDim.x * blockDim.x;                                        \
-                                                                                   \
-    for (; i < csize; i += stride) {                                               \
-        FLOAT sum = (FLOAT)0.;                                                     \
-        for (size_t iblock = 0; iblock < nblocks; iblock++) {                      \
-            sum += block_counts[iblock * csize + i];                               \
-        }                                                                          \
-        counts[i] += sum;                                                          \
-    }                                                                              \
-}                                                                                  \
-                                                                                   \
-__device__ inline int get_bin_index(                                               \
-    const BinAttrs *battrs,                                                        \
-    int idim,                                                                      \
-    FLOAT value)                                                                   \
-{                                                                                  \
-    return get_sep_bin_index(                                                      \
-        value,                                                                     \
-        battrs->array[idim],                                                       \
-        (int)battrs->shape[idim],                                                  \
-        battrs->bin[idim],                                                         \
-        true);                                                                     \
+// Call op(iparticle, position, sposition, value) for each particle of
+// target_mesh in the cells within reach of a centre, cell by cell in the order
+// of for_each_window_cell.
+template <typename Op>
+__device__ inline void for_each_candidate(
+    const FLOAT *center_position,
+    const FLOAT *center_sposition,
+    const Mesh &target_mesh,
+    const MeshAttrs &target_mattrs,
+    Op &op)
+{
+    const CellWindow window = get_cell_window(target_mattrs, center_position, center_sposition);
+    for_each_window_cell(target_mattrs, window, [&](size_t icell) {
+        const size_t end = target_mesh.cumnparticles[icell + 1];
+        for (size_t iparticle = target_mesh.cumnparticles[icell]; iparticle < end; iparticle++) {
+            op(
+                iparticle,
+                mesh_position(target_mesh, iparticle),
+                mesh_sposition(target_mesh, iparticle),
+                mesh_value(target_mesh, iparticle)
+            );
+        }
+    });
 }
 
-
-#define DEFINE_FOR_EACH_CANDIDATE_ANGULAR                                          \
-__device__ inline void set_angular_bounds(                                         \
-    const FLOAT *sposition,                                                        \
-    const MeshAttrs &mattrs,                                                       \
-    int *bounds)                                                                   \
-{                                                                                  \
-    FLOAT cth = sposition[2];                                                      \
-    FLOAT phi = atan2(sposition[1], sposition[0]);                                 \
-    if (phi < 0) phi += 2 * M_PI;                                                  \
-                                                                                   \
-    int icth = (cth >= 1)                                                          \
-        ? ((int)mattrs.meshsize[0] - 1)                                            \
-        : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);                             \
-    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);                       \
-                                                                                   \
-    FLOAT theta  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 0.5)) / mattrs.meshsize[0]);  \
-    FLOAT th_hi  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 0.0)) / mattrs.meshsize[0]);  \
-    FLOAT th_lo  = acos(-1.0 + 2.0 * ((FLOAT)(icth + 1.0)) / mattrs.meshsize[0]);  \
-    FLOAT phi_hi = 2 * M_PI * ((FLOAT)(iphi + 1.0) / mattrs.meshsize[1]);          \
-    FLOAT phi_lo = 2 * M_PI * ((FLOAT)(iphi + 0.0) / mattrs.meshsize[1]);          \
-    FLOAT smax   = acos(mattrs.smax);                                              \
-                                                                                   \
-    FLOAT cth_max, cth_min;                                                        \
-                                                                                   \
-    if (th_hi > M_PI - smax) {                                                     \
-        cth_min = -1;                                                              \
-        /* window may also wrap the north pole: cos(th_lo - smax) is even in its  \
-           argument and would describe a spurious southern cap instead */          \
-        cth_max = (th_lo < smax) ? (FLOAT)1. : cos(th_lo - smax);                  \
-        bounds[2] = 0;                                                             \
-        bounds[3] = (int)mattrs.meshsize[1] - 1;                                   \
-    }                                                                              \
-    else if (th_lo < smax) {                                                       \
-        cth_min = (th_hi + smax > M_PI) ? (FLOAT)-1. : cos(th_hi + smax);          \
-        cth_max = 1;                                                               \
-        bounds[2] = 0;                                                             \
-        bounds[3] = (int)mattrs.meshsize[1] - 1;                                   \
-    }                                                                              \
-    else {                                                                         \
-        FLOAT dphi;                                                                \
-        FLOAT calpha = cos(smax);                                                  \
-        cth_min = cos(th_hi + smax);                                               \
-        cth_max = cos(th_lo - smax);                                               \
-                                                                                   \
-        if (theta < 0.5 * M_PI) {                                                  \
-            FLOAT cth_lo = cos(th_lo);                                             \
-            dphi = acos(sqrt((calpha * calpha - cth_lo * cth_lo) /                 \
-                             (1 - cth_lo * cth_lo)));                              \
-        }                                                                          \
-        else {                                                                     \
-            FLOAT cth_hi2 = cos(th_hi);                                            \
-            dphi = acos(sqrt((calpha * calpha - cth_hi2 * cth_hi2) /               \
-                             (1 - cth_hi2 * cth_hi2)));                            \
-        }                                                                          \
-                                                                                   \
-        if (dphi < M_PI) {                                                         \
-            FLOAT phi_min = phi_lo - dphi;                                         \
-            FLOAT phi_max = phi_hi + dphi;                                         \
-            bounds[2] = (int)floor(0.5 * phi_min / M_PI * mattrs.meshsize[1]);     \
-            bounds[3] = (int)floor(0.5 * phi_max / M_PI * mattrs.meshsize[1]);     \
-        }                                                                          \
-        else {                                                                     \
-            bounds[2] = 0;                                                         \
-            bounds[3] = (int)mattrs.meshsize[1] - 1;                               \
-        }                                                                          \
-    }                                                                              \
-                                                                                   \
-    cth_min = MAX(cth_min, mattrs.boxcenter[0] - mattrs.boxsize[0] / 2.);          \
-    cth_max = MIN(cth_max, mattrs.boxcenter[0] + mattrs.boxsize[0] / 2.);          \
-                                                                                   \
-    bounds[0] = (int)(0.5 * (1 + cth_min) * mattrs.meshsize[0]);                   \
-    bounds[1] = (int)(0.5 * (1 + cth_max) * mattrs.meshsize[0]);                   \
-                                                                                   \
-    if (bounds[0] < 0) bounds[0] = 0;                                               \
-    if (bounds[1] >= (int)mattrs.meshsize[0]) {                                     \
-        bounds[1] = (int)mattrs.meshsize[0] - 1;                                   \
-    }                                                                              \
-}                                                                                   \
-template <typename Op>                                                               \
-__device__ inline void for_each_candidate_angular(                                   \
-    FLOAT *center_sposition,                                                         \
-    Mesh target_mesh,                                                                \
-    const MeshAttrs &target_mattrs,                                                  \
-    Op &op)                                                                          \
-{                                                                                   \
-    int bounds[2 * NDIM];                                                            \
-    set_angular_bounds(center_sposition, target_mattrs, bounds);                     \
-                                                                                    \
-    for (int icth = bounds[0]; icth <= bounds[1]; icth++) {                          \
-        int icth_n = icth * (int)target_mattrs.meshsize[1];                           \
-                                                                                    \
-        for (int iphi = bounds[2]; iphi <= bounds[3]; iphi++) {                      \
-            int iphi_true = wrap_periodic_int(iphi, (int)target_mattrs.meshsize[1]); \
-            int icell = iphi_true + icth_n;                                          \
-                                                                                    \
-            size_t np  = (size_t)target_mesh.nparticles[icell];                      \
-            size_t cum = target_mesh.cumnparticles[icell];                           \
-                                                                                    \
-            FLOAT *positions  = &(target_mesh.positions[NDIM * cum]);                \
-            FLOAT *spositions = &(target_mesh.spositions[NDIM * cum]);               \
-            FLOAT *values     = &(target_mesh.values[                                \
-                target_mesh.index_value.size * cum]);                                \
-                                                                                    \
-            for (size_t j = 0; j < np; j++) {                                        \
-                op(                                                                  \
-                    cum + j,                                                         \
-                    &(positions[NDIM * j]),                                          \
-                    &(spositions[NDIM * j]),                                         \
-                    &(values[target_mesh.index_value.size * j])                      \
-                );                                                                   \
-            }                                                                        \
-        }                                                                            \
-    }                                                                                \
-}                                                                                   \
-
-
-#define DEFINE_FOR_EACH_CANDIDATE_CARTESIAN                                        \
-__device__ inline void set_cartesian_bounds(                                       \
-    const FLOAT *position,                                                         \
-    const MeshAttrs &mattrs,                                                       \
-    int *bounds)                                                                   \
-{                                                                                  \
-    for (int axis = 0; axis < NDIM; axis++) {                                      \
-        int meshsize = (int)mattrs.meshsize[axis];                                 \
-        FLOAT offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;          \
-        int index = (int)floor(                                                    \
-            (position[axis] - offset) * meshsize / mattrs.boxsize[axis]);          \
-        /* clamped on a non-periodic mesh: wrapping puts the window of a */       \
-        /* particle outside this mesh's box on the far side (as CPU mesh.h) */    \
-        if (mattrs.periodic) index = wrap_periodic_int(index, meshsize);           \
-        else index = MIN(MAX(index, 0), meshsize - 1);                             \
-        int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);      \
-                                                                                   \
-        bounds[2 * axis]     = index - delta;                                      \
-        bounds[2 * axis + 1] = index + delta;                                      \
-                                                                                   \
-        if (mattrs.periodic == 0) {                                                \
-            bounds[2 * axis]     = MAX(bounds[2 * axis], 0);                      \
-            bounds[2 * axis + 1] = MIN(bounds[2 * axis + 1], meshsize - 1);        \
-        }                                                                          \
-        else if (2 * delta + 1 >= meshsize) {                                      \
-            bounds[2 * axis]     = 0;                                              \
-            bounds[2 * axis + 1] = meshsize - 1;                                   \
-        }                                                                          \
-    }                                                                              \
-}                                                                                  \
-template <typename Op>                                                               \
-__device__ inline void for_each_candidate_cartesian(                                 \
-    FLOAT *center_position,                                                          \
-    Mesh target_mesh,                                                                \
-    const MeshAttrs &target_mattrs,                                                  \
-    Op &op)                                                                          \
-{                                                                                   \
-    int bounds[2 * NDIM];                                                            \
-    set_cartesian_bounds(center_position, target_mattrs, bounds);                    \
-                                                                                    \
-    for (int ix = bounds[0]; ix <= bounds[1]; ix++) {                                \
-        int ix_n = wrap_periodic_int(ix, (int)target_mattrs.meshsize[0])             \
-                 * (int)target_mattrs.meshsize[2]                                    \
-                 * (int)target_mattrs.meshsize[1];                                   \
-                                                                                    \
-        for (int iy = bounds[2]; iy <= bounds[3]; iy++) {                            \
-            int iy_n = wrap_periodic_int(iy, (int)target_mattrs.meshsize[1])          \
-                     * (int)target_mattrs.meshsize[2];                               \
-                                                                                    \
-            for (int iz = bounds[4]; iz <= bounds[5]; iz++) {                        \
-                int iz_n = wrap_periodic_int(iz, (int)target_mattrs.meshsize[2]);     \
-                int icell = ix_n + iy_n + iz_n;                                      \
-                                                                                    \
-                size_t np  = (size_t)target_mesh.nparticles[icell];                  \
-                size_t cum = target_mesh.cumnparticles[icell];                       \
-                                                                                    \
-                FLOAT *positions  = &(target_mesh.positions[NDIM * cum]);            \
-                FLOAT *spositions = &(target_mesh.spositions[NDIM * cum]);           \
-                FLOAT *values     = &(target_mesh.values[                            \
-                    target_mesh.index_value.size * cum]);                            \
-                                                                                    \
-                for (size_t j = 0; j < np; j++) {                                    \
-                    op(                                                              \
-                        cum + j,                                                     \
-                        &(positions[NDIM * j]),                                      \
-                        &(spositions[NDIM * j]),                                     \
-                        &(values[target_mesh.index_value.size * j])                  \
-                    );                                                               \
-                }                                                                    \
-            }                                                                        \
-        }                                                                            \
-    }                                                                                \
-}                                                                                   \
-
-#define DEFINE_FOR_EACH_CANDIDATE                                                   \
-template <MESH_TYPE TARGET_MESH_TYPE, typename Op>                                   \
-__device__ inline void for_each_candidate(                                           \
-    FLOAT *center_position,                                                          \
-    FLOAT *center_sposition,                                                         \
-    Mesh target_mesh,                                                                \
-    const MeshAttrs &target_mattrs,                                                  \
-    Op &op)                                                                          \
-{                                                                                   \
-    if constexpr (TARGET_MESH_TYPE == MESH_ANGULAR) {                                \
-        for_each_candidate_angular(center_sposition, target_mesh, target_mattrs, op);\
-    } else if constexpr (TARGET_MESH_TYPE == MESH_CARTESIAN) {                       \
-        for_each_candidate_cartesian(center_position, target_mesh, target_mattrs, op);\
-    }                                                                                \
-}
-
-
-// DEFINE_ANGULAR_WEIGHT retired: get_interp_sep_index and
-// lookup_angular_weight now live in cmath.h, shared with the CPU
-// backend (as do search_bin_index / get_sep_bin_index).
-
-
-#endif
+}  // namespace cuda
+}  // namespace cucount

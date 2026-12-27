@@ -1,15 +1,13 @@
-#ifndef _CUCOUNT_LAYOUT_
-#define _CUCOUNT_LAYOUT_
+#pragma once
 
-// Output layout shared by the CUDA and CPU bindings: which named weight
-// channels a pair count produces (from the particles' IndexValue) and the
-// shape/size of the result. One definition, so the backends cannot disagree
-// on channel names or ordering.
+// The output layouts shared by the CUDA and CPU bindings, which give the
+// named weight channels a count produces and the shape of its result, and the
+// pole layouts the kernels read. One definition, so the backends cannot
+// disagree on channel names or ordering.
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,66 +16,34 @@
 #include "common.h"
 
 
-inline size_t get_count2_weight_names(
-    IndexValue index_value1,
-    IndexValue index_value2,
-    char names[][SIZE_NAME])
-{
-    int s1 = (index_value1.size_spin > 0);
-    int s2 = (index_value2.size_spin > 0);
-    size_t n = 1 + s1 + s2;
-
-    if (names == NULL) {
-        return n;
-    }
-
-    for (size_t i = 0; i < MAX_NWEIGHT; ++i) {
-        names[i][0] = '\0';
-    }
-
-    if (s1 && s2) {
-        strncpy(names[0], "weight_plus_plus", SIZE_NAME - 1);
-        strncpy(names[1], "weight_plus_cross", SIZE_NAME - 1);
-        strncpy(names[2], "weight_cross_cross", SIZE_NAME - 1);
-    }
-    else if (s1 ^ s2) {
-        strncpy(names[0], "weight_plus", SIZE_NAME - 1);
-        strncpy(names[1], "weight_cross", SIZE_NAME - 1);
-    }
-    else {
-        strncpy(names[0], "weight", SIZE_NAME - 1);
-    }
-
-    return n;
+// The named weight channels of a pair count: one without spin, (plus, cross)
+// with one spinning catalogue, (plus plus, plus cross, cross cross) with two.
+inline std::vector<std::string> get_count2_weight_names(const IndexValue& index_value1,
+                                                        const IndexValue& index_value2) {
+    const bool with_spin1 = index_value1.size_spin > 0, with_spin2 = index_value2.size_spin > 0;
+    if (with_spin1 && with_spin2) return {"weight_plus_plus", "weight_plus_cross", "weight_cross_cross"};
+    if (with_spin1 || with_spin2) return {"weight_plus", "weight_cross"};
+    return {"weight"};
 }
 
 
-struct Count2Layout {
-    size_t nweights;
+// The named, shaped result of a pair or triplet count: one array of the given
+// shape per weight channel, of size elements each.
+struct CountLayout {
     std::vector<std::string> names;
     std::vector<ssize_t> shape;
     size_t size;
 };
 
 
-inline Count2Layout get_count2_layout(
+// The layout of a pair count: its weight channels, of the split axis, if any,
+// then the bin axes.
+inline CountLayout get_count2_layout(
     const IndexValue index_value1,
     const IndexValue index_value2,
     const BinAttrs& battrs,
     const SplitAttrs& spattrs)
 {
-    char raw_names[MAX_NWEIGHT][SIZE_NAME];
-    const size_t nweights = get_count2_weight_names(
-        index_value1,
-        index_value2,
-        raw_names);
-
-    std::vector<std::string> names;
-    names.reserve(nweights);
-    for (size_t i = 0; i < nweights; ++i) {
-        names.emplace_back(raw_names[i]);
-    }
-
     std::vector<ssize_t> shape;
     if (spattrs.nsplits) {
         shape.push_back(static_cast<ssize_t>(spattrs.size));
@@ -88,32 +54,32 @@ inline Count2Layout get_count2_layout(
     }
 
     size_t size = 1;
-    for (ssize_t s : shape) {
-        size *= static_cast<size_t>(s);
+    for (ssize_t length : shape) {
+        size *= static_cast<size_t>(length);
     }
 
-    return {nweights, std::move(names), std::move(shape), size};
+    return {get_count2_weight_names(index_value1, index_value2), std::move(shape), size};
 }
 
 
-// The ell values a multipole axis names. Equivalent to the CUDA fill_ells,
-// kept here so the layout is computable without linking a CUDA object.
+// The ell values of a multipole axis, in the order they are listed.
 inline size_t fill_ells(const BinAttrs& battrs, int index, size_t* ells) {
-    const size_t ellmin = static_cast<size_t>(battrs.min[index]);
-    const size_t ellmax = static_cast<size_t>(battrs.max[index]);
-    const size_t ellstep = (battrs.bin[index] == BIN_LIN)
-        ? static_cast<size_t>(battrs.step[index]) : size_t{1};
-
-    if (ellstep == 0) return 0;
-    size_t nells = 0;
-    for (size_t ell = ellmin; ell <= ellmax; ell += ellstep) ells[nells++] = ell;
-    return nells;
+    for (size_t ill = 0; ill < battrs.shape[index]; ill++) ells[ill] = static_cast<size_t>(battrs.array[index][ill]);
+    return battrs.shape[index];
 }
 
 
-// Which multipoles a count2 asks for, and where they land. The kernels want
-// this resolved once on the host rather than re-derived per pair: the CUDA
-// backend copies it to constant memory, the CPU backend passes it down.
+// How a binned pair is accumulated, read off the axes after the leading
+// binned ones: plainly, onto the multipoles, onto the multipoles times the
+// spherical Bessel functions of k s, or, for axes no pair count serves, not at
+// all.
+enum class Count2Tail { None, Plain, Pole, KPole };
+
+
+// Which multipoles a count2 asks for, where they land, and what each pair
+// needs computed. The kernels want this resolved once on the host rather than
+// re-derived per pair: the CUDA backend copies it to constant memory, the CPU
+// backend passes it down.
 struct Count2PoleLayout {
     size_t nbins = 0;
     size_t csize = 0;
@@ -121,6 +87,14 @@ struct Count2PoleLayout {
     size_t nells = 0;
     size_t ells[MAX_POLE + 2] = {0};
     bool ells_even = false;
+    // The leading binned axes, those before the first multipole or k axis,
+    // and what follows them; nk is the number of k of a (k, pole) tail.
+    size_t nbinned = 0;
+    Count2Tail tail = Count2Tail::None;
+    size_t nk = 0;
+    // The pair variables the axes need, and their line of sight.
+    LOS_TYPE los = LOS_NONE;
+    bool required_s = false, required_mu = false, required_mu2 = false;
 };
 
 
@@ -131,26 +105,48 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
     Count2PoleLayout layout;
     layout.nbins = battrs.size;
     layout.split_size = spattrs.size;
-    layout.csize = get_count2_weight_names(index_value1, index_value2, NULL) *
-                   spattrs.size * battrs.size;
+    layout.csize = get_count2_weight_names(index_value1, index_value2).size() * spattrs.size * battrs.size;
 
     if (battrs.ndim > 0 && battrs.var[battrs.ndim - 1] == VAR_POLE) {
         const int ipole = static_cast<int>(battrs.ndim) - 1;
         layout.nells = fill_ells(battrs, ipole, layout.ells);
+        // set_legendre's closed forms serve any list of even multipoles.
+        layout.ells_even = layout.nells > 0 && std::all_of(layout.ells, layout.ells + layout.nells, [](size_t ell) { return ell % 2 == 0; });
+    }
 
-        if (layout.nells > 0) {
-            if (layout.nells == 1) {
-                layout.ells_even = (layout.ells[0] % 2 == 0);
-            }
-            else {
-                // A listed set of ells is stepped by one; only a (min, max,
-                // step) axis can promise an even step.
-                const size_t ellstep = (battrs.asize[ipole] == 0)
-                    ? static_cast<size_t>(battrs.step[ipole]) : size_t{1};
-                layout.ells_even = ((layout.ells[0] % 2 == 0) && (ellstep % 2 == 0));
-            }
+    size_t nbinned = 0;
+    while (nbinned < battrs.ndim && battrs.var[nbinned] != VAR_POLE && battrs.var[nbinned] != VAR_K) nbinned++;
+    layout.nbinned = nbinned;
+    if (nbinned == battrs.ndim) {
+        layout.tail = Count2Tail::Plain;
+    }
+    else if (nbinned + 1 == battrs.ndim && battrs.var[nbinned] == VAR_POLE) {
+        layout.tail = Count2Tail::Pole;
+    }
+    else if (nbinned + 2 == battrs.ndim && battrs.var[nbinned] == VAR_K && battrs.var[nbinned + 1] == VAR_POLE) {
+        layout.tail = Count2Tail::KPole;
+        layout.nk = battrs.shape[nbinned];
+    }
+
+    for (size_t idim = 0; idim < battrs.ndim; idim++) {
+        const VAR_TYPE var = battrs.var[idim];
+        if (var == VAR_S || var == VAR_K) layout.required_s = true;
+        if (var == VAR_MU || var == VAR_PI) {
+            layout.los = battrs.los[idim];
+            layout.required_mu = true;
+        }
+        if (var == VAR_RP) {
+            layout.los = battrs.los[idim];
+            layout.required_mu2 = true;
+        }
+        // Odd multipoles need the sign of mu.
+        if (var == VAR_POLE) {
+            layout.los = battrs.los[idim];
+            layout.required_mu2 = true;
+            if (!layout.ells_even) layout.required_mu = true;
         }
     }
+    layout.required_s |= layout.required_mu;
     return layout;
 }
 
@@ -159,19 +155,13 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
 // Triplet counts
 // ---------------------------------------------------------------------------
 
-// Which multipoles each leg of a triplet count projects onto: how many real
+// The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections.
+constexpr int COUNT3_MAX_NPROJS = MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1);
+
+// Which multipoles each leg of a triplet count projects onto, how many real
 // spherical-harmonic coefficients that is per leg, and how many survive the
 // contraction over m. nprojs == 0 means the plain, unprojected outer product
 // of the two separation histograms.
-#ifndef ELLMAX
-#define ELLMAX 7
-#endif
-#ifndef MMAX_SIZE
-#define MMAX_SIZE 8
-#endif
-// The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections
-#define COUNT3_MAX_NPROJS (MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1))
-
 struct Count3PoleLayout {
     size_t nbins = 0;
     size_t nprojs1 = 0;
@@ -201,7 +191,7 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
     const bool poles = (battrs12.ndim > 1 && battrs13.ndim > 1 && battrs23.ndim == 0
                         && battrs12.var[1] == VAR_POLE && battrs13.var[1] == VAR_POLE);
     if (!ells.empty() && !poles)
-        throw std::invalid_argument("count3close: ells needs the multipoles of the legs (1, 2) and (1, 3), and no (2, 3) axis");
+        throw std::invalid_argument("ells needs the multipoles of the legs (1, 2) and (1, 3), and no (2, 3) axis");
 
     if (battrs12.ndim == 0 || battrs13.ndim == 0) return layout;
 
@@ -213,7 +203,7 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
         return layout;
     }
 
-    if (battrs12.var[1] == VAR_POLE && battrs13.var[1] == VAR_POLE) {
+    if (poles) {
         layout.nells1 = fill_ells(battrs12, 1, layout.ells1);
         layout.nells2 = fill_ells(battrs13, 1, layout.ells2);
 
@@ -250,10 +240,10 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
             }
             const int mmax = std::min(ell1, ell2);
             if (start < 0 || std::abs(m) > mmax)
-                throw std::invalid_argument("count3close: the projection " + name + " is not among the multipoles of the legs (1, 2) and (1, 3)");
+                throw std::invalid_argument("the projection " + name + " is not among the multipoles of the legs (1, 2) and (1, 3)");
             const size_t iproj = static_cast<size_t>(start) + static_cast<size_t>(m >= 0 ? m : mmax - m);
             if (layout.output_index[iproj] >= 0)
-                throw std::invalid_argument("count3close: the projection " + name + " is given twice");
+                throw std::invalid_argument("the projection " + name + " is given twice");
             layout.output_index[iproj] = static_cast<int>(iell);
         }
         if (!ells.empty()) layout.nprojs = ells.size();
@@ -268,35 +258,25 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
 }
 
 
-// The named, shaped result: one "weight" channel, the non-pole axes of each
-// leg in order, then the flattened projection axis when there is one.
-struct Count3Layout {
-    size_t nweights;
-    std::vector<std::string> names;
-    std::vector<ssize_t> shape;
-    size_t size;
-};
-
-
-inline Count3Layout get_count3_layout(const BinAttrs& battrs12,
-                                          const BinAttrs& battrs13,
-                                          const BinAttrs& battrs23,
-                                          const std::vector<std::array<int, 3>>& ells = {}) {
-    const Count3PoleLayout proj = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
+// The layout of a triplet count: one "weight" channel, the non-pole axes of
+// each leg in order, then the flattened projection axis when there is one.
+inline CountLayout get_count3_layout(const BinAttrs& battrs12,
+                                     const BinAttrs& battrs13,
+                                     const BinAttrs& battrs23,
+                                     const std::vector<std::array<int, 3>>& ells = {}) {
+    const Count3PoleLayout pole_layout = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
 
     std::vector<ssize_t> shape;
-    for (const BinAttrs* b : {&battrs12, &battrs13, &battrs23}) {
-        for (size_t idim = 0; idim < b->ndim; ++idim) {
-            if (b->var[idim] == VAR_POLE) continue;
-            shape.push_back(static_cast<ssize_t>(b->shape[idim]));
+    for (const BinAttrs* battrs : {&battrs12, &battrs13, &battrs23}) {
+        for (size_t idim = 0; idim < battrs->ndim; ++idim) {
+            if (battrs->var[idim] == VAR_POLE) continue;
+            shape.push_back(static_cast<ssize_t>(battrs->shape[idim]));
         }
     }
-    if (proj.nprojs >= 1) shape.push_back(static_cast<ssize_t>(proj.nprojs));
+    if (pole_layout.nprojs >= 1) shape.push_back(static_cast<ssize_t>(pole_layout.nprojs));
 
     size_t size = 1;
-    for (ssize_t s : shape) size *= static_cast<size_t>(s);
+    for (ssize_t length : shape) size *= static_cast<size_t>(length);
 
-    return {1, {"weight"}, std::move(shape), size};
+    return {{"weight"}, std::move(shape), size};
 }
-
-#endif  // _CUCOUNT_LAYOUT_

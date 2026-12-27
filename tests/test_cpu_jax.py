@@ -24,8 +24,9 @@ import pytest
 jax = pytest.importorskip('jax')
 jax.config.update('jax_enable_x64', True)
 
+import cucount.numpy  # noqa: E402
 from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs,  # noqa: E402
-                           WeightAttrs, count2, count3, count3close, cpu_available)
+                           WeightAttrs, count2, count3, count3close, cpu_available, cpulib)
 
 try:
     import cucount.jax as cj
@@ -145,6 +146,64 @@ def test_count2_ffi_under_jit():
     close(got, want)
 
 
+def test_count2_ffi_keeps_its_settings_under_jit():
+    """Each call carries its own settings: two binnings traced into one jitted function, and a cached jitted
+    function run after a call with other settings, each count with their own edges.
+
+    The settings used to be staged in module globals at trace time and read at execution time, so both calls
+    of the jitted function counted with the edges staged last."""
+    pos1, w1 = catalog(31)
+    pos2, w2 = catalog(32)
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    all_edges = [SEDGES, SEDGES + 0.5 * SMAX]
+    wants = []
+    for edges in all_edges:
+        battrs = BinAttrs(s=edges)
+        wants.append(count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight'])
+
+    with on_cpu():
+        jparticles = (cj.Particles(pos1, w1), cj.Particles(pos2, w2))
+        settings = []
+        for edges in all_edges:
+            battrs = BinAttrs(s=edges)
+            settings.append((battrs, cj.MeshAttrs(*jparticles, battrs=battrs)))
+
+        def run(index):
+            battrs, mattrs = settings[index]
+            return cj.count2(*jparticles, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
+
+        both = jax.jit(lambda: (run(0), run(1)))()
+        first = jax.jit(lambda: run(0))
+        first()
+        run(1)
+        cached = first()
+    close(both[0], wants[0])
+    close(both[1], wants[1])
+    close(cached, wants[0])
+
+
+def test_count3close_ffi_keeps_its_settings_under_jit():
+    """As for count2: two count3close binnings traced into one jitted function each count with their own."""
+    cats = [sky_catalog(s, n=80) for s in (33, 34, 35)]
+    nparticles = [Particles(*c) for c in cats]
+    b12 = BinAttrs(s=np.linspace(10., 200., 4))
+    all_b13 = [BinAttrs(s=np.linspace(10., 400., 5)), BinAttrs(s=np.linspace(100., 500., 5))]
+    wants = []
+    for b13 in all_b13:
+        mkw = dict(mattrs1=MeshAttrs(*nparticles, battrs=b12), mattrs2=MeshAttrs(*nparticles, battrs=b12),
+                   mattrs3=MeshAttrs(*nparticles, battrs=b13))
+        wants.append(count3close(*nparticles, battrs12=b12, battrs13=b13, backend='cpu', **mkw)['weight'])
+
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        settings = [dict(battrs12=b12, battrs13=b13, mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
+                         mattrs2=cj.MeshAttrs(*jparticles, battrs=b12), mattrs3=cj.MeshAttrs(*jparticles, battrs=b13))
+                    for b13 in all_b13]
+        both = jax.jit(lambda: tuple(cj.count3close(*jparticles, backend='cpu', **kw)['weight'] for kw in settings))()
+    close(both[0], wants[0])
+    close(both[1], wants[1])
+
+
 def test_count2_ffi_with_selection_and_weights():
     """The staged attrs must survive the trip: selection, and a negative weight."""
     pos1, w1 = sky_catalog(5, n=300)
@@ -196,6 +255,36 @@ def test_count3_ffi_matches_numpy(ells):
                    mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
                    mattrs3=cj.MeshAttrs(*jparticles, battrs=b13))
         got = cj.count3(*jparticles, battrs12=b12, battrs13=b13, backend="cpu",
+                        **jkw)["weight"]
+    close(got, want)
+
+
+@pytest.mark.parametrize('same_catalogue', [False, True])
+def test_count3_ffi_projection_list_matches_numpy(same_catalogue):
+    """A list of projections, and the same catalogue on both legs, staged through the FFI.
+
+    The oracle passes catalogue 3 as an object of its own, so that it takes the general path.
+    """
+    cats = [sky_catalog(s, n=80) for s in (17, 18, 19)]
+    if same_catalogue:
+        cats[2] = cats[1]
+    b12 = BinAttrs(s=np.linspace(10., 400., 5), pole=(np.arange(3), 'firstpoint'))
+    projections = [(2, 2, -1), (0, 0, 0), (2, 0, 0), (1, 1, 1)]
+
+    nparticles = [Particles(*c) for c in cats]
+    mkw = dict(mattrs1=MeshAttrs(*nparticles, battrs=b12),
+               mattrs2=MeshAttrs(*nparticles, battrs=b12),
+               mattrs3=MeshAttrs(*nparticles, battrs=b12))
+    want = count3(*nparticles, battrs12=b12, battrs13=b12, ells=projections, backend='cpu', **mkw)['weight']
+
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        if same_catalogue:
+            jparticles[2] = jparticles[1]
+        jkw = dict(mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
+                   mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
+                   mattrs3=cj.MeshAttrs(*jparticles, battrs=b12))
+        got = cj.count3(*jparticles, battrs12=b12, battrs13=b12, ells=projections, backend="cpu",
                         **jkw)["weight"]
     close(got, want)
 
@@ -255,9 +344,6 @@ def test_unknown_backend_is_rejected():
     mattrs = cj.MeshAttrs(*p, battrs=battrs)
     with pytest.raises(ValueError, match='backend must be one of'):
         cj.count2(*p, battrs=battrs, mattrs=mattrs, backend='gpu')
-    # compare mode belongs to the numpy frontend; a traced computation runs one
-    with pytest.raises(ValueError, match='numpy-frontend mode'):
-        cj.count2(*p, battrs=battrs, mattrs=mattrs, backend='compare')
 
 
 def test_cpu_nthreads_default_and_override(monkeypatch):
@@ -267,8 +353,9 @@ def test_cpu_nthreads_default_and_override(monkeypatch):
     never called set_cpu_nthreads ran single-threaded without a word.
     """
     staged = []
-    real = cj.ffi_cpulib.set_nthreads
-    monkeypatch.setattr(cj.ffi_cpulib, 'set_nthreads', lambda n: (staged.append(n), real(n)))
+    real = cj.ffi_cpulib.count2_request
+    monkeypatch.setattr(cj.ffi_cpulib, 'count2_request',
+                        lambda *args, **kwargs: (staged.append(kwargs['nthreads']), real(*args, **kwargs))[1])
     pos, w = catalog(23, n=100)
     battrs = BinAttrs(s=SEDGES)
     ndevices = len(jax.local_devices(backend='cpu'))
@@ -351,8 +438,12 @@ def test_count2_sharded_over_cpu_devices(battrs_kind):
 
 
 @pytest.mark.skipif(NDEVICES < 2, reason='needs at least 2 jax CPU devices')
-def test_count3_sharded_over_cpu_devices():
+@pytest.mark.parametrize('same_catalogue', [False, True])
+def test_count3_sharded_over_cpu_devices(same_catalogue):
+    """Catalogue 1 sharded; with same_catalogue, catalogue 2 is catalogue 3 too, replicated, binned once."""
     cats = [sky_catalog(s, n=80) for s in (20, 21, 22)]
+    if same_catalogue:
+        cats[2] = cats[1]
     e12 = np.linspace(10., 400., 5)
     b12, b13 = BinAttrs(s=e12), BinAttrs(s=e12)
 
@@ -368,9 +459,100 @@ def test_count3_sharded_over_cpu_devices():
         jparticles = [cj.Particles(place(mesh, pos, shard=(i == 0)),
                                    place(mesh, w, shard=(i == 0)), sharding_mesh=mesh)
                       for i, (pos, w) in enumerate(cats)]
+        if same_catalogue:
+            jparticles[2] = jparticles[1]
         got = cj.count3(*jparticles, battrs12=b12, battrs13=b13, backend='cpu',
                         mattrs1=cj.MeshAttrs(*jparticles, battrs=b12),
                         mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
                         mattrs3=cj.MeshAttrs(*jparticles, battrs=b13),
                         sharding_mesh=mesh)['weight']
+    close(got, want)
+
+
+def narrowest_isa():
+    """The narrowest attainable Highway target: always compiled in, so a safe pin."""
+    return cpulib.available_targets()[-1]
+
+
+@pytest.mark.parametrize('key', ['nthreads', 'isa', 'scatter', 'float32'])
+def test_count2_ffi_tuning_matches_numpy(key):
+    """Each tuning key of the CPU backend gives the counts of the numpy frontend with the same key."""
+    tuning = {key: {'nthreads': 2, 'isa': narrowest_isa(), 'scatter': 'binmajor', 'float32': True}[key]}
+    pos1, w1 = catalog(41)
+    pos2, w2 = catalog(42)
+    battrs = BinAttrs(s=SEDGES, mu=(np.linspace(-1., 1., 5), 'midpoint'))
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    want = count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu',
+                  tuning=tuning)['weight']
+
+    with on_cpu():
+        jparticles = (cj.Particles(pos1, w1), cj.Particles(pos2, w2))
+        got = cj.count2(*jparticles, battrs=battrs, mattrs=cj.MeshAttrs(*jparticles, battrs=battrs), backend='cpu',
+                        tuning=tuning)['weight']
+    close(got, want)
+
+
+@pytest.mark.parametrize('name', ['count3', 'count3close'])
+def test_triplet_ffi_tuning_matches_numpy(name):
+    """The tuning keys of the triplet counts, the threads and the Highway target, as for count2."""
+    tuning = {'nthreads': 2, 'isa': narrowest_isa()}
+    cats = [sky_catalog(seed, n=60) for seed in (43, 44, 45)]
+    b12 = b13 = BinAttrs(s=np.linspace(10., 400., 5))
+    nparticles = [Particles(*cat) for cat in cats]
+    want = getattr(cucount.numpy, name)(*nparticles, battrs12=b12, battrs13=b13, backend='cpu', tuning=tuning,
+                                        mattrs1=MeshAttrs(*nparticles, battrs=b12), mattrs2=MeshAttrs(*nparticles, battrs=b12),
+                                        mattrs3=MeshAttrs(*nparticles, battrs=b13))['weight']
+
+    with on_cpu():
+        jparticles = [cj.Particles(*cat) for cat in cats]
+        got = getattr(cj, name)(*jparticles, battrs12=b12, battrs13=b13, backend='cpu', tuning=tuning,
+                                mattrs1=cj.MeshAttrs(*jparticles, battrs=b12), mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
+                                mattrs3=cj.MeshAttrs(*jparticles, battrs=b13))['weight']
+    close(got, want)
+
+
+def test_ffi_tuning_is_refused_as_by_numpy():
+    """An unknown key, a count2 key on a triplet count and an unknown ISA are refused before the call."""
+    pos, w = catalog(46, n=100)
+    battrs = BinAttrs(s=SEDGES)
+    with on_cpu():
+        particles = (cj.Particles(pos, w), cj.Particles(pos, w))
+        kw = dict(battrs=battrs, mattrs=cj.MeshAttrs(*particles, battrs=battrs), backend='cpu')
+        with pytest.raises(ValueError, match='unknown keys'):
+            cj.count2(*particles, tuning={'nblocks': 4}, **kw)
+        with pytest.raises(ValueError, match='unknown or unavailable'):
+            cj.count2(*particles, tuning={'isa': 'NOT_AN_ISA'}, **kw)
+        with pytest.raises(ValueError, match='unknown keys'):
+            cj.count3(*particles, particles[0], battrs12=battrs, battrs13=battrs, backend='cpu',
+                      tuning={'scatter': 'binmajor'})
+
+
+def test_ffi_handler_refuses_an_unknown_isa(monkeypatch):
+    """With the frontend check stepped over, the handler refuses the ISA it cannot pin, as the numpy binding does."""
+    monkeypatch.setattr(cucount.numpy.cpulib, 'available_targets', lambda: ['NOT_AN_ISA'])
+    pos, w = catalog(47, n=100)
+    battrs = BinAttrs(s=SEDGES)
+    with on_cpu():
+        particles = (cj.Particles(pos, w), cj.Particles(pos, w))
+        with pytest.raises(Exception, match='unknown or unavailable'):
+            counts = cj.count2(*particles, battrs=battrs, mattrs=cj.MeshAttrs(*particles, battrs=battrs), backend='cpu',
+                               tuning={'isa': 'NOT_AN_ISA'})
+            counts['weight'].block_until_ready()
+
+
+@pytest.mark.skipif(NDEVICES < 2, reason='needs at least 2 jax CPU devices')
+def test_count2_sharded_with_a_pinned_isa():
+    """One FFI call per device, each pinning the Highway target: the pins take turns."""
+    pos1, w1 = catalog(48)
+    pos2, w2 = catalog(49)
+    battrs = BinAttrs(s=SEDGES)
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    want = count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight']
+
+    mesh = cpu_mesh()
+    with mesh:
+        jparticles = (cj.Particles(place(mesh, pos1), place(mesh, w1), sharding_mesh=mesh),
+                      cj.Particles(place(mesh, pos2, shard=False), place(mesh, w2, shard=False), sharding_mesh=mesh))
+        got = cj.count2(*jparticles, battrs=battrs, mattrs=cj.MeshAttrs(*jparticles, battrs=battrs), backend='cpu',
+                        tuning={'isa': narrowest_isa()}, sharding_mesh=mesh)['weight']
     close(got, want)

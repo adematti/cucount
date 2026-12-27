@@ -1,23 +1,15 @@
-import operator
-import functools
-from functools import partial
+import math
+import sys
 
 import numpy as np
 from scipy import special
 
-from cucount.numpy import Particles, BinAttrs, WeightAttrs, MeshAttrs, symmetrize_poles
-
-
-prod = partial(functools.reduce, operator.mul)
+from cucount.numpy import Particles, BinAttrs, WeightAttrs, MeshAttrs, symmetrize_poles, _get_ells
 
 
 def _use_jax(particles):
-    try:
-        from cucount.jax import Particles
-        use_jax = isinstance(particles, Particles)
-    except:
-        use_jax = False
-    return use_jax
+    """Return whether ``particles`` come from :mod:`cucount.jax`, which is then already imported."""
+    return 'cucount.jax' in sys.modules and isinstance(particles, sys.modules['cucount.jax'].Particles)
 
 
 def _get_coords_edges(battrs, suffix=''):
@@ -26,7 +18,6 @@ def _get_coords_edges(battrs, suffix=''):
     coords, edges = battrs.coords(coord_names), battrs.edges(coord_names)
     coords = {f'{name}{suffix}': coord for name, coord in zip(coord_names, coords)}
     edges = {f'{name}{suffix}_edges': edge for name, edge in zip(coord_names, edges)}
-    from cucount.numpy import _get_ells
     ells = _get_ells(battrs)
     return coords, edges, ells
 
@@ -57,7 +48,7 @@ def compute_norm2(*particles: Particles, wattrs: WeightAttrs=None, masks=None, r
         weights1 = [w * m for w, m in zip(weights1, masks)]
 
     sum_weights1 = [w.sum() for w in weights1]
-    norm = prod(sum_weights1)
+    norm = math.prod(sum_weights1)
 
     if autocorr:
         weights2 = wattrs(*(particles[:1] * 2))
@@ -77,13 +68,13 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
     Parameters
     ----------
     *particles : Particles
-        Exactly two Particles instances to correlate (positions, optional weights1/spin/bitwise).
+        Exactly two Particles instances to correlate (positions, optional weights/spin/bitwise).
         If from :mod:`cucount.jax`, use corresponding :func:`cucount.jax.count2`.
     battrs : BinAttrs
         Binning specification (edges/shape) for the pair counts.
     wattrs : WeightAttrs, optional
         Weight attributes (spin, angular, bitwise). If None, a default WeightAttrs()
-        (no weights1) is used.
+        (no weights) is used.
     sattrs : SelectionAttrs, optional
         Selection attributes to restrict pairs. If None, defaults to SelectionAttrs().
     spattrs : SplitAttrs, optional
@@ -108,7 +99,8 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
     else:
         from cucount.numpy import count2
     raw_counts = count2(*(particles * 2 if autocorr else particles), battrs=battrs, wattrs=wattrs, **kwargs)
-    weights2 = wattrs(*(particles[:1] * 2))
+    # Weights of the self pairs, which an auto-correlation removes
+    if autocorr: weights2 = wattrs(*(particles[:1] * 2))
     # input_norm, just in case norm happens to be 0
     input_norm = norm
 
@@ -125,7 +117,7 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
             zero_masks.append(mask)
             coord_names.append(name)
 
-    zero = prod(np.meshgrid(*zero_masks, indexing='ij'))
+    zero = math.prod(np.meshgrid(*zero_masks, indexing='ij'))
 
     with_jackknife = bool(particles[0].index_value('split'))
 
@@ -208,7 +200,7 @@ def _count3_to_lsstypes(counts: np.ndarray, norm: np.ndarray, battrs12=None, bat
     coords = coords12 | coords13
     edges = edges12 | edges13
     if battrs23 is not None:
-        coords23, edges23, ells23 = _get_coords_edges(battrs23, suffix='3')
+        coords23, edges23, _ = _get_coords_edges(battrs23, suffix='3')
         coords = coords | coords23
         edges = edges | edges23
     names = list(coords)
@@ -242,7 +234,7 @@ def compute_norm3(*particles: Particles, wattrs: WeightAttrs=None, return_sum_we
         # because padding gives (0, 1, 1)
         norm = sum_weights1[0] * (sum_weights1[1]**2 - sum_weights2[1])
     else:
-        norm = prod(sum_weights1)
+        norm = math.prod(sum_weights1)
 
     if return_sum_weights:
         return norm, sum_weights1
@@ -317,6 +309,7 @@ def count3(*particles: Particles,
            battrs13: BinAttrs,
            wattrs: WeightAttrs=None,
            norm=None,
+           ells=None,
            **kwargs):
     """
     Perform factorized triplet counts using the native cucount library,
@@ -346,6 +339,9 @@ def count3(*particles: Particles,
     wattrs : WeightAttrs, optional
         Weight attributes. If ``None``, a default :class:`WeightAttrs`
         is used.
+    ells : list of tuples, optional
+        Multipoles :math:`(\\ell_1, \\ell_2, m)`, :math:`m \\geq 0`, of the Slepian basis to compute, among the products of the multipoles of
+        ``battrs12`` and ``battrs13``. If ``None``, all of them.
     **kwargs
         Optional arguments forwarded to :func:`cucount.numpy.count3`
         or :func:`cucount.jax.count3`.
@@ -356,6 +352,8 @@ def count3(*particles: Particles,
         Three-point counts in :mod:`lsstypes` format.
     """
     input_norm = norm
+    if ells is not None and any(m < 0 for ell1, ell2, m in ells):
+        raise ValueError('the lsstypes counts keep the real parts only: ells must have m >= 0')
 
     if wattrs is None:
         wattrs = WeightAttrs()
@@ -368,7 +366,7 @@ def count3(*particles: Particles,
 
     raw_counts = count3(
         *(particles + (particles[-1],) * (3 - len(particles))),
-        battrs12=battrs12, battrs13=battrs13, wattrs=wattrs, **kwargs)
+        battrs12=battrs12, battrs13=battrs13, wattrs=wattrs, ells=ells, **kwargs)
 
     norm, sum_weights1 = compute_norm3(*particles, wattrs=wattrs, return_sum_weights=True)
     if input_norm is not None:
@@ -376,7 +374,7 @@ def count3(*particles: Particles,
 
     result = {}
     for key, counts in raw_counts.items():
-        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles)
+        result[key] = _count3_to_lsstypes(counts=counts, norm=norm, battrs12=battrs12, battrs13=battrs13, attrs=dict(wsum=sum_weights1), symmetrize_poles=symmetrize_poles, ells=ells)
 
     return result
 

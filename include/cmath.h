@@ -6,28 +6,28 @@
 // one-source home for the math where correctness bugs hide; each backend keeps
 // its own parallelization idiom around it.
 
-#ifndef _CUCOUNT_CMATH_
-#define _CUCOUNT_CMATH_
+#pragma once
 
+// CUCOUNT_EXEC_CHECK_DISABLE, before a __host__ __device__ template that a
+// kernel instantiates with device-only callables, silences nvcc's warning that
+// its host side would call them.
 #ifdef __CUDACC__
 #define CUCOUNT_HOST_DEVICE __host__ __device__
+#define CUCOUNT_EXEC_CHECK_DISABLE _Pragma("nv_exec_check_disable")
 #include <math.h>
 #else
 #define CUCOUNT_HOST_DEVICE
+#define CUCOUNT_EXEC_CHECK_DISABLE
 #include <cmath>
-// The shared descriptors (LOS_TYPE, IndexValue, BitwiseWeight) come from
-// common.h, whose CUDA include must be skipped in a CUDA-free consumer.
-#ifndef CUCOUNT_NO_CUDA
-#define CUCOUNT_NO_CUDA
 #endif
-#endif
+#include <string.h>
 #include "common.h"
 
 // 64-bit popcount on either side of the fence.
 #if defined(__CUDA_ARCH__)
 #define CUCOUNT_POPCOUNT(x) __popcll(x)
 #else
-#define CUCOUNT_POPCOUNT(x) __builtin_popcountll((unsigned long long)(x))
+#define CUCOUNT_POPCOUNT(x) __builtin_popcountll(static_cast<unsigned long long>(x))
 #endif
 
 // Loop unrolling hint: meaningful under nvcc, silently absent on the host.
@@ -48,6 +48,7 @@ using std::atan2;
 using std::log;
 using std::floor;
 using std::fabs;
+using std::acos;
 #endif
 
 // Legendre polynomials P_ell(mu) for ellmin <= ell <= ellmax. The even-only
@@ -96,9 +97,7 @@ CUCOUNT_HOST_DEVICE inline void set_legendre(Float *legendre_cache, int ellmin, 
 }
 
 
-#ifndef BESSEL_XMIN
-#define BESSEL_XMIN 0.1
-#endif
+constexpr double BESSEL_XMIN = 0.1;
 
 // Spherical Bessel j_ell(x), even ell up to 4; series expansion below
 // BESSEL_XMIN where the closed forms lose precision to cancellation.
@@ -145,8 +144,8 @@ CUCOUNT_HOST_DEVICE inline Float get_bessel(int ell, Float x) {
 // `spin` times the position angle of r2 seen from r1. Both backends call this
 // with (r1, r2) in the same order for either particle's components.
 //
-// A particle exactly at a pole has no defined east; like the historical CUDA
-// code, the projection then returns non-finite values rather than guessing.
+// A particle exactly at a pole has no defined east: the projection then
+// returns non-finite values rather than guessing.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
     const Float *r1,
@@ -165,8 +164,6 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
             zhat[0] * r1[1] - zhat[1] * r1[0]
         };
 
-        // Full-precision normalization (the pre-extraction CUDA code used
-        // rsqrtf here, truncating the double path to float precision).
         Float east_norm = Float(1) / sqrt(east[0] * east[0] + east[1] * east[1] + east[2] * east[2]);
         east[0] *= east_norm;
         east[1] *= east_norm;
@@ -180,15 +177,16 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
 
         Float dot12 = r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2];
 
-        Float p[3] = {
+        // The direction of r2 in the tangent plane at r1, and its east and north components.
+        Float tangent[3] = {
             r2[0] - dot12 * r1[0],
             r2[1] - dot12 * r1[1],
             r2[2] - dot12 * r1[2]
         };
 
-        Float pe = p[0] * east[0] + p[1] * east[1] + p[2] * east[2];
-        Float pn = p[0] * north[0] + p[1] * north[1] + p[2] * north[2];
-        Float phi = atan2(pe, pn);
+        Float tangent_east = tangent[0] * east[0] + tangent[1] * east[1] + tangent[2] * east[2];
+        Float tangent_north = tangent[0] * north[0] + tangent[1] * north[1] + tangent[2] * north[2];
+        Float phi = atan2(tangent_east, tangent_north);
 
         Float sphi = sin(spin * phi);
         Float cphi = cos(spin * phi);
@@ -202,114 +200,32 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
     }
 }
 
-// 3-vector helpers with the same accumulation order as the historical
-// macro-generated dot()/addition(), so extractions built on them are
-// bit-for-bit refactors on the CUDA side.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float dot3(const Float *position1, const Float *position2) {
-    Float d = (Float)0.;
+    Float dot = static_cast<Float>(0.);
     for (size_t axis = 0; axis < 3; axis++) {
-        d += position1[axis] * position2[axis];
+        dot += position1[axis] * position2[axis];
     }
-    return d;
+    return dot;
 }
 
 
-template <typename Float>
-CUCOUNT_HOST_DEVICE inline void add3(Float *add, const Float *position1, const Float *position2) {
-    for (size_t axis = 0; axis < 3; axis++) {
-        add[axis] = position1[axis] + position2[axis];
-    }
+// A 64-bit integer column, which rides the double-valued wire format
+// reinterpreted, copied rather than cast on the host to respect aliasing.
+CUCOUNT_HOST_DEVICE inline long get_packed_long(const double *value) {
+#if defined(__CUDA_ARCH__)
+    return *reinterpret_cast<const long *>(value);
+#else
+    long packed;
+    memcpy(&packed, value, sizeof(long));
+    return packed;
+#endif
 }
 
 
-// The per-pair line-of-sight geometry, lifted verbatim from the CUDA
-// add_weight2: given the (already periodic-wrapped) separation diff and the
-// unit-sphere / cartesian positions, fill mu (when required_mu) and mu2.
-// Coincident points (s2 == 0) take mu = mu2 = 0 by convention.
-template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_pair_mu(
-    const Float *diff,
-    const Float *sposition1,
-    const Float *sposition2,
-    const Float *position1,
-    const Float *position2,
-    LOS_TYPE los,
-    Float s,
-    Float s2,
-    bool required_mu,
-    Float *mu,
-    Float *mu2)
-{
-    Float d = 0.;
-
-    if (los == LOS_FIRSTPOINT) {
-        d = dot3(diff, sposition1);
-
-        if (required_mu) {
-            *mu = d / s;
-        }
-        else {
-            *mu2 = (d * d) / s2;
-        }
-    }
-    else if (los == LOS_ENDPOINT) {
-        d = dot3(diff, sposition2);
-
-        if (required_mu) {
-            *mu = d / s;
-        }
-        else {
-            *mu2 = (d * d) / s2;
-        }
-    }
-    else if (los == LOS_MIDPOINT) {
-        Float vlos[3];
-        add3(vlos, position1, position2);
-
-        d = dot3(diff, vlos);
-
-        if (required_mu) {
-            *mu = d / sqrt(dot3(vlos, vlos)) / s;
-        }
-        else {
-            *mu2 = d * d / dot3(vlos, vlos) / s2;
-        }
-    }
-    else {
-        if (los == LOS_X) {
-            d = diff[0];
-        }
-        else if (los == LOS_Y) {
-            d = diff[1];
-        }
-        else if (los == LOS_Z) {
-            d = diff[2];
-        }
-
-        if (required_mu) {
-            *mu = d / s;
-        }
-        else {
-            *mu2 = (d * d) / s2;
-        }
-    }
-
-    if (required_mu) {
-        *mu2 = (*mu) * (*mu);
-    }
-
-    if (s2 == 0) {
-        *mu = 0.;
-        *mu2 = 0.;
-    }
-}
-
-
-// PIP pair weight from bitwise realizations, lifted verbatim from the CUDA
-// add_weight2. The values are reinterpreted as 64-bit integers, so this
-// expects Float = double (the wire format); a float32 caller must widen its
-// bitwise columns first.
+// The PIP weight of a pair from its bitwise realizations. The values are
+// reinterpreted as 64-bit integers, so Float must be double (the wire
+// format), and a float32 caller widens its bitwise columns first.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     const Float *value1,
@@ -327,11 +243,8 @@ CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     for (size_t iweight = 0;
          iweight < index_value1.size_bitwise_weight;
          iweight++) {
-        long bweight1 =
-            *((const long *) &(value1[index_value1.start_bitwise_weight + iweight]));
-
-        long bweight2 =
-            *((const long *) &(value2[index_value2.start_bitwise_weight + iweight]));
+        long bweight1 = get_packed_long(&value1[index_value1.start_bitwise_weight + iweight]);
+        long bweight2 = get_packed_long(&value2[index_value2.start_bitwise_weight + iweight]);
 
         nbits += CUCOUNT_POPCOUNT(bweight1 & bweight2);
 
@@ -354,10 +267,9 @@ CUCOUNT_HOST_DEVICE inline Float pair_bitwise_weight(
     return pair_bweight;
 }
 
-// Bin/lookup index searches and the angular-weight interpolation, lifted
-// verbatim from the historical macro-generated CUDA code (double, the wire
-// format). The angular axes arrive from Python already converted to
-// ascending cos(theta), so callers feed dot(r1, r2) directly.
+// Bin and lookup index searches, and the angular-weight interpolation. The
+// angular axes arrive from Python already converted to ascending cos(theta),
+// so callers pass dot(r1, r2) directly.
 
 CUCOUNT_HOST_DEVICE inline int search_bin_index(
     double value,
@@ -385,14 +297,19 @@ CUCOUNT_HOST_DEVICE inline int search_bin_index(
 }
 
 
+// closed: the last bin includes its upper edge, as the mu axis does, so that
+// a pair along the line of sight (mu = 1 from one end, -1 from the other) is
+// counted from both ends.
 CUCOUNT_HOST_DEVICE inline int get_sep_bin_index(
     double value,
     const double *sep,
     int shape,
     BIN_TYPE bin,
-    bool sep_is_edges)
+    bool sep_is_edges,
+    bool closed = false)
 {
     const int nbins = sep_is_edges ? shape : shape - 1;
+    if (closed && nbins > 0 && value == sep[nbins]) return nbins - 1;
 
     if (bin == BIN_CUSTOM) {
         return search_bin_index(value, sep, nbins);
@@ -405,18 +322,44 @@ CUCOUNT_HOST_DEVICE inline int get_sep_bin_index(
 
     if (bin == BIN_LIN) {
         const double step = sep[1] - sep[0];
-        int ibin = (int)floor((value - min) / step);
+        int ibin = static_cast<int>(floor((value - min) / step));
         return (ibin >= 0 && ibin < nbins) ? ibin : -1;
     }
 
     if (bin == BIN_LOG) {
         if (value <= 0.) return -1;
         const double logstep = log(sep[1] / sep[0]);
-        int ibin = (int)floor(log(value / min) / logstep);
+        int ibin = static_cast<int>(floor(log(value / min) / logstep));
         return (ibin >= 0 && ibin < nbins) ? ibin : -1;
     }
 
     return -1;
+}
+
+
+// Within this of the cosine of a theta edge, cos(theta) and theta can round
+// to different sides of it (by ~1e-15 at most): get_cos_theta_bin leaves the
+// bin to the arccosine there.
+constexpr double kCosThetaGuard = 16. * 2.220446049250313e-16;
+
+// The bin of cos(theta) along a theta axis of nbins bins, its edges (in
+// degrees, binned bin_type) and their cosines cos_edges (decreasing): by
+// bisection of the cosines, without an arccosine, except within
+// kCosThetaGuard of an edge's cosine, where the arccosine and
+// get_sep_bin_index decide, so that the bin is always the one they give.
+// -1 outside the bins.
+CUCOUNT_HOST_DEVICE inline int get_cos_theta_bin(double costheta, const double *cos_edges, const double *edges, int nbins,
+                                                 BIN_TYPE bin_type) {
+    if (costheta > cos_edges[0] + kCosThetaGuard || costheta < cos_edges[nbins] - kCosThetaGuard) return -1;
+    int lo = 0, hi = nbins;
+    while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (costheta <= cos_edges[mid]) lo = mid;
+        else hi = mid;
+    }
+    if (fabs(costheta - cos_edges[lo]) <= kCosThetaGuard || fabs(costheta - cos_edges[lo + 1]) <= kCosThetaGuard)
+        return get_sep_bin_index(acos(costheta) / DTORAD, edges, nbins, bin_type, true);
+    return lo;
 }
 
 
@@ -446,38 +389,45 @@ CUCOUNT_HOST_DEVICE inline int get_interp_sep_index(
 }
 
 
-// Angular (PIP) upweight: multilinear interpolation over `sep` axes,
+// Where cos(theta) falls along axis idim of the angular (PIP) upweight table:
+// the bin of an `edges` axis, or for a `sep` axis the point below it, with in
+// frac the fraction of the way to the next one (0 for an `edges` axis); -1
+// outside the tabulated range.
+CUCOUNT_HOST_DEVICE inline int angular_weight_index(
+    double costheta,
+    const AngularWeight& angular,
+    int idim,
+    double *frac)
+{
+    if (angular.sep_is_edges[idim]) {
+        *frac = 0.;
+        return get_sep_bin_index(
+            costheta,
+            angular.sep[idim],
+            static_cast<int>(angular.shape[idim]),
+            angular.bin[idim],
+            true);
+    }
+    return get_interp_sep_index(
+        costheta,
+        angular.sep[idim],
+        static_cast<int>(angular.shape[idim]),
+        angular.bin[idim],
+        frac);
+}
+
+
+// The angular upweight at the indices and fractions angular_weight_index
+// gives along each axis: multilinear interpolation over `sep` axes,
 // piecewise-constant over `edges` axes, 1 outside the tabulated range.
 template <int ND>
-CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
-    const double (&costheta)[ND],
+CUCOUNT_HOST_DEVICE inline double angular_weight_at(
+    const int (&i0)[ND],
+    const double (&frac)[ND],
     const AngularWeight& angular)
 {
-    if (!angular.weight) return 1.;
-
-    int i0[ND];
-    double frac[ND];
-
     CUCOUNT_UNROLL
     for (int idim = 0; idim < ND; idim++) {
-        if (angular.sep_is_edges[idim]) {
-            i0[idim] = get_sep_bin_index(
-                costheta[idim],
-                angular.sep[idim],
-                (int) angular.shape[idim],
-                angular.bin[idim],
-                true);
-            frac[idim] = 0.;
-        }
-        else {
-            i0[idim] = get_interp_sep_index(
-                costheta[idim],
-                angular.sep[idim],
-                (int) angular.shape[idim],
-                angular.bin[idim],
-                &frac[idim]);
-        }
-
         if (i0[idim] < 0) return 1.;
     }
 
@@ -493,7 +443,7 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 
         CUCOUNT_UNROLL
         for (int idim = 0; idim < ND; idim++) {
-            idx = idx * (size_t) angular.shape[idim] + (size_t) i0[idim];
+            idx = idx * static_cast<size_t>(angular.shape[idim]) + static_cast<size_t>(i0[idim]);
         }
 
         return angular.weight[idx];
@@ -518,7 +468,7 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
                     : (1. - frac[idim]);
             }
 
-            idx = idx * (size_t) angular.shape[idim] + (size_t) ibin;
+            idx = idx * static_cast<size_t>(angular.shape[idim]) + static_cast<size_t>(ibin);
         }
 
         result += wcorner * angular.weight[idx];
@@ -528,44 +478,57 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 }
 
 
+// Angular (PIP) upweight at the given cos(theta), one per axis of the table
+// (see angular_weight_index and angular_weight_at).
+template <int ND>
+CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
+    const double (&costheta)[ND],
+    const AngularWeight& angular)
+{
+    if (!angular.weight) return 1.;
+
+    int i0[ND];
+    double frac[ND];
+
+    CUCOUNT_UNROLL
+    for (int idim = 0; idim < ND; idim++) {
+        i0[idim] = angular_weight_index(costheta[idim], angular, idim, &frac[idim]);
+        if (i0[idim] < 0) return 1.;
+    }
+
+    return angular_weight_at<ND>(i0, frac, angular);
+}
+
+
 
 // ---------------------------------------------------------------------------
-// Triplet math: the local line-of-sight frame and the real spherical-harmonic
-// basis the factorized triplet counts project onto. Lifted from the
-// DEFINE_BUILD_LOS_FRAME and DEFINE_COMPUTE_SPHERICAL_HARMONICS macros so
-// both backends run one copy.
+// Triplet math, with the local line-of-sight frame and the real
+// spherical-harmonic basis the factorized triplet counts project onto.
 // ---------------------------------------------------------------------------
 
-// Same values the CUDA count3close.h fixes; redefining them there with the
-// same tokens is well-formed, so either header may be included first.
-#ifndef ELLMAX
-#define ELLMAX 7
-#endif
-#ifndef MMAX_SIZE
-#define MMAX_SIZE 8
-#endif
-
-
+// x clamped to [-1, 1], written out so that the host and the device run the
+// same comparisons.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float clamp_unit(Float x) {
-    return MIN((Float)1., MAX((Float)-1., x));
+    Float lower = (static_cast<Float>(-1.) > x) ? static_cast<Float>(-1.) : x;
+    return (static_cast<Float>(1.) < lower) ? static_cast<Float>(1.) : lower;
 }
 
 
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void normalize3(Float *out, const Float *x) {
-    Float norm = (Float)0.;
+    Float norm = static_cast<Float>(0.);
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) norm += x[icoord] * x[icoord];
     norm = sqrt(norm);
 
-    if (norm > (Float)0.) {
+    if (norm > static_cast<Float>(0.)) {
         CUCOUNT_UNROLL
         for (int icoord = 0; icoord < 3; icoord++) out[icoord] = x[icoord] / norm;
     }
     else {
         CUCOUNT_UNROLL
-        for (int icoord = 0; icoord < 3; icoord++) out[icoord] = (Float)0.;
+        for (int icoord = 0; icoord < 3; icoord++) out[icoord] = static_cast<Float>(0.);
     }
 }
 
@@ -585,32 +548,32 @@ CUCOUNT_HOST_DEVICE inline void build_local_frame(const Float *ez_in,
                                                   Float local_frame[3][3]) {
     Float ref[3];
 
-    if (fabs((double)ez_in[2]) < 0.9) {
-        ref[0] = (Float)0.; ref[1] = (Float)0.; ref[2] = (Float)1.;
+    if (fabs(static_cast<double>(ez_in[2])) < 0.9) {
+        ref[0] = static_cast<Float>(0.); ref[1] = static_cast<Float>(0.); ref[2] = static_cast<Float>(1.);
     }
     else {
-        ref[0] = (Float)1.; ref[1] = (Float)0.; ref[2] = (Float)0.;
+        ref[0] = static_cast<Float>(1.); ref[1] = static_cast<Float>(0.); ref[2] = static_cast<Float>(0.);
     }
 
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) local_frame[0][icoord] = ez_in[icoord];
 
-    Float proj = (Float)0.;
+    Float projection = static_cast<Float>(0.);
     CUCOUNT_UNROLL
-    for (int icoord = 0; icoord < 3; icoord++) proj += ref[icoord] * local_frame[0][icoord];
+    for (int icoord = 0; icoord < 3; icoord++) projection += ref[icoord] * local_frame[0][icoord];
 
-    Float tmp[3];
+    Float orthogonal[3];
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++)
-        tmp[icoord] = ref[icoord] - proj * local_frame[0][icoord];
+        orthogonal[icoord] = ref[icoord] - projection * local_frame[0][icoord];
 
-    normalize3(local_frame[1], tmp);
+    normalize3(local_frame[1], orthogonal);
     cross3(local_frame[2], local_frame[0], local_frame[1]);
 }
 
 
-// Which line of sight the triplet projection uses: the multipole axis of
-// either leg names it, and the endpoint frame is the default.
+// Which line of sight the triplet projection uses. The multipole axis of
+// either leg names it, and the first point (LOS_FIRSTPOINT) is the default.
 CUCOUNT_HOST_DEVICE inline LOS_TYPE get_count3_los(const BinAttrs &battrs12,
                                                    const BinAttrs &battrs13) {
     LOS_TYPE los = LOS_FIRSTPOINT;
@@ -628,23 +591,23 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
     CUCOUNT_UNROLL
     for (int i = 0; i < 3; i++) {
         CUCOUNT_UNROLL
-        for (int j = 0; j < 3; j++) local_frame[i][j] = (Float)0.;
+        for (int j = 0; j < 3; j++) local_frame[i][j] = static_cast<Float>(0.);
     }
 
     if (los == LOS_X) {
-        local_frame[0][0] = (Float)1.;
-        local_frame[1][1] = (Float)1.;
-        local_frame[2][2] = (Float)1.;
+        local_frame[0][0] = static_cast<Float>(1.);
+        local_frame[1][1] = static_cast<Float>(1.);
+        local_frame[2][2] = static_cast<Float>(1.);
     }
     else if (los == LOS_Y) {
-        local_frame[0][1] = (Float)1.;
-        local_frame[1][2] = (Float)1.;
-        local_frame[2][0] = (Float)1.;
+        local_frame[0][1] = static_cast<Float>(1.);
+        local_frame[1][2] = static_cast<Float>(1.);
+        local_frame[2][0] = static_cast<Float>(1.);
     }
     else if (los == LOS_Z) {
-        local_frame[0][2] = (Float)1.;
-        local_frame[1][0] = (Float)1.;
-        local_frame[2][1] = (Float)1.;
+        local_frame[0][2] = static_cast<Float>(1.);
+        local_frame[1][0] = static_cast<Float>(1.);
+        local_frame[2][1] = static_cast<Float>(1.);
     }
     else {
         build_local_frame(sposition1, local_frame);
@@ -652,117 +615,103 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
 }
 
 
-// cos(m phi) and sin(m phi) by repeated angle addition from (cos phi, sin phi).
+// The direction of a separation diff, of norm r, in local_frame (the line of
+// sight, then two transverse axes): the cosine of its angle to the line of
+// sight (mu), its two transverse components (x, y) and their norm (rho,
+// sqrt(1 - mu^2)). A zero separation points along the line of sight.
 template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_trig_up_to_m(int mmax, Float c1, Float s1,
-                                                     Float cm[MMAX_SIZE],
-                                                     Float sm[MMAX_SIZE]) {
+CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, const Float local_frame[3][3],
+                                                  Float *mu, Float *x, Float *y, Float *rho) {
+    Float rhat[3];
     CUCOUNT_UNROLL
-    for (int m = 0; m < MMAX_SIZE; m++) { cm[m] = (Float)0.; sm[m] = (Float)0.; }
-
-    mmax = MIN(mmax, ELLMAX);
-
-    cm[0] = (Float)1.;
-    sm[0] = (Float)0.;
-    if (mmax <= 0) return;
-
-    cm[1] = c1;
-    sm[1] = s1;
-    if (mmax <= 1) return;
-
+    for (int icoord = 0; icoord < 3; icoord++) rhat[icoord] = (r == static_cast<Float>(0.)) ? local_frame[0][icoord] : diff[icoord] / r;
+    Float cosine = static_cast<Float>(0.);
     CUCOUNT_UNROLL
-    for (int m = 2; m < MMAX_SIZE; m++) {
-        if (m > mmax) break;
-        cm[m] = c1 * cm[m - 1] - s1 * sm[m - 1];
-        sm[m] = s1 * cm[m - 1] + c1 * sm[m - 1];
+    for (int icoord = 0; icoord < 3; icoord++) cosine += rhat[icoord] * local_frame[0][icoord];
+    *mu = clamp_unit(cosine);
+    Float transverse_x = static_cast<Float>(0.), transverse_y = static_cast<Float>(0.);
+    CUCOUNT_UNROLL
+    for (int icoord = 0; icoord < 3; icoord++) {
+        transverse_x += rhat[icoord] * local_frame[1][icoord];
+        transverse_y += rhat[icoord] * local_frame[2][icoord];
     }
+    *x = transverse_x;
+    *y = transverse_y;
+    const Float sin2 = static_cast<Float>(1.) - (*mu) * (*mu);
+    *rho = sqrt((sin2 > static_cast<Float>(0.)) ? sin2 : static_cast<Float>(0.));
 }
 
 
-// Normalized associated Legendre functions Pbar_ell^m(mu), as closed forms up
-// to ell = 5 and by recursion up to ELLMAX = 7; the binding rejects anything
-// higher rather than letting it clamp silently.
+// The weights of a pair, one per spin channel, from its weight before spin:
+// itself without spin; (plus, cross) for one spinning catalogue; (plus plus,
+// cross plus, cross cross) for two. spin1 and spin2 are the (e1, e2)
+// components of each particle, null for a catalogue without spin; the
+// positions on the unit sphere are read only with one. Returns the number of
+// channels.
 template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_pbar_all_lmax5(int ellmax, Float mu,
-                                                       Float P[MMAX_SIZE][MMAX_SIZE]) {
-    ellmax = MIN(ellmax, ELLMAX);
-
-    Float x = clamp_unit(mu);
-    Float x2 = x * x;
-    Float s2 = MAX((Float)0., (Float)1. - x2);
-    Float s = sqrt(s2);
-
-    CUCOUNT_UNROLL
-    for (int ell = 0; ell < MMAX_SIZE; ell++) {
-        CUCOUNT_UNROLL
-        for (int m = 0; m < MMAX_SIZE; m++) P[ell][m] = (Float)0.;
+CUCOUNT_HOST_DEVICE inline size_t set_spin_weights(double pair_weight, const Float *sposition1, const Float *sposition2,
+                                                   const Float *spin1, int spin_order1, const Float *spin2, int spin_order2,
+                                                   double *weight) {
+    Float splus1 = 0, scross1 = 0, splus2 = 0, scross2 = 0;
+    if (spin1) compute_spin_projection_cartesian(sposition1, sposition2, spin1, spin_order1, &splus1, &scross1);
+    if (spin2) compute_spin_projection_cartesian(sposition1, sposition2, spin2, spin_order2, &splus2, &scross2);
+    if (spin1 && spin2) {
+        weight[0] = pair_weight * splus1 * splus2;
+        weight[1] = pair_weight * scross1 * splus2;
+        weight[2] = pair_weight * scross1 * scross2;
+        return 3;
     }
-
-    P[0][0] = (Float)1.;
-    if (ellmax <= 0) return;
-
-    P[1][0] = x;
-    P[1][1] = -(Float)0.70710678118654752440 * s;
-    if (ellmax <= 1) return;
-
-    Float x3 = x2 * x;
-
-    P[2][0] = ((Float)0.5) * (((Float)3.) * x2 - (Float)1.);
-    P[2][1] = -(Float)1.22474487139158904910 * x * s;
-    P[2][2] =  (Float)0.61237243569579452455 * s2;
-    if (ellmax <= 2) return;
-
-    Float s3 = s2 * s;
-
-    P[3][0] =  ((Float)0.5) * (((Float)5.) * x3 - ((Float)3.) * x);
-    P[3][1] = -(Float)0.43301270189221932338 * ((((Float)5.) * x2) - (Float)1.) * s;
-    P[3][2] =  (Float)1.36930639376291527536 * x * s2;
-    P[3][3] = -(Float)0.55901699437494742410 * s3;
-    if (ellmax <= 3) return;
-
-    Float x4 = x2 * x2;
-    Float s4 = s2 * s2;
-
-    P[4][0] =  ((Float)0.125) * (((Float)35.) * x4 - ((Float)30.) * x2 + (Float)3.);
-    P[4][1] = -(Float)0.55901699437494742410 * x * ((((Float)7.) * x2) - (Float)3.) * s;
-    P[4][2] =  (Float)0.39528470752104741743 * ((((Float)7.) * x2) - (Float)1.) * s2;
-    P[4][3] = -(Float)1.47901994577490401064 * x * s3;
-    P[4][4] =  (Float)0.52291251658379721705 * s4;
-    if (ellmax <= 4) return;
-
-    Float x5 = x4 * x;
-    Float s5 = s4 * s;
-
-    P[5][0] =  ((Float)0.125) * (((Float)63.) * x5 - ((Float)70.) * x3 + ((Float)15.) * x);
-    P[5][1] = -(Float)0.34232659844072882091 * ((((Float)21.) * x4) - ((Float)14.) * x2 + (Float)1.) * s;
-    P[5][2] =  (Float)1.81142209327367982171 * x * ((((Float)3.) * x2) - (Float)1.) * s2;
-    P[5][3] = -(Float)0.36975498644372600266 * ((((Float)9.) * x2) - (Float)1.) * s3;
-    P[5][4] =  (Float)1.56873754975139165246 * x * s4;
-    P[5][5] = -(Float)0.49607837082461073572 * s5;
-    if (ellmax <= 5) return;
-
-    // ell > 5 by the recursions of the normalized functions, from the closed forms above
-    for (int ell = 6; ell <= ellmax; ell++) {
-        for (int m = 0; m <= ell - 2; m++) {
-            P[ell][m] = (((Float)(2 * ell - 1)) * x * P[ell - 1][m] - sqrt((Float)((ell - 1) * (ell - 1) - m * m)) * P[ell - 2][m])
-                        / sqrt((Float)(ell * ell - m * m));
-        }
-        P[ell][ell - 1] = sqrt((Float)(2 * ell - 1)) * x * P[ell - 1][ell - 1];
-        P[ell][ell] = -sqrt((Float)(2 * ell - 1) / (Float)(2 * ell)) * s * P[ell - 1][ell - 1];
+    if (spin1) {
+        weight[0] = pair_weight * splus1;
+        weight[1] = pair_weight * scross1;
+        return 2;
     }
+    if (spin2) {
+        weight[0] = pair_weight * splus2;
+        weight[1] = pair_weight * scross2;
+        return 2;
+    }
+    weight[0] = pair_weight;
+    return 1;
 }
+
+
+// The weight of a particle on its own, that of a primary of the triplet
+// counts: its individual weight (1 without) minus its negative weight (0
+// without).
+CUCOUNT_HOST_DEVICE inline double get_particle_weight(const double *value, const IndexValue &index_value) {
+    double weight = 1.;
+    if (index_value.size_individual_weight) weight *= value[index_value.start_individual_weight];
+    if (index_value.size_negative_weight) weight -= value[index_value.start_negative_weight];
+    return weight;
+}
+
+
+// The weight of a triplet, from the individual weights of its particles 1,
+// 2 and 3 (1 for a particle without) and their negative weights: the
+// product of the individual weights, times angular_weight (the angular
+// upweight of its three cos(theta), 1 without), minus the product of the
+// negative weights when all three particles carry one (with_negative).
+CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double (&weights)[3], const double (&negatives)[3],
+                                                     bool with_negative, double angular_weight) {
+    double weight = weights[0] * weights[1] * weights[2] * angular_weight;
+    if (with_negative) weight -= negatives[0] * negatives[1] * negatives[2];
+    return weight;
+}
+
+// The same, from the particles' values.
+CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double *value1, const double *value2, const double *value3,
+                                                     const IndexValue &index_value1, const IndexValue &index_value2,
+                                                     const IndexValue &index_value3, double angular_weight) {
+    const double weights[3] = {index_value1.size_individual_weight ? value1[index_value1.start_individual_weight] : 1.,
+                               index_value2.size_individual_weight ? value2[index_value2.start_individual_weight] : 1.,
+                               index_value3.size_individual_weight ? value3[index_value3.start_individual_weight] : 1.};
+    const bool with_negative = index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight;
+    const double negatives[3] = {with_negative ? value1[index_value1.start_negative_weight] : 0.,
+                                 with_negative ? value2[index_value2.start_negative_weight] : 0.,
+                                 with_negative ? value3[index_value3.start_negative_weight] : 0.};
+    return get_triplet_weight(weights, negatives, with_negative, angular_weight);
+}
+
 }  // namespace pairmath
 }  // namespace cucount
-
-#ifdef CUCOUNT_NO_CUDA
-// common.h's convenience macros are not part of the shared contract; keep
-// them from leaking into the SIMD translation units that include this header.
-#undef FLOAT
-#undef INT
-#undef POPCOUNT
-#undef MIN
-#undef MAX
-#undef CLIP
-#endif
-
-#endif  // _CUCOUNT_CMATH_

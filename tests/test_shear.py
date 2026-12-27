@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 
 dirname = Path(__file__).parent
@@ -114,7 +115,7 @@ def test(backend='numpy', write=False):
 
 def test_treecorr():
     from cucount.numpy import BinAttrs, WeightAttrs, Particles, count2
-    import treecorr
+    treecorr = pytest.importorskip('treecorr')
 
     def get_cartesian(ra, dec):
         """Convert RA/Dec to unit sphere Cartesian coordinates"""
@@ -125,17 +126,12 @@ def test_treecorr():
         z = np.sin(theta)
         return np.column_stack([x, y, z])
 
-    def create_cucount_particles(catalog, with_ellipticies=True):
+    def create_cucount_particles(catalog, with_ellipticities=True):
         ra, dec, e1, e2, weights = catalog
-        # Convert to 3D unit sphere Cartesian coordinates
-        positions = get_cartesian(ra, dec)
-        # Sky coordinates for spin projections (RA, Dec in radians)
-        sky_coords = np.column_stack([ra * np.pi/180, dec * np.pi/180])
-        args = [positions, weights, sky_coords]
-        if with_ellipticies:
-            # convention
-            args.append(- np.column_stack([e1, e2]))
-        return Particles(*args)
+        # The spin projection takes the positions on the unit sphere and the two ellipticity components,
+        # of the opposite sign convention to treecorr's
+        spin_values = - np.column_stack([e1, e2]) if with_ellipticities else None
+        return Particles(get_cartesian(ra, dec), weights=weights, spin_values=spin_values)
 
     def create_treecorr_catalog(catalog):
         ra, dec, e1, e2, weights = catalog
@@ -152,13 +148,13 @@ def test_treecorr():
 
     # gg
     wattrs = WeightAttrs(spin=(0, 0))
-    particles = [create_cucount_particles(catalog, with_ellipticies=False) for catalog in catalogs]
+    particles = [create_cucount_particles(catalog, with_ellipticities=False) for catalog in catalogs]
     counts = count2(*particles, battrs=battrs, wattrs=wattrs)
 
     tc = treecorr.NNCorrelation(min_sep=min_sep, max_sep=max_sep, nbins=nbins,
                                 sep_units='arcmin', bin_type='Log', bin_slop=0., metric='Euclidean')
     tc.process(*[create_treecorr_catalog(catalog) for catalog in catalogs])
-    assert np.allclose(counts, tc.weight)
+    assert np.allclose(counts['weight'], tc.weight)
 
     # gs
     wattrs = WeightAttrs(spin=(0, 2))
@@ -173,7 +169,7 @@ def test_treecorr():
 
     # ss
     wattrs = WeightAttrs(spin=(2, 2))
-    particles = [create_cucount_particles(catalog, with_ellipticies=True) for catalog in catalogs]
+    particles = [create_cucount_particles(catalog, with_ellipticities=True) for catalog in catalogs]
     counts = count2(*particles, battrs=battrs, wattrs=wattrs)
     tc = treecorr.GGCorrelation(min_sep=min_sep, max_sep=max_sep, nbins=nbins,
                                 sep_units='arcmin', bin_type='Log', bin_slop=0., metric='Euclidean')

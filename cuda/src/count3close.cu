@@ -1,17 +1,20 @@
-#include "common.h"
 #include "count2.h"
 #include "cmath.h"
-#include "count3.h"
 #include "count3close.h"
+#include "count3_batch.h"
+
+#include <algorithm>
+#include <vector>
+
+namespace cucount {
+namespace cuda {
 
 
-using cucount::pairmath::search_bin_index;
-using cucount::pairmath::get_sep_bin_index;
-using cucount::pairmath::get_interp_sep_index;
 using cucount::pairmath::lookup_angular_weight;
-DEFINE_COMPUTE_UTILS
-DEFINE_BUILD_LOS_FRAME
-DEFINE_COMPUTE_SPHERICAL_HARMONICS
+using cucount::pairmath::dot3;
+using cucount::pairmath::clamp_unit;
+using cucount::pairmath::get_count3_los;
+using cucount::pairmath::build_los_frame;
 
 
 // ============================================================================
@@ -19,9 +22,24 @@ DEFINE_COMPUTE_SPHERICAL_HARMONICS
 // ============================================================================
 
 static __device__ __constant__ Count3PoleLayout device_layout;
+// Where the Pbar of each ell start in the array of a leg (1, 2), and of a leg
+// (1, 3); -1 if the leg has no such multipole.
+static __device__ __constant__ int device_ell_offsets1[MMAX_SIZE];
+static __device__ __constant__ int device_ell_offsets2[MMAX_SIZE];
+// Where the projections of each pair (ell1, ell2) of multipoles start in
+// output_index, and their sqrt((2 ell1 + 1) (2 ell2 + 1)).
+static __device__ __constant__ int device_proj_offsets[MMAX_SIZE][MMAX_SIZE];
+static __device__ __constant__ FLOAT device_ell_norms[MMAX_SIZE][MMAX_SIZE];
+// The highest azimuthal order that couples the two legs, min(ellmax1,
+// ellmax2): no Pbar of a higher order is ever read.
+static __device__ __constant__ int device_mmax;
+// The coefficients of the recursions of the Pbar over ell at fixed m.
+static __device__ __constant__ Count3PbarRecursion device_pbar;
 // Count3Attrs.nearer: the particle outside the close pair must be at least as
 // near the first particle of the pair as the second.
 static __device__ __constant__ int device_nearer;
+// The most Pbar a leg holds: every ell up to ELLMAX, ell + 1 of them each.
+constexpr int NPBAR_MAX = MMAX_SIZE * (MMAX_SIZE + 1) / 2;
 
 
 __device__ inline bool is_nearer(
@@ -34,759 +52,236 @@ __device__ inline bool is_nearer(
     FLOAT diff_first[NDIM], diff_second[NDIM];
     difference(diff_first, position_other, position_first, mattrs_first);
     difference(diff_second, position_other, position_second, mattrs_second);
-    return dot(diff_first, diff_first) <= dot(diff_second, diff_second);
+    return dot3(diff_first, diff_first) <= dot3(diff_second, diff_second);
+}
+
+
+constexpr unsigned int FULL_MASK = 0xffffffffu;
+
+// The particles of the cells of target_mesh within reach of a centre, in the
+// order of for_each_window_cell, handed to op(iparticle, valid) one per lane
+// of the warp, 32 at a time whatever cells they fall in: on a fine mesh a
+// cell holds a particle or two, and a warp walking one cell at a time leaves
+// most of its lanes idle. Lane i reads the cell chunk + i of the window, a
+// scan of the cell counts over the lanes flattens the chunk, and each lane
+// finds the cell of its particle by bisection over that scan. Every lane
+// calls op as many times as the others (valid is false past the last
+// particle), so op may vote with the whole warp.
+template <typename Op>
+__device__ inline void for_each_particle(
+    const FLOAT *center_position,
+    const FLOAT *center_sposition,
+    const Mesh &target_mesh,
+    const MeshAttrs &target_mattrs,
+    Op &op)
+{
+    const int lane = threadIdx.x % warpSize;
+    const CellWindow window = get_cell_window(target_mattrs, center_position, center_sposition);
+    for (int chunk = 0; chunk < window.ncells; chunk += warpSize) {
+        const int iwindow = chunk + lane;
+        int cell_count = 0;
+        long long start = 0;
+        if (iwindow < window.ncells) {
+            const size_t icell = get_window_cell(target_mattrs, window, iwindow);
+            start = static_cast<long long>(target_mesh.cumnparticles[icell]);
+            cell_count = static_cast<int>(target_mesh.cumnparticles[icell + 1] - target_mesh.cumnparticles[icell]);
+        }
+        // Inclusive scan of the counts over the lanes; the particle of
+        // flattened index flat, in the cell of lane i, is start_i + flat.
+        int scan = cell_count;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int other = __shfl_up_sync(FULL_MASK, scan, offset);
+            if (lane >= offset) scan += other;
+        }
+        const int total = __shfl_sync(FULL_MASK, scan, 31);
+        start -= scan - cell_count;
+        for (int base = 0; base < total; base += warpSize) {
+            const int flat = base + lane;
+            // The cell of the particle: the number of lanes whose scan is at most flat.
+            int owner = 0;
+            #pragma unroll
+            for (int step = 16; step > 0; step >>= 1) {
+                if (__shfl_sync(FULL_MASK, scan, owner + step - 1) <= flat) owner += step;
+            }
+            const long long iparticle = __shfl_sync(FULL_MASK, start, owner) + flat;
+            op(static_cast<size_t>(iparticle), flat < total);
+        }
+    }
 }
 
 
 // ============================================================================
-// Host helpers
+// Legs
 // ============================================================================
 
-// make_count3_pole_layout is shared, in include/layout.h.
+// One leg of a triplet, from its two ends alone: its bin (-1 outside the
+// binning; 0 for a leg with no axis), cos(theta), which the angular weight
+// needs on every leg, and, for a leg with multipoles, the cosine of the
+// separation to the line of sight (mu), its two transverse components (x, y)
+// and their norm (rho) in the frame of particle 1 (get_leg_direction). Its
+// Pbar_ell^m(mu) go to a separate array, ell by ell, m = 0, ..., ell, the ell
+// starting at ell_offsets[ell]; only the orders m <= device_mmax, which
+// couple the two legs, are computed (set_count3_pbar).
 
+struct Leg {
+    int bin;
+    FLOAT costheta;
+    FLOAT mu, x, y, rho;
+};
 
-// ============================================================================
-// add_weight3
-// ============================================================================
-
-__device__ inline void add_weight3(
-    FLOAT *counts,
+__device__ inline Leg make_leg(
+    const BinAttrs &battrs,
+    const FLOAT *cos_edges,
+    bool binned,
+    bool with_poles,
+    const MeshAttrs &mattrs,
+    const FLOAT *sposition1,
+    const FLOAT *sposition2,
+    const FLOAT *position1,
+    const FLOAT *position2,
     const FLOAT local_frame[3][NDIM],
-    FLOAT *sposition1,
-    FLOAT *sposition2,
-    FLOAT *sposition3,
-    FLOAT *position1,
-    FLOAT *position2,
-    FLOAT *position3,
-    FLOAT *value1,
-    FLOAT *value2,
-    FLOAT *value3,
-    IndexValue index_value1,
-    IndexValue index_value2,
-    IndexValue index_value3,
-    MeshAttrs mattrs1,
-    MeshAttrs mattrs2,
-    MeshAttrs mattrs3,
-    BinAttrs battrs12,
-    BinAttrs battrs13,
-    BinAttrs battrs23,
-    WeightAttrs wattrs)
+    int ellmax,
+    const int *ell_offsets,
+    FLOAT *pbar)
 {
-    if (battrs12.ndim == 0 || battrs13.ndim == 0) return;
-    const bool has_third = (bool)(battrs23.ndim > 0);
-    const int ncoords = has_third ? 3 : 2;
+    Leg leg;
+    leg.bin = 0;
+    leg.costheta = clamp_unit(dot3(sposition1, sposition2));
+    leg.mu = leg.x = leg.y = leg.rho = static_cast<FLOAT>(0.);
+    if (!binned) return leg;
 
-    const bool need_pole = (bool)(device_layout.nprojs > 0);
-
-    const FLOAT *spos1[3] = {sposition1, sposition1, sposition2};
-    const FLOAT *spos2[3] = {sposition2, sposition3, sposition3};
-
-    const FLOAT *pos1[3] = {position1, position1, position2};
-    const FLOAT *pos2[3] = {position2, position3, position3};
-
-    BinAttrs battrs[3] = {battrs12, battrs13, battrs23};
-    MeshAttrs mattrs[3] = {mattrs2, mattrs3, mattrs3};
-
-    FLOAT costheta[3];
-    FLOAT diff[3][NDIM];
-    FLOAT r[3] = {(FLOAT)0., (FLOAT)0., (FLOAT)0.};
-
-    #pragma unroll
-    for (int icoord = 0; icoord < 3; icoord++) {
-        costheta[icoord] = clamp1(dot((FLOAT*)spos1[icoord], (FLOAT*)spos2[icoord]));
+    // A leg binned in angle has no direction of its own (r stays 0): with
+    // multipoles, it is projected along the line of sight, as the CPU does.
+    FLOAT diff[NDIM];
+    FLOAT r = static_cast<FLOAT>(0.);
+    if (cos_edges) {
+        // A theta axis, binned by cos(theta) against the cosines of the edges.
+        leg.bin = cucount::pairmath::get_cos_theta_bin(leg.costheta, cos_edges, battrs.array[0], static_cast<int>(battrs.shape[0]), battrs.bin[0]);
     }
-
-    size_t ibin = 0;
-
-    #pragma unroll
-    for (int icoord = 0; icoord < 3; icoord++) {
-        if (icoord >= ncoords) continue;
-
-        const BinAttrs *battr = &battrs[icoord];
-        const VAR_TYPE var = battr->var[0];
+    else {
+        const VAR_TYPE var = battrs.var[0];
         FLOAT value;
-
         if (var == VAR_S || var == VAR_POLE) {
-            difference(diff[icoord], (FLOAT*)pos2[icoord], (FLOAT*)pos1[icoord], mattrs[icoord]);
-            r[icoord] = sqrt(dot(diff[icoord], diff[icoord]));
-            value = r[icoord];
+            difference(diff, position2, position1, mattrs);
+            r = sqrt(dot3(diff, diff));
+            value = r;
         }
         else if (var == VAR_THETA) {
-            value = acos(costheta[icoord]) / DTORAD;
+            value = acos(leg.costheta) / DTORAD;
         }
         else {
-            return;
+            leg.bin = -1;
+            return leg;
         }
-
-        int ib = get_bin_index(battr, 0, value);
-        if (ib < 0) return;
-
-        ibin = ibin * (size_t)battr->shape[0] + (size_t)ib;
+        leg.bin = cucount::pairmath::get_sep_bin_index(value, battrs.array[0], static_cast<int>(battrs.shape[0]), battrs.bin[0], true);
     }
-
-    FLOAT triplet_weight = (FLOAT)1.;
-
-    if (index_value1.size_individual_weight) triplet_weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight) triplet_weight *= value2[index_value2.start_individual_weight];
-    if (index_value3.size_individual_weight) triplet_weight *= value3[index_value3.start_individual_weight];
-
-    {
-        AngularWeight angular = wattrs.angular;
-        if (angular.size) {
-            triplet_weight *= lookup_angular_weight<3>(costheta, angular);
-        }
-    }
-
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight && index_value3.size_negative_weight) {
-        FLOAT triplet_nweight = value1[index_value1.start_negative_weight] * value2[index_value2.start_negative_weight] * value3[index_value3.start_negative_weight];
-        triplet_weight -= triplet_nweight;
-    }
-
-    if (has_third || !need_pole) {
-        atomicAdd(&counts[ibin], triplet_weight);
-        return;
-    }
-
-    FLOAT rhat[2][NDIM];
-
-    #pragma unroll
-    for (int ivec = 0; ivec < 2; ivec++) {
-
-        if (r[ivec] == (FLOAT)0.) {
-            #pragma unroll
-            for (int icoord = 0; icoord < NDIM; icoord++) {
-                rhat[ivec][icoord] = local_frame[0][icoord];
-            }
-        }
-        else {
-            #pragma unroll
-            for (int icoord = 0; icoord < NDIM; icoord++) {
-                rhat[ivec][icoord] = diff[ivec][icoord] / r[ivec];
-            }
-        }
-    }
-
-    const FLOAT *ez = local_frame[0];
-    const FLOAT *ex = local_frame[1];
-    const FLOAT *ey = local_frame[2];
-
-    FLOAT mu[2] = {(FLOAT)0., (FLOAT)0.};
-
-    #pragma unroll
-    for (int ivec = 0; ivec < 2; ivec++) {
-        #pragma unroll
-        for (int icoord = 0; icoord < NDIM; icoord++) {
-            mu[ivec] += rhat[ivec][icoord] * ez[icoord];
-        }
-        mu[ivec] = clamp1(mu[ivec]);
-    }
-
-    FLOAT xy[2][2] = {
-        {(FLOAT)0., (FLOAT)0.},
-        {(FLOAT)0., (FLOAT)0.}
-    };
-
-    #pragma unroll
-    for (int ivec = 0; ivec < 2; ivec++) {
-        #pragma unroll
-        for (int icoord = 0; icoord < NDIM; icoord++) {
-            xy[ivec][0] += rhat[ivec][icoord] * ex[icoord];
-            xy[ivec][1] += rhat[ivec][icoord] * ey[icoord];
-        }
-    }
-
-    FLOAT rho[2];
-
-    #pragma unroll
-    for (int ivec = 0; ivec < 2; ivec++) {
-        rho[ivec] = sqrt(MAX((FLOAT)0., (FLOAT)1. - mu[ivec] * mu[ivec]));
-    }
-
-    FLOAT cdphi = (FLOAT)1.;
-    FLOAT sdphi = (FLOAT)0.;
-
-    if (rho[0] > (FLOAT)1e-12 && rho[1] > (FLOAT)1e-12) {
-        FLOAT inv = (FLOAT)1. / (rho[0] * rho[1]);
-        cdphi = clamp1((xy[0][0] * xy[1][0] + xy[0][1] * xy[1][1]) * inv);
-        // The cross product is oriented (1, 2) x (1, 3), so that sdphi is
-        // sin(phi12 - phi13) and compute_trig_up_to_m raises exp(+i dphi).
-        // Taken the other way round it raises the conjugate, which leaves the
-        // real coefficients untouched -- cos is even -- and negates every
-        // imaginary one against count3.
-        sdphi = MIN((FLOAT)1., MAX((FLOAT)-1., (xy[0][1] * xy[1][0] - xy[0][0] * xy[1][1]) * inv));
-    }
-
-    const int ellmax1 = device_layout.ellmax1;
-    const int ellmax2 = device_layout.ellmax2;
-    const int global_mmax = MIN(ellmax1, ellmax2);
-
-    FLOAT cm[MMAX_SIZE], sm[MMAX_SIZE];
-    compute_trig_up_to_m(global_mmax, cdphi, sdphi, cm, sm);
-
-    FLOAT P1[MMAX_SIZE][MMAX_SIZE];
-    FLOAT P2[MMAX_SIZE][MMAX_SIZE];
-    compute_pbar_all_lmax5(ellmax1, mu[0], P1);
-    compute_pbar_all_lmax5(ellmax2, mu[1], P2);
-
-    FLOAT *counts_bin = counts + ibin * device_layout.nprojs;
-
-    size_t iproj = 0;
-
-    for (size_t i1 = 0; i1 < device_layout.nells1; i1++) {
-        int ell1 = (int)device_layout.ells1[i1];
-
-        for (size_t i2 = 0; i2 < device_layout.nells2; i2++) {
-            int ell2 = (int)device_layout.ells2[i2];
-            int mmax = MIN(ell1, ell2);
-
-            FLOAT ell_norm = sqrt((FLOAT)((2 * ell1 + 1) * (2 * ell2 + 1)));
-
-            for (int m = 0; m <= mmax; m++) {
-                // The output slots of the cos and sin parts, -1 if not accumulated
-                const int icos = device_layout.output_index[iproj + (size_t)m];
-                const int isin = (m > 0) ? device_layout.output_index[iproj + (size_t)(mmax + m)] : -1;
-                if (icos < 0 && isin < 0) continue;
-                FLOAT amp = triplet_weight * ell_norm * P1[ell1][m] * P2[ell2][m];
-                if (icos >= 0) atomicAdd(&counts_bin[icos], amp * cm[m]);
-                if (isin >= 0) atomicAdd(&counts_bin[isin], amp * sm[m]);
-            }
-
-            iproj += (size_t)(2 * mmax + 1);
-        }
-    }
+    if (leg.bin < 0 || !with_poles) return leg;
+    cucount::pairmath::get_leg_direction(diff, r, local_frame, &leg.mu, &leg.x, &leg.y, &leg.rho);
+    set_count3_pbar(leg.mu, leg.rho, ellmax, device_mmax, ell_offsets, device_pbar, pbar);
+    return leg;
 }
 
 
-// ============================================================================
-// Generic candidate traversal
-// ============================================================================
-
-DEFINE_FOR_EACH_CANDIDATE_ANGULAR
-DEFINE_FOR_EACH_CANDIDATE_CARTESIAN
-DEFINE_FOR_EACH_CANDIDATE
-
-
-// ============================================================================
-// Emit original ordering: always add_weight3(1, 2, 3)
-// ============================================================================
-
-struct Count3EmitOp {
-    FLOAT *local_counts;
-
-    FLOAT *position1;
-    FLOAT *sposition1;
-    FLOAT *value1;
-
-    FLOAT *position2;
-    FLOAT *sposition2;
-    FLOAT *value2;
-
-    FLOAT local_frame[3][NDIM];
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i3,
-        FLOAT *position3,
-        FLOAT *sposition3,
-        FLOAT *value3)
-    {
-        (void)i3;
-
-        if (!is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                sattrs13,
-                mattrs3)) return;
-
-        if (!is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                sattrs23,
-                mattrs3)) return;
-
-        if (veto12.ndim && is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                veto12,
-                mattrs2)) return;
-
-        if (veto13.ndim && is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                veto13,
-                mattrs3)) return;
-
-        if (veto23.ndim && is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                veto23,
-                mattrs3)) return;
-
-        if (device_nearer && !is_nearer(position1, position2, position3, mattrs3, mattrs3)) return;
-
-        add_weight3(
-            local_counts,
-            local_frame,
-            sposition1, sposition2, sposition3,
-            position1, position2, position3,
-            value1, value2, value3,
-            mesh1.index_value, mesh2.index_value, mesh3.index_value,
-            mattrs1, mattrs2, mattrs3,
-            battrs12, battrs13, battrs23,
-            wattrs
-        );
+// Adds a triplet, from its legs (1, 2), (1, 3) and (2, 3) (the last one
+// binned only with a (2, 3) axis), to counts: one bin without multipoles,
+// otherwise its multipoles, which only couple the legs (1, 2) and (1, 3)
+// through the azimuthal angle between them.
+__device__ inline void add_triplet(
+    FLOAT *counts,
+    const Leg &leg12, const FLOAT *pbar12,
+    const Leg &leg13, const FLOAT *pbar13,
+    const Leg &leg23,
+    FLOAT weight,
+    size_t nbin13, size_t nbin23, bool has_third)
+{
+    if (has_third || device_layout.nprojs == 0) {
+        size_t ibin = static_cast<size_t>(leg12.bin) * nbin13 + static_cast<size_t>(leg13.bin);
+        if (has_third) ibin = ibin * nbin23 + static_cast<size_t>(leg23.bin);
+        atomicAdd(&counts[ibin], weight);
+        return;
     }
-};
-
-
-// ============================================================================
-// close_pair == 0 : close pair is (1, 2), other is 3
-// ============================================================================
-
-template <MESH_TYPE OTHER_MESH_TYPE>
-struct Count3Close12Op {
-    FLOAT *local_counts;
-
-    FLOAT *position1;
-    FLOAT *sposition1;
-    FLOAT *value1;
-
-    FLOAT local_frame[3][NDIM];
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i2,
-        FLOAT *position2,
-        FLOAT *sposition2,
-        FLOAT *value2)
-    {
-        (void)i2;
-
-        if (!is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                sattrs12,
-                mattrs2)) return;
-
-        if (veto12.ndim && is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                veto12,
-                mattrs2)) return;
-
-        Count3EmitOp op{
-            local_counts,
-            position1, sposition1, value1,
-            position2, sposition2, value2,
-            {
-                {local_frame[0][0], local_frame[0][1], local_frame[0][2]},
-                {local_frame[1][0], local_frame[1][1], local_frame[1][2]},
-                {local_frame[2][0], local_frame[2][1], local_frame[2][2]}
-            },
-            mesh1, mesh2, mesh3,
-            mattrs1, mattrs2, mattrs3,
-            sattrs12, sattrs13, sattrs23,
-            veto12, veto13, veto23,
-            battrs12, battrs13, battrs23,
-            wattrs
-        };
-
-        for_each_candidate<OTHER_MESH_TYPE>(
-            position1, sposition1,
-            mesh3, mattrs3,
-            op
-        );
+    const int mmax = device_mmax;
+    FLOAT cos_dphi = static_cast<FLOAT>(1.), sin_dphi = static_cast<FLOAT>(0.);
+    if (mmax > 0 && leg12.rho > static_cast<FLOAT>(1e-12) && leg13.rho > static_cast<FLOAT>(1e-12)) {
+        FLOAT inv_rho_product = static_cast<FLOAT>(1.) / (leg12.rho * leg13.rho);
+        cos_dphi = clamp_unit((leg12.x * leg13.x + leg12.y * leg13.y) * inv_rho_product);
+        // Oriented (1, 2) x (1, 3), so that sin_dphi is sin(phi12 - phi13), the
+        // sign of the sin parts of count3.
+        sin_dphi = clamp_unit((leg12.y * leg13.x - leg12.x * leg13.y) * inv_rho_product);
     }
-};
-
-
-// ============================================================================
-// close_pair == 1 : close pair is (1, 3), other is 2
-// ============================================================================
-
-struct Count3EmitWithFixed3Op {
-    FLOAT *local_counts;
-
-    FLOAT *position1;
-    FLOAT *sposition1;
-    FLOAT *value1;
-
-    FLOAT *position3;
-    FLOAT *sposition3;
-    FLOAT *value3;
-
-    FLOAT local_frame[3][NDIM];
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i2,
-        FLOAT *position2,
-        FLOAT *sposition2,
-        FLOAT *value2)
-    {
-        (void)i2;
-
-        if (!is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                sattrs12,
-                mattrs2)) return;
-
-        if (!is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                sattrs23,
-                mattrs3)) return;
-
-        if (veto12.ndim && is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                veto12,
-                mattrs2)) return;
-
-        if (veto13.ndim && is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                veto13,
-                mattrs3)) return;
-
-        if (veto23.ndim && is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                veto23,
-                mattrs3)) return;
-
-        if (device_nearer && !is_nearer(position1, position3, position2, mattrs2, mattrs3)) return;
-
-        add_weight3(
-            local_counts,
-            local_frame,
-            sposition1, sposition2, sposition3,
-            position1, position2, position3,
-            value1, value2, value3,
-            mesh1.index_value, mesh2.index_value, mesh3.index_value,
-            mattrs1, mattrs2, mattrs3,
-            battrs12, battrs13, battrs23,
-            wattrs
-        );
+    FLOAT *counts_bin = counts + (static_cast<size_t>(leg12.bin) * nbin13 + static_cast<size_t>(leg13.bin)) * device_layout.nprojs;
+    // Order by order, cos(m dphi) and sin(m dphi) by angle addition.
+    FLOAT cos_m = static_cast<FLOAT>(1.), sin_m = static_cast<FLOAT>(0.);
+    for (int m = 0; m <= mmax; m++) {
+        if (m > 0) {
+            const FLOAT cos_next = cos_dphi * cos_m - sin_dphi * sin_m;
+            sin_m = sin_dphi * cos_m + cos_dphi * sin_m;
+            cos_m = cos_next;
+        }
+        for (size_t iell1 = 0; iell1 < device_layout.nells1; iell1++) {
+            const int ell1 = static_cast<int>(device_layout.ells1[iell1]);
+            if (ell1 < m) continue;
+            const FLOAT weight1 = weight * pbar12[device_ell_offsets1[ell1] + m];
+            for (size_t iell2 = 0; iell2 < device_layout.nells2; iell2++) {
+                const int ell2 = static_cast<int>(device_layout.ells2[iell2]);
+                if (ell2 < m) continue;
+                // The output slots of the cos and sin parts, -1 if not accumulated
+                const int iproj = device_proj_offsets[iell1][iell2];
+                const int icos = device_layout.output_index[iproj + m];
+                const int isin = (m > 0) ? device_layout.output_index[iproj + min(ell1, ell2) + m] : -1;
+                if (icos < 0 && isin < 0) continue;
+                const FLOAT amplitude = device_ell_norms[iell1][iell2] * weight1 * pbar13[device_ell_offsets2[ell2] + m];
+                if (icos >= 0) atomicAdd(&counts_bin[icos], amplitude * cos_m);
+                if (isin >= 0) atomicAdd(&counts_bin[isin], amplitude * sin_m);
+            }
+        }
     }
-};
-
-
-template <MESH_TYPE OTHER_MESH_TYPE>
-struct Count3Close13Op {
-    FLOAT *local_counts;
-
-    FLOAT *position1;
-    FLOAT *sposition1;
-    FLOAT *value1;
-
-    FLOAT local_frame[3][NDIM];
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i3,
-        FLOAT *position3,
-        FLOAT *sposition3,
-        FLOAT *value3)
-    {
-        (void)i3;
-
-        if (!is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                sattrs13,
-                mattrs3)) return;
-
-        if (veto13.ndim && is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                veto13,
-                mattrs3)) return;
-
-        Count3EmitWithFixed3Op op{
-            local_counts,
-            position1, sposition1, value1,
-            position3, sposition3, value3,
-            {
-                {local_frame[0][0], local_frame[0][1], local_frame[0][2]},
-                {local_frame[1][0], local_frame[1][1], local_frame[1][2]},
-                {local_frame[2][0], local_frame[2][1], local_frame[2][2]}
-            },
-            mesh1, mesh2, mesh3,
-            mattrs1, mattrs2, mattrs3,
-            sattrs12, sattrs13, sattrs23,
-            veto12, veto13, veto23,
-            battrs12, battrs13, battrs23,
-            wattrs
-        };
-
-        for_each_candidate<OTHER_MESH_TYPE>(
-            position1, sposition1,
-            mesh2, mattrs2,
-            op
-        );
-    }
-};
-
-
-// ============================================================================
-// close_pair == 2 : close pair is (2, 3), other / LOS particle is 1
-// ============================================================================
-
-struct Count3EmitWithFixed23Op {
-    FLOAT *local_counts;
-
-    FLOAT *position2;
-    FLOAT *sposition2;
-    FLOAT *value2;
-
-    FLOAT *position3;
-    FLOAT *sposition3;
-    FLOAT *value3;
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i1,
-        FLOAT *position1,
-        FLOAT *sposition1,
-        FLOAT *value1)
-    {
-        (void)i1;
-
-        if (!is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                sattrs12,
-                mattrs2)) return;
-
-        if (!is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                sattrs13,
-                mattrs3)) return;
-
-        if (veto12.ndim && is_selected_pair(
-                sposition1, sposition2,
-                position1, position2,
-                veto12,
-                mattrs2)) return;
-
-        if (veto13.ndim && is_selected_pair(
-                sposition1, sposition3,
-                position1, position3,
-                veto13,
-                mattrs3)) return;
-
-        if (veto23.ndim && is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                veto23,
-                mattrs3)) return;
-
-        if (device_nearer && !is_nearer(position2, position3, position1, mattrs2, mattrs3)) return;
-
-        FLOAT local_frame[3][NDIM];
-        build_los_frame(sposition1, get_count3_los(battrs12, battrs13), local_frame);
-
-        add_weight3(
-            local_counts,
-            local_frame,
-            sposition1, sposition2, sposition3,
-            position1, position2, position3,
-            value1, value2, value3,
-            mesh1.index_value, mesh2.index_value, mesh3.index_value,
-            mattrs1, mattrs2, mattrs3,
-            battrs12, battrs13, battrs23,
-            wattrs
-        );
-    }
-};
-
-
-template <MESH_TYPE OTHER_MESH_TYPE>
-struct Count3Close23From2Op {
-    FLOAT *local_counts;
-
-    FLOAT *position2;
-    FLOAT *sposition2;
-    FLOAT *value2;
-
-    Mesh mesh1;
-    Mesh mesh2;
-    Mesh mesh3;
-
-    MeshAttrs mattrs1;
-    MeshAttrs mattrs2;
-    MeshAttrs mattrs3;
-
-    SelectionAttrs sattrs12;
-    SelectionAttrs sattrs13;
-    SelectionAttrs sattrs23;
-
-    SelectionAttrs veto12;
-    SelectionAttrs veto13;
-    SelectionAttrs veto23;
-
-    BinAttrs battrs12;
-    BinAttrs battrs13;
-    BinAttrs battrs23;
-    WeightAttrs wattrs;
-
-    __device__ inline void operator()(
-        size_t i3,
-        FLOAT *position3,
-        FLOAT *sposition3,
-        FLOAT *value3)
-    {
-        (void)i3;
-
-        if (!is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                sattrs23,
-                mattrs3)) return;
-
-        if (veto23.ndim && is_selected_pair(
-                sposition2, sposition3,
-                position2, position3,
-                veto23,
-                mattrs3)) return;
-
-        Count3EmitWithFixed23Op op{
-            local_counts,
-            position2, sposition2, value2,
-            position3, sposition3, value3,
-            mesh1, mesh2, mesh3,
-            mattrs1, mattrs2, mattrs3,
-            sattrs12, sattrs13, sattrs23,
-            veto12, veto13, veto23,
-            battrs12, battrs13, battrs23,
-            wattrs
-        };
-
-        for_each_candidate<OTHER_MESH_TYPE>(
-            position2, sposition2,
-            mesh1, mattrs1,
-            op
-        );
-    }
-};
+}
 
 
 // ============================================================================
 // Kernel
 // ============================================================================
 
-// CLOSE_MESH_TYPE is the mesh the close pair is searched on (mesh2 for close
-// pair (1, 2), mesh3 for (1, 3) and (2, 3)); OTHER_MESH_TYPE is the remaining
-// leg. Both used to be fixed -- the close pair was assumed angular, and a
-// cartesian one exited the process -- so a close-triplet count with no theta
-// selection anywhere could not run at all.
-template <MESH_TYPE CLOSE_MESH_TYPE, MESH_TYPE OTHER_MESH_TYPE>
-__global__ void count3close_kernel(
+// One warp per centre: particle 1 for the close pairs (1, 2) and (1, 3),
+// particle 2 for (2, 3). The warp first lists the centre's close partners
+// (on mesh2 for (1, 2), mesh3 otherwise) in shared memory, lanes taking
+// consecutive particles of the cells within reach (for_each_particle) and a
+// ballot keeping the list in visit order; it then sweeps the remaining leg
+// (mesh3, mesh2, mesh1 respectively) the same way, each lane pairing its
+// candidate with every listed partner.
+// So the wide sweep is made once per centre, not once per close pair, the
+// legs are computed once each, and lanes stay busy together. More partners
+// than the list holds are taken CLOSE_CAPACITY at a time, each pass
+// re-listing them and skipping those already done.
+//
+// Counts accumulate in the block's slice of block_counts, in global memory,
+// even when the histogram would fit in shared memory: on sm_80 an FP64
+// atomicAdd to shared memory is a compare-and-swap loop that stalls its
+// thread, one to global memory a reduction that L2 carries out, and the
+// shared memory left free serves as L1 for the stack.
+
+constexpr size_t CLOSE_CAPACITY = 32;
+
+// Per-warp shared list of close partners: index in its mesh, leg, Pbar.
+struct CloseList {
+    size_t *index;
+    Leg *leg;
+    FLOAT *pbar;
+};
+
+// At most COUNT3CLOSE_THREADS threads per block, and registers for
+// COUNT3CLOSE_MIN_BLOCKS blocks per multiprocessor: 128 per thread, so that
+// 16 warps run on each multiprocessor.
+constexpr int COUNT3CLOSE_MIN_BLOCKS = 1;
+constexpr int COUNT3CLOSE_THREADS = 512;
+
+template <CLOSE_PAIR CLOSE, bool POLES>
+__global__ void __launch_bounds__(COUNT3CLOSE_THREADS, COUNT3CLOSE_MIN_BLOCKS) count3close_kernel(
     FLOAT *block_counts,
     size_t csize,
+    size_t npbar_close,
     Mesh mesh1,
     Mesh mesh2,
     Mesh mesh3,
@@ -802,231 +297,353 @@ __global__ void count3close_kernel(
     BinAttrs battrs12,
     BinAttrs battrs13,
     BinAttrs battrs23,
-    WeightAttrs wattrs,
-    CLOSE_PAIR close_pair)
+    const FLOAT *cos_edges12,
+    const FLOAT *cos_edges13,
+    const FLOAT *cos_edges23,
+    WeightAttrs wattrs)
 {
-    size_t tid = threadIdx.x;
-    FLOAT *local_counts = &block_counts[blockIdx.x * csize];
+    extern __shared__ unsigned char shared_memory[];
+    const int lane = threadIdx.x % warpSize;
+    const int warp = threadIdx.x / warpSize;
+    const unsigned lanemask_lt = (1u << lane) - 1u;
 
-    for (size_t i = tid; i < csize; i += blockDim.x) {
-        local_counts[i] = 0;
-    }
+    // Shared memory, per warp: CLOSE_CAPACITY indices, legs and Pbar.
+    FLOAT *counts = &block_counts[blockIdx.x * csize];
+    const size_t list_bytes = CLOSE_CAPACITY * (sizeof(size_t) + sizeof(Leg) + npbar_close * sizeof(FLOAT));
+    unsigned char *list_memory = shared_memory + warp * list_bytes;
+    CloseList list;
+    list.index = reinterpret_cast<size_t *>(list_memory);
+    list.leg = reinterpret_cast<Leg *>(list_memory + CLOSE_CAPACITY * sizeof(size_t));
+    list.pbar = reinterpret_cast<FLOAT *>(list_memory + CLOSE_CAPACITY * (sizeof(size_t) + sizeof(Leg)));
+
+    for (size_t icount = threadIdx.x; icount < csize; icount += blockDim.x) counts[icount] = static_cast<FLOAT>(0.);
     __syncthreads();
 
-    size_t gid = blockIdx.x * blockDim.x + tid;
-    size_t stride = gridDim.x * blockDim.x;
+    const bool has_third = battrs23.ndim > 0;
+    const bool with_poles = POLES;  // then has_third is false
+    const size_t nbin13 = battrs13.shape[0];
+    const size_t nbin23 = has_third ? battrs23.shape[0] : 1;
+    // A lane's scratch Pbar: pbar_other for the leg of the partner it lists
+    // (and leg (1, 2) in the (2, 3) sweep), pbar_far for the leg of the
+    // particle it sweeps (and each leg (1, 3) in the (2, 3) sweep).
+    FLOAT pbar_other[POLES ? NPBAR_MAX : 1] = {};
+    FLOAT pbar_far[POLES ? NPBAR_MAX : 1] = {};
+    const Leg no_leg = {0, static_cast<FLOAT>(1.), static_cast<FLOAT>(0.), static_cast<FLOAT>(0.), static_cast<FLOAT>(0.), static_cast<FLOAT>(0.)};
 
-    if (close_pair == CLOSE_PAIR_12 || close_pair == CLOSE_PAIR_13) {
-        for (size_t i1 = gid; i1 < mesh1.total_nparticles; i1 += stride) {
-            FLOAT *position1  = &(mesh1.positions[NDIM * i1]);
-            FLOAT *sposition1 = &(mesh1.spositions[NDIM * i1]);
-            FLOAT *value1     = &(mesh1.values[mesh1.index_value.size * i1]);
+    const size_t nwarps = static_cast<size_t>(gridDim.x) * (blockDim.x / warpSize);
+    const size_t warp_id = static_cast<size_t>(blockIdx.x) * (blockDim.x / warpSize) + warp;
+    const Mesh &center_mesh = (CLOSE == CLOSE_PAIR_23) ? mesh2 : mesh1;
 
-            FLOAT local_frame[3][NDIM];
-            build_los_frame(sposition1, get_count3_los(battrs12, battrs13), local_frame);
+    for (size_t icenter = warp_id; icenter < center_mesh.total_nparticles; icenter += nwarps) {
+        const FLOAT *position_center = mesh_position(center_mesh, icenter);
+        const FLOAT *sposition_center = mesh_sposition(center_mesh, icenter);
+        FLOAT local_frame[3][NDIM];
+        if (CLOSE != CLOSE_PAIR_23) build_los_frame(sposition_center, get_count3_los(battrs12, battrs13), local_frame);
 
-            if (close_pair == CLOSE_PAIR_12) {
-                Count3Close12Op<OTHER_MESH_TYPE> op{
-                    local_counts,
-                    position1, sposition1, value1,
-                    {
-                        {local_frame[0][0], local_frame[0][1], local_frame[0][2]},
-                        {local_frame[1][0], local_frame[1][1], local_frame[1][2]},
-                        {local_frame[2][0], local_frame[2][1], local_frame[2][2]}
-                    },
-                    mesh1, mesh2, mesh3,
-                    mattrs1, mattrs2, mattrs3,
-                    sattrs12, sattrs13, sattrs23,
-                    veto12, veto13, veto23,
-                    battrs12, battrs13, battrs23,
-                    wattrs
-                };
-
-                for_each_candidate<CLOSE_MESH_TYPE>(
-                    position1, sposition1,
-                    mesh2, mattrs2,
-                    op
-                );
-            }
-            else {
-                Count3Close13Op<OTHER_MESH_TYPE> op{
-                    local_counts,
-                    position1, sposition1, value1,
-                    {
-                        {local_frame[0][0], local_frame[0][1], local_frame[0][2]},
-                        {local_frame[1][0], local_frame[1][1], local_frame[1][2]},
-                        {local_frame[2][0], local_frame[2][1], local_frame[2][2]}
-                    },
-                    mesh1, mesh2, mesh3,
-                    mattrs1, mattrs2, mattrs3,
-                    sattrs12, sattrs13, sattrs23,
-                    veto12, veto13, veto23,
-                    battrs12, battrs13, battrs23,
-                    wattrs
-                };
-
-                for_each_candidate<CLOSE_MESH_TYPE>(
-                    position1, sposition1,
-                    mesh3, mattrs3,
-                    op
-                );
-            }
-        }
-    }
-    else if (close_pair == CLOSE_PAIR_23) {
-        for (size_t i2 = gid; i2 < mesh2.total_nparticles; i2 += stride) {
-            FLOAT *position2  = &(mesh2.positions[NDIM * i2]);
-            FLOAT *sposition2 = &(mesh2.spositions[NDIM * i2]);
-            FLOAT *value2     = &(mesh2.values[mesh2.index_value.size * i2]);
-
-            Count3Close23From2Op<OTHER_MESH_TYPE> op{
-                local_counts,
-                position2, sposition2, value2,
-                mesh1, mesh2, mesh3,
-                mattrs1, mattrs2, mattrs3,
-                sattrs12, sattrs13, sattrs23,
-                veto12, veto13, veto23,
-                battrs12, battrs13, battrs23,
-                wattrs
+        size_t skip = 0;
+        while (true) {
+            // List the close partners skip, ..., skip + CLOSE_CAPACITY - 1.
+            size_t total = 0;
+            auto list_particle = [&](size_t iparticle, bool valid) {
+                Leg leg = no_leg;
+                FLOAT *pbar = pbar_other;
+                if (valid) {
+                    if (CLOSE == CLOSE_PAIR_12) {
+                        const FLOAT *position2 = mesh_position(mesh2, iparticle), *sposition2 = mesh_sposition(mesh2, iparticle);
+                        valid = is_selected_pair(sposition_center, sposition2, position_center, position2, sattrs12, mattrs2)
+                                && !(veto12.ndim && is_selected_pair(sposition_center, sposition2, position_center, position2, veto12, mattrs2));
+                        if (valid) leg = make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition_center, sposition2, position_center, position2, local_frame,
+                                                  device_layout.ellmax1, device_ell_offsets1, pbar);
+                    }
+                    else if (CLOSE == CLOSE_PAIR_13) {
+                        const FLOAT *position3 = mesh_position(mesh3, iparticle), *sposition3 = mesh_sposition(mesh3, iparticle);
+                        valid = is_selected_pair(sposition_center, sposition3, position_center, position3, sattrs13, mattrs3)
+                                && !(veto13.ndim && is_selected_pair(sposition_center, sposition3, position_center, position3, veto13, mattrs3));
+                        if (valid) leg = make_leg(battrs13, cos_edges13, true, with_poles, mattrs3, sposition_center, sposition3, position_center, position3, local_frame,
+                                                  device_layout.ellmax2, device_ell_offsets2, pbar);
+                    }
+                    else {
+                        const FLOAT *position3 = mesh_position(mesh3, iparticle), *sposition3 = mesh_sposition(mesh3, iparticle);
+                        valid = is_selected_pair(sposition_center, sposition3, position_center, position3, sattrs23, mattrs3)
+                                && !(veto23.ndim && is_selected_pair(sposition_center, sposition3, position_center, position3, veto23, mattrs3));
+                        // Leg (2, 3) is binned here only with a (2, 3) axis; it has no multipoles.
+                        if (valid) leg = make_leg(battrs23, cos_edges23, has_third, false, mattrs3, sposition_center, sposition3, position_center, position3, local_frame,
+                                                  0, nullptr, nullptr);
+                    }
+                    valid = valid && (leg.bin >= 0);
+                }
+                unsigned mask = __ballot_sync(FULL_MASK, valid);
+                size_t rank = total + __popc(mask & lanemask_lt);
+                if (valid && rank >= skip && rank < skip + CLOSE_CAPACITY) {
+                    size_t slot = rank - skip;
+                    list.index[slot] = iparticle;
+                    list.leg[slot] = leg;
+                    for (size_t ipbar = 0; ipbar < npbar_close; ipbar++) list.pbar[slot * npbar_close + ipbar] = pbar[ipbar];
+                }
+                total += __popc(mask);
             };
+            if (CLOSE == CLOSE_PAIR_12) for_each_particle(position_center, sposition_center, mesh2, mattrs2, list_particle);
+            else for_each_particle(position_center, sposition_center, mesh3, mattrs3, list_particle);
+            __syncwarp();
+            if (total <= skip) break;
+            const size_t nclose = min(total - skip, CLOSE_CAPACITY);
 
-            for_each_candidate<CLOSE_MESH_TYPE>(
-                position2, sposition2,
-                mesh3, mattrs3,
-                op
-            );
+            // Sweep the remaining leg, each lane its own candidates.
+            auto sweep_particle = [&](size_t iparticle, bool valid) {
+                if (!valid) return;
+                if (CLOSE == CLOSE_PAIR_12 || CLOSE == CLOSE_PAIR_13) {
+                    // The far particle: 3 for (1, 2), 2 for (1, 3).
+                    const bool far_is_3 = (CLOSE == CLOSE_PAIR_12);
+                    const Mesh &far_mesh = far_is_3 ? mesh3 : mesh2;
+                    const MeshAttrs &far_mattrs = far_is_3 ? mattrs3 : mattrs2;
+                    const FLOAT *position_far = mesh_position(far_mesh, iparticle), *sposition_far = mesh_sposition(far_mesh, iparticle);
+                    const SelectionAttrs &sattrs_far = far_is_3 ? sattrs13 : sattrs12;
+                    const SelectionAttrs &veto_far = far_is_3 ? veto13 : veto12;
+                    if (!is_selected_pair(sposition_center, sposition_far, position_center, position_far, sattrs_far, far_mattrs)) return;
+                    if (veto_far.ndim && is_selected_pair(sposition_center, sposition_far, position_center, position_far, veto_far, far_mattrs)) return;
+                    Leg leg_far = far_is_3
+                        ? make_leg(battrs13, cos_edges13, true, with_poles, mattrs3, sposition_center, sposition_far, position_center, position_far, local_frame,
+                                   device_layout.ellmax2, device_ell_offsets2, pbar_far)
+                        : make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition_center, sposition_far, position_center, position_far, local_frame,
+                                   device_layout.ellmax1, device_ell_offsets1, pbar_far);
+                    if (leg_far.bin < 0) return;
+                    const FLOAT *value1 = mesh_value(mesh1, icenter);
+                    const FLOAT *value_far = mesh_value(far_mesh, iparticle);
+                    for (size_t iclose = 0; iclose < nclose; iclose++) {
+                        size_t ilisted = list.index[iclose];
+                        const Mesh &close_mesh = far_is_3 ? mesh2 : mesh3;
+                        const FLOAT *position_listed = mesh_position(close_mesh, ilisted), *sposition_listed = mesh_sposition(close_mesh, ilisted);
+                        // (2, 3): from particle 2 to particle 3.
+                        const FLOAT *position2 = far_is_3 ? position_listed : position_far, *sposition2 = far_is_3 ? sposition_listed : sposition_far;
+                        const FLOAT *position3 = far_is_3 ? position_far : position_listed, *sposition3 = far_is_3 ? sposition_far : sposition_listed;
+                        if (!is_selected_pair(sposition2, sposition3, position2, position3, sattrs23, mattrs3)) continue;
+                        if (veto23.ndim && is_selected_pair(sposition2, sposition3, position2, position3, veto23, mattrs3)) continue;
+                        Leg leg23 = make_leg(battrs23, cos_edges23, has_third, false, mattrs3, sposition2, sposition3, position2, position3, local_frame,
+                                             0, nullptr, nullptr);
+                        if (leg23.bin < 0) continue;
+                        // The close pair (1, 2) keeps 3 nearer 1 than 2, (1, 3) keeps 2 nearer 1 than 3.
+                        if (device_nearer && !(far_is_3 ? is_nearer(position_center, position2, position3, mattrs3, mattrs3)
+                                                        : is_nearer(position_center, position3, position2, mattrs2, mattrs3))) continue;
+                        const Leg &leg12 = far_is_3 ? list.leg[iclose] : leg_far;
+                        const Leg &leg13 = far_is_3 ? leg_far : list.leg[iclose];
+                        const FLOAT *pbar_list = list.pbar + iclose * npbar_close;
+                        const FLOAT *value_listed = mesh_value(close_mesh, ilisted);
+                        FLOAT costheta[3] = {leg12.costheta, leg13.costheta, leg23.costheta};
+                        // The 3-dimensional angular upweight is indexed by the triangle's three cos(theta).
+                        const FLOAT *value2 = far_is_3 ? value_listed : value_far, *value3 = far_is_3 ? value_far : value_listed;
+                        const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : static_cast<FLOAT>(1.);
+                        FLOAT weight = cucount::pairmath::get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, angular_weight);
+                        add_triplet(counts, leg12, far_is_3 ? pbar_list : pbar_far, leg13, far_is_3 ? pbar_far : pbar_list, leg23,
+                                    weight, nbin13, nbin23, has_third);
+                    }
+                }
+                else {
+                    // Particle 1, around particle 2: its frame, its legs to 2 and to each listed 3.
+                    const FLOAT *position1 = mesh_position(mesh1, iparticle), *sposition1 = mesh_sposition(mesh1, iparticle);
+                    if (!is_selected_pair(sposition1, sposition_center, position1, position_center, sattrs12, mattrs2)) return;
+                    if (veto12.ndim && is_selected_pair(sposition1, sposition_center, position1, position_center, veto12, mattrs2)) return;
+                    FLOAT frame1[3][NDIM];
+                    if (with_poles) build_los_frame(sposition1, get_count3_los(battrs12, battrs13), frame1);
+                    Leg leg12 = make_leg(battrs12, cos_edges12, true, with_poles, mattrs2, sposition1, sposition_center, position1, position_center, frame1,
+                                         device_layout.ellmax1, device_ell_offsets1, pbar_other);
+                    if (leg12.bin < 0) return;
+                    const FLOAT *value1 = mesh_value(mesh1, iparticle);
+                    const FLOAT *value2 = mesh_value(mesh2, icenter);
+                    for (size_t iclose = 0; iclose < nclose; iclose++) {
+                        size_t ilisted = list.index[iclose];
+                        const FLOAT *position3 = mesh_position(mesh3, ilisted), *sposition3 = mesh_sposition(mesh3, ilisted);
+                        if (!is_selected_pair(sposition1, sposition3, position1, position3, sattrs13, mattrs3)) continue;
+                        if (veto13.ndim && is_selected_pair(sposition1, sposition3, position1, position3, veto13, mattrs3)) continue;
+                        Leg leg13 = make_leg(battrs13, cos_edges13, true, with_poles, mattrs3, sposition1, sposition3, position1, position3, frame1,
+                                             device_layout.ellmax2, device_ell_offsets2, pbar_far);
+                        if (leg13.bin < 0) continue;
+                        // The close pair (2, 3) keeps 1 nearer 2 than 3.
+                        if (device_nearer && !is_nearer(position_center, position3, position1, mattrs2, mattrs3)) continue;
+                        const FLOAT *value3 = mesh_value(mesh3, ilisted);
+                        FLOAT costheta[3] = {leg12.costheta, leg13.costheta, list.leg[iclose].costheta};
+                        const FLOAT angular_weight = wattrs.angular.size ? lookup_angular_weight<3>(costheta, wattrs.angular) : static_cast<FLOAT>(1.);
+                        FLOAT weight = cucount::pairmath::get_triplet_weight(value1, value2, value3, mesh1.index_value, mesh2.index_value, mesh3.index_value, angular_weight);
+                        add_triplet(counts, leg12, pbar_other, leg13, pbar_far, list.leg[iclose], weight, nbin13, nbin23, has_third);
+                    }
+                }
+            };
+            if (CLOSE == CLOSE_PAIR_12) for_each_particle(position_center, sposition_center, mesh3, mattrs3, sweep_particle);
+            else if (CLOSE == CLOSE_PAIR_13) for_each_particle(position_center, sposition_center, mesh2, mattrs2, sweep_particle);
+            else for_each_particle(position_center, sposition_center, mesh1, mattrs1, sweep_particle);
+            __syncwarp();
+            if (total - skip <= CLOSE_CAPACITY) break;
+            skip += CLOSE_CAPACITY;
         }
     }
 }
 
 
 // ============================================================================
-// Compact host launch
+// Host launch
 // ============================================================================
 
-#define LAUNCH_COUNT3_CLOSE_KERNEL(CLOSE_MESH_TYPE, OTHER_MESH_TYPE)              \
-    count3close_kernel<CLOSE_MESH_TYPE, OTHER_MESH_TYPE>                         \
-        <<<nblocks, nthreads_per_block, 0, stream>>>(                             \
-        block_counts,                                                            \
-        csize,                                                                   \
-        mesh1, mesh2, mesh3,                                                     \
-        mattrs1, mattrs2, mattrs3,                                               \
-        sattrs12, sattrs13, sattrs23,                                            \
-        veto12, veto13, veto23,                                                  \
-        device_battrs12, device_battrs13, device_battrs23,                       \
-        device_wattrs,                                                           \
-        close_pair                                                               \
-    )
+// Launches one instantiation: as many warps per block as the kernel's
+// registers and the close lists in shared memory allow (at most 16), and as
+// many blocks as fit on the device at once, each with its own slice of the
+// counts.
+template <CLOSE_PAIR CLOSE, bool POLES>
+static void launch_count3close_kernel(
+    FLOAT *counts, size_t csize, size_t npbar_close,
+    Mesh mesh1, Mesh mesh2, Mesh mesh3,
+    MeshAttrs mattrs1, MeshAttrs mattrs2, MeshAttrs mattrs3,
+    SelectionAttrs sattrs12, SelectionAttrs sattrs13, SelectionAttrs sattrs23,
+    SelectionAttrs veto12, SelectionAttrs veto13, SelectionAttrs veto23,
+    BinAttrs battrs12, BinAttrs battrs13, BinAttrs battrs23,
+    const FLOAT *cos_edges12, const FLOAT *cos_edges13, const FLOAT *cos_edges23,
+    WeightAttrs wattrs,
+    DeviceMemoryBuffer *buffer, cudaStream_t stream)
+{
+    auto kernel = count3close_kernel<CLOSE, POLES>;
+    int device, nsm, max_shared;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    cudaFuncAttributes attributes;
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
 
+    const size_t warp_list_bytes = CLOSE_CAPACITY * (sizeof(size_t) + sizeof(Leg) + npbar_close * sizeof(FLOAT));
+    // As many warps as the registers allow, and the lists fit in shared memory (with ell up to 7, 11 KB a warp).
+    const size_t available_shared = static_cast<size_t>(max_shared) - attributes.sharedSizeBytes;
+    const int nwarps = std::max(1, std::min({COUNT3CLOSE_THREADS / 32, attributes.maxThreadsPerBlock / 32, static_cast<int>(available_shared / warp_list_bytes)}));
+    const int nthreads_per_block = nwarps * 32;
+    const size_t shared_bytes = nwarps * warp_list_bytes;
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared_bytes)));
+    int blocks_per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, nthreads_per_block, shared_bytes));
+    int nblocks = nsm * std::max(blocks_per_sm, 1);
+    if (buffer->nblocks) nblocks = static_cast<int>(std::min<size_t>(buffer->nblocks, nblocks));
+    log_message(LOG_LEVEL_DEBUG, "count3close: %d blocks of %d threads (%d registers each), %zu bytes of shared memory.\n",
+                nblocks, nthreads_per_block, attributes.numRegs, shared_bytes);
+
+    FLOAT *block_counts = static_cast<FLOAT *>(my_device_malloc(nblocks * csize * sizeof(FLOAT), buffer));
+    kernel<<<nblocks, nthreads_per_block, shared_bytes, stream>>>(
+        block_counts, csize, npbar_close,
+        mesh1, mesh2, mesh3, mattrs1, mattrs2, mattrs3,
+        sattrs12, sattrs13, sattrs23, veto12, veto13, veto23,
+        battrs12, battrs13, battrs23, cos_edges12, cos_edges13, cos_edges23, wattrs);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int nthreads_reduce = 256;
+    const int nblocks_reduce = std::max(1, std::min(static_cast<int>((csize + nthreads_reduce - 1) / nthreads_reduce), 4 * nsm));
+    reduce_add_kernel<<<nblocks_reduce, nthreads_reduce, 0, stream>>>(block_counts, nblocks, counts, csize);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    my_device_free(block_counts, buffer);
+}
 
 // ============================================================================
 // Higher-level wrapper
 // ============================================================================
 
-void count3close(
-    FLOAT *counts,
-    Mesh mesh1,
-    Mesh mesh2,
-    Mesh mesh3,
-    const Count3Attrs &attrs,
-    CLOSE_PAIR close_pair,
-    DeviceMemoryBuffer *buffer,
-    cudaStream_t stream)
+void count3close(const Count3Args& args)
 {
-    // Unpacked here so the body below reads as it always has: the bundle is
-    // the API, these are its members.
-    MeshAttrs mattrs1 = attrs.mattrs1;
-    MeshAttrs mattrs2 = attrs.mattrs2;
-    MeshAttrs mattrs3 = attrs.mattrs3;
-    SelectionAttrs sattrs12 = attrs.sattrs12;
-    SelectionAttrs sattrs13 = attrs.sattrs13;
-    SelectionAttrs sattrs23 = attrs.sattrs23;
-    SelectionAttrs veto12 = attrs.veto12;
-    SelectionAttrs veto13 = attrs.veto13;
-    SelectionAttrs veto23 = attrs.veto23;
-    BinAttrs battrs12 = attrs.battrs12;
-    BinAttrs battrs13 = attrs.battrs13;
-    BinAttrs battrs23 = attrs.battrs23;
-    WeightAttrs wattrs = attrs.wattrs;
-
-    // The mesh the close pair is searched on, and the one the remaining leg
-    // is searched on. Each is now a template parameter, so either may be
-    // cartesian; the close pair used to have to be angular, and was not
-    // declined but exited the process.
-    const MeshAttrs *close_mattrs = nullptr;
-    const MeshAttrs *other_mattrs = nullptr;
-
-    if (close_pair == CLOSE_PAIR_12) {
-        close_mattrs = &mattrs2;
-        other_mattrs = &mattrs3;
-    }
-    else if (close_pair == CLOSE_PAIR_13) {
-        close_mattrs = &mattrs3;
-        other_mattrs = &mattrs2;
-    }
-    else {
-        close_mattrs = &mattrs3;
-        other_mattrs = &mattrs1;
-    }
-
+    const CLOSE_PAIR close_pair = close_pair_enum(args.close_pair);
     Count3PoleLayout layout = make_count3_pole_layout(
-        battrs12, battrs13, battrs23, attrs.ells);
+        args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23, args.attrs.ells);
     size_t csize = layout.csize;
 
-    BinAttrs device_battrs12 = battrs12;
-    BinAttrs device_battrs13 = battrs13;
-    BinAttrs device_battrs23 = battrs23;
+    int ell_offsets1[MMAX_SIZE], ell_offsets2[MMAX_SIZE];
+    const size_t npbar1 = set_count3_ell_offsets(layout.ells1, layout.nells1, ell_offsets1);
+    const size_t npbar2 = set_count3_ell_offsets(layout.ells2, layout.nells2, ell_offsets2);
+    // Projections in the order of the layout: (ell1, ell2), then cos m = 0..min(ell1, ell2) and sin m = 1..min(ell1, ell2).
+    int proj_offsets[MMAX_SIZE][MMAX_SIZE] = {};
+    FLOAT ell_norms[MMAX_SIZE][MMAX_SIZE] = {};
+    int iproj = 0;
+    for (size_t iell1 = 0; iell1 < layout.nells1; iell1++) {
+        for (size_t iell2 = 0; iell2 < layout.nells2; iell2++) {
+            const int ell1 = static_cast<int>(layout.ells1[iell1]), ell2 = static_cast<int>(layout.ells2[iell2]);
+            proj_offsets[iell1][iell2] = iproj;
+            ell_norms[iell1][iell2] = sqrt(static_cast<FLOAT>((2 * ell1 + 1) * (2 * ell2 + 1)));
+            iproj += 2 * std::min(ell1, ell2) + 1;
+        }
+    }
+    const int mmax = std::min(layout.ellmax1, layout.ellmax2);
+    const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
+    const bool with_poles = (args.attrs.battrs23.ndim == 0) && (layout.nprojs > 0);
+    // The listed partner carries the leg (1, 2) for close pair (1, 2), (1, 3)
+    // for (1, 3), and (2, 3), without multipoles, for (2, 3).
+    size_t npbar_close = 0;
+    if (with_poles) {
+        if (close_pair == CLOSE_PAIR_12) npbar_close = npbar1;
+        else if (close_pair == CLOSE_PAIR_13) npbar_close = npbar2;
+    }
 
-    copy_bin_attrs_to_device(&device_battrs12, &battrs12, buffer);
-    copy_bin_attrs_to_device(&device_battrs13, &battrs13, buffer);
-    copy_bin_attrs_to_device(&device_battrs23, &battrs23, buffer);
+    BinAttrs device_battrs12, device_battrs13, device_battrs23;
 
-    WeightAttrs device_wattrs = wattrs;
-    copy_weight_attrs_to_device(&device_wattrs, &wattrs, buffer);
+    copy_bin_attrs_to_device(&device_battrs12, &args.attrs.battrs12, args.buffer);
+    copy_bin_attrs_to_device(&device_battrs13, &args.attrs.battrs13, args.buffer);
+    copy_bin_attrs_to_device(&device_battrs23, &args.attrs.battrs23, args.buffer);
 
-    int nblocks, nthreads_per_block;
-    CONFIGURE_KERNEL_LAUNCH((count3close_kernel<MESH_ANGULAR, MESH_ANGULAR>), nblocks, nthreads_per_block, buffer);
+    WeightAttrs device_wattrs;
+    copy_weight_attrs_to_device(&device_wattrs, &args.attrs.wattrs, args.buffer);
 
-    FLOAT *block_counts = (FLOAT *) my_device_malloc(
-        nblocks * csize * sizeof(FLOAT), buffer);
+    // The cosines of the edges of each binned theta leg, for make_leg.
+    FLOAT *cos_edges[3] = {nullptr, nullptr, nullptr};
+    const BinAttrs *leg_battrs[3] = {&args.attrs.battrs12, &args.attrs.battrs13, &args.attrs.battrs23};
+    for (int ileg = 0; ileg < 3; ileg++) {
+        const BinAttrs &battrs = *leg_battrs[ileg];
+        if (battrs.ndim == 0 || battrs.var[0] != VAR_THETA) continue;
+        std::vector<FLOAT> cos_edges_host(battrs.shape[0] + 1);
+        for (size_t iedge = 0; iedge < cos_edges_host.size(); iedge++) cos_edges_host[iedge] = cos(battrs.array[0][iedge] * DTORAD);
+        cos_edges[ileg] = static_cast<FLOAT *>(my_device_malloc(cos_edges_host.size() * sizeof(FLOAT), args.buffer));
+        CUDA_CHECK(cudaMemcpy(cos_edges[ileg], cos_edges_host.data(), cos_edges_host.size() * sizeof(FLOAT), cudaMemcpyHostToDevice));
+    }
 
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
+    CUDA_CHECK(cudaMemsetAsync(args.out, 0, csize * sizeof(FLOAT), args.stream));
     CUDA_CHECK(cudaMemcpyToSymbol(device_layout, &layout, sizeof(Count3PoleLayout)));
-    const int nearer = attrs.nearer ? 1 : 0;
+    CUDA_CHECK(cudaMemcpyToSymbol(device_ell_offsets1, ell_offsets1, sizeof(ell_offsets1)));
+    CUDA_CHECK(cudaMemcpyToSymbol(device_ell_offsets2, ell_offsets2, sizeof(ell_offsets2)));
+    CUDA_CHECK(cudaMemcpyToSymbol(device_proj_offsets, proj_offsets, sizeof(proj_offsets)));
+    CUDA_CHECK(cudaMemcpyToSymbol(device_ell_norms, ell_norms, sizeof(ell_norms)));
+    CUDA_CHECK(cudaMemcpyToSymbol(device_mmax, &mmax, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(device_pbar, &pbar_recursion, sizeof(Count3PbarRecursion)));
+    const int nearer = args.attrs.nearer ? 1 : 0;
     CUDA_CHECK(cudaMemcpyToSymbol(device_nearer, &nearer, sizeof(int)));
 
-    // Four instantiations: each leg's mesh is cartesian or angular.
-    if (close_mattrs->type == MESH_ANGULAR) {
-        if (other_mattrs->type == MESH_ANGULAR) {
-            LAUNCH_COUNT3_CLOSE_KERNEL(MESH_ANGULAR, MESH_ANGULAR);
-        }
-        else {
-            LAUNCH_COUNT3_CLOSE_KERNEL(MESH_ANGULAR, MESH_CARTESIAN);
-        }
+    // One instantiation per close pair (in the order of CLOSE_PAIR), without
+    // and with multipoles; the meshes may be angular or cartesian in each.
+    using Launch = decltype(&launch_count3close_kernel<CLOSE_PAIR_12, false>);
+    const Launch launches[3][2] = {
+        {launch_count3close_kernel<CLOSE_PAIR_12, false>, launch_count3close_kernel<CLOSE_PAIR_12, true>},
+        {launch_count3close_kernel<CLOSE_PAIR_13, false>, launch_count3close_kernel<CLOSE_PAIR_13, true>},
+        {launch_count3close_kernel<CLOSE_PAIR_23, false>, launch_count3close_kernel<CLOSE_PAIR_23, true>}};
+    launches[close_pair][with_poles](
+        args.out, csize, npbar_close,
+        args.mesh1, args.mesh2, args.mesh3,
+        args.attrs.mattrs1, args.attrs.mattrs2, args.attrs.mattrs3,
+        args.attrs.sattrs12, args.attrs.sattrs13, args.attrs.sattrs23,
+        args.attrs.veto12, args.attrs.veto13, args.attrs.veto23,
+        device_battrs12, device_battrs13, device_battrs23,
+        cos_edges[0], cos_edges[1], cos_edges[2],
+        device_wattrs, args.buffer, args.stream);
+
+    free_device_bin_attrs(&device_battrs12, args.buffer);
+    free_device_bin_attrs(&device_battrs13, args.buffer);
+    free_device_bin_attrs(&device_battrs23, args.buffer);
+
+    free_device_weight_attrs(&device_wattrs, args.buffer);
+    for (int ileg = 2; ileg >= 0; ileg--) {
+        if (cos_edges[ileg]) my_device_free(cos_edges[ileg], args.buffer);
     }
-    else {
-        if (other_mattrs->type == MESH_ANGULAR) {
-            LAUNCH_COUNT3_CLOSE_KERNEL(MESH_CARTESIAN, MESH_ANGULAR);
-        }
-        else {
-            LAUNCH_COUNT3_CLOSE_KERNEL(MESH_CARTESIAN, MESH_CARTESIAN);
-        }
-    }
-
-    CUDA_CHECK(cudaGetLastError());
-
-    reduce_add_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(block_counts, nblocks, counts, csize);
-
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    my_device_free(block_counts, buffer);
-
-    free_device_bin_attrs(&device_battrs12, buffer);
-    free_device_bin_attrs(&device_battrs13, buffer);
-    free_device_bin_attrs(&device_battrs23, buffer);
-
-    free_device_weight_attrs(&device_wattrs, buffer);
 }
 
-#undef LAUNCH_COUNT3_CLOSE_KERNEL
+
+size_t count3close_scratch_size(const Count3Attrs &attrs, size_t nblocks)
+{
+    const size_t csize = make_count3_pole_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells).csize;
+    // The weights, the histograms per block, and the edges of each leg, with their cosines for a theta leg
+    size_t nbytes = weight_attrs_scratch_size(attrs.wattrs) + nblocks * csize * sizeof(FLOAT);
+    for (const BinAttrs *battrs : {&attrs.battrs12, &attrs.battrs13, &attrs.battrs23}) {
+        nbytes += bin_attrs_scratch_size(*battrs);
+        if (battrs->ndim > 0 && battrs->var[0] == VAR_THETA) nbytes += (battrs->shape[0] + 1) * sizeof(FLOAT);
+    }
+    return nbytes;
+}
+
+}  // namespace cuda
+}  // namespace cucount

@@ -24,11 +24,9 @@ endif()
 option(CUCOUNT_CPU_ALL_TARGETS
        "Compile every attainable SIMD target, not just Highway's default set" ON)
 # For a development loop on one machine: compile only the build host's SIMD
-# target. The Highway kernel is one translation unit compiled once per target,
-# so this is what its build time scales with -- count2.cpp alone on a Milan
-# node (gcc 14): 646 s with every attainable target, 575 s with Highway's
-# default set, 75 s with the host's only. The result runs on that ISA and
-# newer only; never install it.
+# target. The Highway kernels are compiled once per target, so this is what
+# their build time scales with. The result runs on that ISA and newer only;
+# never install it.
 option(CUCOUNT_CPU_NATIVE_ONLY
        "Compile only the build host's SIMD target (fast builds; not portable)" OFF)
 
@@ -52,34 +50,65 @@ FetchContent_MakeAvailable(highway)
 find_package(OpenMP REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 
+# The settings of every object library of kernels: the multi-target Highway
+# code, its OpenMP drivers, and what the modules they end up in set.
+function(cucount_cpu_objects target)
+  # ../include for the headers shared with CUDA: the per-pair math (cmath.h,
+  # weight2.h, mesh_math.h), the request bundle and its layout and checks.
+  target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_link_libraries(${target} PUBLIC hwy OpenMP::OpenMP_CXX)
+  target_compile_options(${target} PRIVATE -O3 -fno-math-errno)
+  # As pybind11_add_module sets for the modules the objects end up in
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
+                        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  if(CUCOUNT_CPU_NATIVE_ONLY)
+    target_compile_definitions(${target} PRIVATE HWY_COMPILE_ONLY_STATIC)
+    target_compile_options(${target} PRIVATE -march=native)
+  elseif(CUCOUNT_CPU_ALL_TARGETS)
+    target_compile_definitions(${target} PRIVATE HWY_COMPILE_ALL_ATTAINABLE)
+  endif()
+endfunction()
+
 # Everything but the bindings, compiled once and linked into both modules
-# (cucountlib.cpu and cucountlib.ffi_cpu): the Highway kernel in count2.cpp is
-# by far the most expensive translation unit to build, and the two used to
-# compile it each. Objects are linked, not shared, so each module still gets
-# its own copy of the module-local state below.
+# (cucountlib.cpu and cucountlib.ffi_cpu): the sources of cuda/src, one for
+# one. Objects are linked, not shared, so each module still gets its own copy
+# of the module-local state below.
 # ../src/logger.cpp: register_attrs binds setup_logging, which needs the
 # module-local global_log_level.
-# src/generic.cpp is the scalar path for everything the Highway kernel does
-# not vectorise; it is a plain translation unit, compiled once, so nothing it
-# adds can reach the kernel's inner loop.
-add_library(cucount_cpu_kernels OBJECT src/count2.cpp src/generic.cpp src/count3.cpp src/count3close.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
-# ../include for cmath.h, the scalar per-pair math shared with CUDA (the
-# other headers there are CUDA-only and are not included from this target).
-target_include_directories(cucount_cpu_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(cucount_cpu_kernels PUBLIC hwy OpenMP::OpenMP_CXX)
-target_compile_options(cucount_cpu_kernels PRIVATE -O3 -fno-math-errno)
-# As pybind11_add_module sets for the modules the objects end up in
-set_target_properties(cucount_cpu_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON
-                      CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-if(CUCOUNT_CPU_NATIVE_ONLY)
-  target_compile_definitions(cucount_cpu_kernels PRIVATE HWY_COMPILE_ONLY_STATIC)
-  target_compile_options(cucount_cpu_kernels PRIVATE -march=native)
-elseif(CUCOUNT_CPU_ALL_TARGETS)
-  target_compile_definitions(cucount_cpu_kernels PRIVATE HWY_COMPILE_ALL_ATTAINABLE)
-endif()
+add_library(cucount_cpu_kernels OBJECT src/common.cpp src/mesh.cpp src/count3.cpp src/count3close.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
+cucount_cpu_objects(cucount_cpu_kernels)
+
+# src/count2.cpp, compiled in two roles. Without CUCOUNT_COUNT2_PART: the
+# generic path, which serves everything the Highway kernel does not, and the
+# dispatch between the two; an object of its own, so nothing it adds can reach
+# that kernel's inner loop. Its sweep computes the pair variables bit for bit
+# as the scalar code beside it does, which a multiply-add fused on one side
+# only would break: hence -ffp-contract=off, on this object alone.
+add_library(cucount_cpu_count2 OBJECT src/count2.cpp)
+cucount_cpu_objects(cucount_cpu_count2)
+target_compile_options(cucount_cpu_count2 PRIVATE -ffp-contract=off)
+
+# With CUCOUNT_COUNT2_PART: the Highway count2 kernel, by far the most
+# expensive code to build, some 400 instantiations per SIMD target. In parts,
+# one per precision, shape (0: s, 1: (s, pole), 2: (s, mu)) and s binning, each
+# a compilation of src/count2.cpp, which build in parallel; in one translation
+# unit, they took 28 min on one core (gcc 14, every attainable target).
+set(CUCOUNT_COUNT2_PARTS)
+foreach(float32 0 1)
+  foreach(shape 0 1 2)
+    foreach(sbin BIN_LIN BIN_LOG BIN_CUSTOM)
+      set(part cucount_count2_part_${float32}_${shape}_${sbin})
+      add_library(${part} OBJECT src/count2.cpp)
+      cucount_cpu_objects(${part})
+      target_compile_definitions(${part} PRIVATE CUCOUNT_COUNT2_PART CUCOUNT_COUNT2_FLOAT32=${float32}
+                                 CUCOUNT_COUNT2_SHAPE=${shape} CUCOUNT_COUNT2_SBIN=${sbin})
+      list(APPEND CUCOUNT_COUNT2_PARTS ${part})
+    endforeach()
+  endforeach()
+endforeach()
 
 pybind11_add_module(cucount_cpu src/bind.cpp)
-target_link_libraries(cucount_cpu PRIVATE cucount_cpu_kernels)
+target_link_libraries(cucount_cpu PRIVATE cucount_cpu_kernels cucount_cpu_count2 ${CUCOUNT_COUNT2_PARTS})
 target_compile_options(cucount_cpu PRIVATE -O3 -fno-math-errno)
 
 # Land in a build-tree cucountlib/ (a namespace package), so a standalone
@@ -112,7 +141,7 @@ if(BUILD_FFI_CUCOUNT_CPU)
   message(STATUS "Compilation of the CPU JAX FFI module (XLA headers: ${XLA_DIR})")
   pybind11_add_module(cucount_ffi_cpu src/ffi_bind.cpp)
   target_include_directories(cucount_ffi_cpu PUBLIC ${XLA_DIR})
-  target_link_libraries(cucount_ffi_cpu PRIVATE cucount_cpu_kernels)
+  target_link_libraries(cucount_ffi_cpu PRIVATE cucount_cpu_kernels cucount_cpu_count2 ${CUCOUNT_COUNT2_PARTS})
   target_compile_options(cucount_ffi_cpu PRIVATE -O3 -fno-math-errno)
   set_target_properties(cucount_ffi_cpu PROPERTIES
     OUTPUT_NAME ffi_cpu LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)

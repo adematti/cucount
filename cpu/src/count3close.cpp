@@ -1,82 +1,397 @@
-// Close triplet counts: see cpu/include/count3.h.
+// Close triplet counts: see cpu/include/count3close.h, as cuda/src/count3close.cu.
 //
-// A port of add_weight3 and of the traversals in cuda/src/count3close.cu:
+// The legs (make_leg, pole_leg) and the traversals of cuda/src/count3close.cu:
 // from each particle 1 for close_pair (1, 2) and (1, 3), from each particle 2
 // for (2, 3). All enumerate the same triplets; the meshes must be sized for
 // the strategy (see count3close.h).
-
-#include "count3close.h"
-#include "mesh.h"
-#include "layout.h"
+//
+// Each walk keeps the legs from the particle it is centred on to its close
+// partners (a short list) and, a chunk at a time, to the wide candidates (a
+// long one), and forms the triplets close partner by close partner: the third
+// leg, between the two, from each close partner to the whole chunk. That
+// innermost loop is vectorised (count3close_third_legs): the kernel keeps the
+// pairs selected and bins them, or leaves the ones it cannot bin to the
+// scalar path.
+//
+// Multi-ISA translation unit: foreach_target.h re-includes this file once per
+// SIMD target for the third legs (Count3CloseThirdLegs), and
+// count3close_third_legs dispatches to the best target the machine supports.
+// The rest, in the HWY_ONCE part, is compiled once.
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+#include "count3close.h"
+#include "layout.h"
+#include "count3_batch.h"
+
+#undef HWY_TARGET_INCLUDE
+#define HWY_TARGET_INCLUDE "src/count3close.cpp"
+#include "hwy/foreach_target.h"  // must precede highway.h
+
+#include "hwy/highway.h"
+// NearestImage; per target, like this file.
+#include "count2-inl.h"
+
+HWY_BEFORE_NAMESPACE();
 namespace cucount {
 namespace cpu {
+namespace HWY_NAMESPACE {
+
+namespace hn = hwy::HWY_NAMESPACE;
+
+// The cell of s in table: floor((s - origin) inv_cell), within the table.
+// make_separation_table computes the same, in scalar.
+template <class D>
+HWY_INLINE hn::Vec<hn::RebindToSigned<D>> SeparationCell(D d, hn::Vec<D> s, const Count3CloseEdgeTable& table) {
+    const hn::RebindToSigned<D> di;
+    const auto cell = hn::Floor(hn::Mul(hn::Sub(s, hn::Set(d, table.origin)), hn::Set(d, table.inv_cell)));
+    return hn::ConvertTo(di, hn::Min(hn::Max(cell, hn::Zero(d)), hn::Set(d, static_cast<double>(table.base.size() - 1))));
+}
+
+// The cell of cos(theta) in table: the exponent and leading mantissa bits of
+// 1 - cos(theta), at least x_min, positive, so that its bits increase with
+// it. make_cosine_table computes the same, in scalar.
+template <class D>
+HWY_INLINE hn::Vec<hn::RebindToSigned<D>> CosineCell(D d, hn::Vec<D> costheta, const Count3CloseEdgeTable& table) {
+    const hn::RebindToSigned<D> di;
+    const hn::RebindToUnsigned<D> du;
+    const auto x = hn::Max(hn::Sub(hn::Set(d, 1.), costheta), hn::Set(d, table.x_min));
+    const auto cell = hn::BitCast(di, hn::ShiftRightSame(hn::Sub(hn::BitCast(du, x), hn::Set(du, table.bits_min)), table.shift));
+    return hn::Min(cell, hn::Set(di, static_cast<int64_t>(table.base.size()) - 1));
+}
+
+// The bin of value, in cell of table: the edges the cell's values are all
+// past, plus one where value is at or past the cell's threshold (at or above
+// it if kAbove, else at or below it). ambiguous returns the lanes whose cell
+// leaves the bin to the scalar path.
+template <bool kAbove, class D>
+HWY_INLINE hn::Vec<hn::RebindToSigned<D>> TableBin(D d, hn::Vec<D> value, hn::Vec<hn::RebindToSigned<D>> cell,
+                                                   const Count3CloseEdgeTable& table, hn::Mask<D>& ambiguous) {
+    const hn::RebindToSigned<D> di;
+    const auto base = hn::GatherIndex(di, table.base.data(), cell);
+    const auto threshold = hn::GatherIndex(d, table.threshold.data(), cell);
+    // False for a NaN threshold, in a cell without an edge.
+    const auto past = kAbove ? hn::Ge(value, threshold) : hn::Le(value, threshold);
+    ambiguous = hn::RebindMask(d, hn::Lt(base, hn::Zero(di)));
+    // A true lane is all ones, -1 as an integer.
+    return hn::Sub(base, hn::BitCast(di, hn::VecFromMask(d, past)));
+}
+
+// The third legs from one close partner, at position and sposition, to the
+// candidates 0, ..., ncandidates - 1 whose positions and positions on the
+// sphere are ends[0..2] and ends[3..5] (SoA): those Count3CloseThirdLeg keeps,
+// in kept; returns how many. cos(theta) and s^2 are summed in the order of
+// dot3, tested as is_selected_pair does and binned as make_leg does.
+size_t Count3CloseThirdLegs(const Count3CloseThirdLeg& leg, const double* position, const double* sposition,
+                            const double* const* ends, size_t ncandidates, Count3CloseKept& kept) {
+    const hn::ScalableTag<double> d;
+    const hn::RebindToSigned<decltype(d)> di;
+    const size_t lanes = hn::Lanes(d);
+    // CompressStore may write a whole vector.
+    if (kept.index.size() < ncandidates + lanes) {
+        const size_t size = 2 * (ncandidates + lanes);
+        kept.index.resize(size);
+        kept.bin.resize(size);
+        kept.angular.resize(size);
+    }
+    const auto x0 = hn::Set(d, position[0]), y0 = hn::Set(d, position[1]), z0 = hn::Set(d, position[2]);
+    const auto sx0 = hn::Set(d, sposition[0]), sy0 = hn::Set(d, sposition[1]), sz0 = hn::Set(d, sposition[2]);
+    const auto one = hn::Set(d, 1.);
+    const bool binned_in_s = (leg.binning == Count3CloseThirdLeg::kLinear || leg.binning == Count3CloseThirdLeg::kTable);
+    const bool with_s2 = binned_in_s || leg.selection.with_s || leg.veto.with_s;
+
+    size_t nkept = 0;
+    for (size_t icandidate = 0; icandidate < ncandidates; icandidate += lanes) {
+        const size_t n = std::min(lanes, ncandidates - icandidate);
+        auto keep = hn::FirstN(d, n);
+        const auto costheta_raw = hn::MulAdd(hn::LoadN(d, ends[5] + icandidate, n), sz0,
+                                             hn::MulAdd(hn::LoadN(d, ends[4] + icandidate, n), sy0,
+                                                        hn::Mul(hn::LoadN(d, ends[3] + icandidate, n), sx0)));
+        auto s2 = hn::Zero(d);
+        if (with_s2) {
+            auto dx = hn::Sub(hn::LoadN(d, ends[0] + icandidate, n), x0);
+            auto dy = hn::Sub(hn::LoadN(d, ends[1] + icandidate, n), y0);
+            auto dz = hn::Sub(hn::LoadN(d, ends[2] + icandidate, n), z0);
+            if (leg.periodic) {
+                dx = NearestImage(d, dx, leg.boxsize[0]);
+                dy = NearestImage(d, dy, leg.boxsize[1]);
+                dz = NearestImage(d, dz, leg.boxsize[2]);
+            }
+            s2 = hn::MulAdd(dz, dz, hn::MulAdd(dy, dy, hn::Mul(dx, dx)));
+        }
+        const SelectionRanges& selection = leg.selection;
+        const SelectionRanges& veto = leg.veto;
+        if (selection.with_s)
+            keep = hn::And(keep, hn::And(hn::Ge(s2, hn::Set(d, selection.s2_min)), hn::Le(s2, hn::Set(d, selection.s2_max))));
+        if (selection.with_theta)
+            keep = hn::And(keep, hn::And(hn::Ge(costheta_raw, hn::Set(d, selection.costheta_min)), hn::Le(costheta_raw, hn::Set(d, selection.costheta_max))));
+        if (veto.active) {
+            auto vetoed = keep;
+            if (veto.with_s)
+                vetoed = hn::And(vetoed, hn::And(hn::Ge(s2, hn::Set(d, veto.s2_min)), hn::Le(s2, hn::Set(d, veto.s2_max))));
+            if (veto.with_theta)
+                vetoed = hn::And(vetoed, hn::And(hn::Ge(costheta_raw, hn::Set(d, veto.costheta_min)), hn::Le(costheta_raw, hn::Set(d, veto.costheta_max))));
+            keep = hn::AndNot(vetoed, keep);
+        }
+        if (hn::AllFalse(d, keep)) continue;
+        const auto costheta = hn::Min(hn::Max(costheta_raw, hn::Set(d, -1.)), one);
+
+        auto bin = hn::Zero(di);
+        auto recheck = hn::MaskFalse(d);
+        if (leg.binning == Count3CloseThirdLeg::kTheta) {
+            const int64_t nbins = static_cast<int64_t>(leg.cos_edges.size()) - 1;
+            const auto guard = hn::Set(d, leg.guard);
+            const auto inside = hn::And(hn::Le(costheta, hn::Set(d, leg.cos_edges[0] + leg.guard)),
+                                        hn::Ge(costheta, hn::Set(d, leg.cos_edges[nbins] - leg.guard)));
+            keep = hn::And(keep, inside);
+            if (hn::AllFalse(d, keep)) continue;
+            const auto cell = CosineCell(d, costheta, leg.table);
+            auto ambiguous = hn::MaskFalse(d);
+            bin = TableBin<false>(d, costheta, cell, leg.table, ambiguous);
+            // Within the guard of an edge, the arccosine decides, in the scalar path.
+            const auto near_lower = hn::Le(hn::Abs(hn::Sub(costheta, hn::GatherIndex(d, leg.table.guard_lower.data(), cell))), guard);
+            const auto near_upper = hn::Le(hn::Abs(hn::Sub(costheta, hn::GatherIndex(d, leg.table.guard_upper.data(), cell))), guard);
+            recheck = hn::Or(ambiguous, hn::Or(near_lower, near_upper));
+        }
+        else if (binned_in_s) {
+            const auto s = hn::Sqrt(s2);
+            const auto edge_min = hn::Set(d, leg.edges[0]);
+            const auto inside = hn::And(hn::Ge(s, edge_min), hn::Lt(s, hn::Set(d, leg.edges[leg.nbins])));
+            if (leg.binning == Count3CloseThirdLeg::kLinear) {
+                // Out of the bins, the index is not used: zero, so that its conversion is defined.
+                bin = hn::ConvertTo(di, hn::IfThenElseZero(inside, hn::Floor(hn::Div(hn::Sub(s, edge_min), hn::Set(d, leg.edges[1] - leg.edges[0])))));
+                const auto valid = hn::And(hn::Ge(bin, hn::Zero(di)), hn::Lt(bin, hn::Set(di, leg.nbins)));
+                keep = hn::And(keep, hn::And(inside, hn::RebindMask(d, valid)));
+            }
+            else {
+                keep = hn::And(keep, inside);
+                bin = TableBin<true>(d, s, SeparationCell(d, s, leg.table), leg.table, recheck);
+            }
+        }
+        if (hn::AllFalse(d, keep)) continue;
+
+        auto angular = hn::Zero(di);
+        if (leg.angular_nbins > 0) {
+            const auto inside = hn::And(hn::Ge(costheta, hn::Set(d, leg.angular_edges[0])),
+                                        hn::Lt(costheta, hn::Set(d, leg.angular_edges[leg.angular_nbins])));
+            auto ambiguous = hn::MaskFalse(d);
+            angular = TableBin<true>(d, costheta, CosineCell(d, costheta, leg.angular_table), leg.angular_table, ambiguous);
+            angular = hn::IfThenElse(hn::RebindMask(di, inside), angular, hn::Set(di, -1));
+            recheck = hn::Or(recheck, hn::And(inside, ambiguous));
+        }
+
+        if (leg.recheck_all) recheck = keep;
+        bin = hn::IfThenElse(hn::RebindMask(di, recheck), hn::Set(di, kRecheckBin), bin);
+        const auto keep_index = hn::RebindMask(di, keep);
+        hn::CompressStore(hn::Iota(di, static_cast<int64_t>(icandidate)), keep_index, di, &kept.index[nkept]);
+        hn::CompressStore(bin, keep_index, di, &kept.bin[nkept]);
+        nkept += hn::CompressStore(angular, keep_index, di, &kept.angular[nkept]);
+    }
+    return nkept;
+}
+
+}  // namespace HWY_NAMESPACE
+}  // namespace cpu
+}  // namespace cucount
+HWY_AFTER_NAMESPACE();
+
+#if HWY_ONCE
+
+namespace cucount {
+namespace cpu {
+
+HWY_EXPORT(Count3CloseThirdLegs);
+
+size_t count3close_third_legs(const Count3CloseThirdLeg& leg, const double* position, const double* sposition,
+                              const double* const* ends, size_t ncandidates, Count3CloseKept& kept) {
+    return HWY_DYNAMIC_DISPATCH(Count3CloseThirdLegs)(leg, position, sposition, ends, ncandidates, kept);
+}
+
+
 namespace {
 
 using pairmath::build_los_frame;
 using pairmath::clamp_unit;
-using pairmath::compute_pbar_all_lmax5;
-using pairmath::compute_trig_up_to_m;
 using pairmath::dot3;
 using pairmath::get_count3_los;
 using pairmath::get_sep_bin_index;
-using pairmath::lookup_angular_weight;
 
-// The weight of a triplet: its individual weights, the 3-dimensional angular
-// upweight, indexed by the triangle's three cos(theta) -- the only place an
-// N-dimensional angular table is used on either backend -- and the negative
-// weights. Shared by add_weight3 and the fast path of Count3Close.
-inline double triplet_weight(const double* value1, const double* value2, const double* value3,
-                             const IndexValue& index_value1, const IndexValue& index_value2,
-                             const IndexValue& index_value3, const double (&costheta)[3],
-                             const WeightAttrs& wattrs) {
-    double weight = 1.;
-    if (index_value1.size_individual_weight)
-        weight *= value1[index_value1.start_individual_weight];
-    if (index_value2.size_individual_weight)
-        weight *= value2[index_value2.start_individual_weight];
-    if (index_value3.size_individual_weight)
-        weight *= value3[index_value3.start_individual_weight];
-    if (wattrs.angular.size)
-        weight *= lookup_angular_weight<3>(costheta, wattrs.angular);
-    if (index_value1.size_negative_weight && index_value2.size_negative_weight &&
-        index_value3.size_negative_weight) {
-        weight -= value1[index_value1.start_negative_weight] *
-                  value2[index_value2.start_negative_weight] *
-                  value3[index_value3.start_negative_weight];
-    }
-    return weight;
-}
+// Where a leg's cos(theta) falls along its axis of the 3-dimensional angular
+// upweight table (see angular_weight_index): axis 0 for the leg (1, 2), 1 for
+// (1, 3), 2 for (2, 3). Found once per leg rather than once per triplet.
+struct AngularAxis {
+    int index = 0;
+    double frac = 0.;
+};
 
-// One leg of a triplet: its cos(theta), which the angular weight needs on
-// every leg, and its bin, -1 outside the binning (or for a variable
-// add_weight3 does not bin), 0 for a leg with no axis. As add_weight3.
+// One leg of a triplet, from its two ends alone, as in
+// cuda/src/count3close.cu: its bin (-1 outside the binning, or for a
+// variable that is not binned; 0 for a leg with no axis), cos(theta), which
+// the angular weight needs on every leg, and, for a leg with multipoles
+// (pole_leg), the cosine of the separation to the line of sight (mu), its two
+// transverse components (x, y) and their norm (rho) in the frame of particle
+// 1; then where cos(theta) falls in the angular upweight table. Its
+// Pbar_ell^m(mu) go to a separate flat array (set_pole_direction).
 struct Leg {
     int bin = 0;
     double costheta = 1.;
+    double mu = 0., x = 0., y = 0., rho = 0.;
+    AngularAxis angular;
+};
+
+// The cosines of the edges of a binned theta axis, by which its bins are
+// looked up without an arccosine per pair (pairmath::get_cos_theta_bin).
+struct CosThetaBins {
+    std::vector<double> cos_edges;
+
+    CosThetaBins(const BinAttrs& battrs, bool binned) {
+        if (!binned || battrs.ndim == 0 || battrs.var[0] != VAR_THETA) return;
+        for (size_t iedge = 0; iedge <= battrs.shape[0]; iedge++)
+            cos_edges.push_back(std::cos(battrs.array[0][iedge] * DTORAD));
+    }
+
+    bool enabled() const { return !cos_edges.empty(); }
+
+    int bin(double costheta, const BinAttrs& battrs) const {
+        return pairmath::get_cos_theta_bin(costheta, cos_edges.data(), battrs.array[0], static_cast<int>(cos_edges.size()) - 1,
+                                           battrs.bin[0]);
+    }
+};
+
+// The most cells of the tables that bin a separation in constant time.
+constexpr size_t kMaxTableCells = 1 << 16;
+
+// The width of the narrowest nonempty bin of nbins bins along increasing
+// edges, or their range if every bin is empty.
+inline double get_narrowest_bin_width(const double* edges, int64_t nbins) {
+    double min_width = edges[nbins] - edges[0];
+    for (int64_t ibin = 0; ibin < nbins; ibin++) {
+        const double width = edges[ibin + 1] - edges[ibin];
+        if (width > 0.) min_width = std::min(min_width, width);
+    }
+    return min_width;
+}
+
+// The bin of a separation (s, or theta in degrees) along a binned axis, as
+// get_sep_bin_index gives it, in constant time for edges of any spacing
+// (BIN_CUSTOM), which get_sep_bin_index bisects, mispredicting most of its
+// branches when the separations are spread over the bins: a uniform grid over
+// the edges' range, its cells no wider than the narrowest bin (kMaxTableCells
+// at most), holds the bin of each cell's lower end, from which the edges settle
+// the bin in a step or two. Linear and logarithmic edges keep
+// get_sep_bin_index's formula, which may round apart from the edges.
+struct SeparationBins {
+    const double* edges = nullptr;
+    int nbins = 0;
+    BIN_TYPE bin_type = BIN_LIN;
+    std::vector<int64_t> cell_bins;
+    double inv_cell = 0.;
+
+    explicit SeparationBins(const BinAttrs& battrs) {
+        if (battrs.ndim == 0) return;
+        edges = battrs.array[0];
+        nbins = static_cast<int>(battrs.shape[0]);
+        bin_type = battrs.bin[0];
+        const double range = (nbins > 0) ? edges[nbins] - edges[0] : 0.;
+        if (bin_type != BIN_CUSTOM || !(range > 0.)) return;
+        const size_t ncells = static_cast<size_t>(std::min(std::ceil(range / get_narrowest_bin_width(edges, nbins)),
+                                                           static_cast<double>(kMaxTableCells)));
+        inv_cell = static_cast<double>(ncells) / range;
+        cell_bins.resize(ncells);
+        for (size_t icell = 0; icell < ncells; icell++) {
+            const int ibin = pairmath::search_bin_index(edges[0] + static_cast<double>(icell) / inv_cell, edges, nbins);
+            cell_bins[icell] = (ibin < 0) ? nbins - 1 : ibin;
+        }
+    }
+
+    int bin(double value) const {
+        if (cell_bins.empty()) return get_sep_bin_index(value, edges, nbins, bin_type, true);
+        if (value < edges[0] || value >= edges[nbins]) return -1;
+        const double cell = (value - edges[0]) * inv_cell;
+        int64_t ibin = cell_bins[(cell < static_cast<double>(cell_bins.size())) ? static_cast<size_t>(cell) : cell_bins.size() - 1];
+        while (value < edges[ibin]) ibin--;
+        while (value >= edges[ibin + 1]) ibin++;
+        return static_cast<int>(ibin);
+    }
 };
 
 inline Leg make_leg(const BinAttrs& battrs, bool binned, const MeshAttrs& mattrs,
                     const double* sposition1, const double* sposition2,
-                    const double* position1, const double* position2) {
+                    const double* position1, const double* position2,
+                    const CosThetaBins& cos_bins, const SeparationBins& separation_bins,
+                    const AngularWeight& angular, int angular_idim) {
     Leg leg;
     leg.costheta = clamp_unit(dot3(sposition1, sposition2));
-    if (!binned) return leg;
+    if (binned) {
+        if (cos_bins.enabled()) {
+            leg.bin = cos_bins.bin(leg.costheta, battrs);
+        }
+        else {
+            const VAR_TYPE var = battrs.var[0];
+            if (var == VAR_S || var == VAR_POLE) {
+                double diff[NDIM];
+                difference(diff, position2, position1, mattrs);
+                leg.bin = separation_bins.bin(std::sqrt(dot3(diff, diff)));
+            }
+            else if (var == VAR_THETA) {
+                leg.bin = separation_bins.bin(std::acos(leg.costheta) / DTORAD);
+            }
+            else {
+                leg.bin = -1;
+            }
+        }
+        if (leg.bin < 0) return leg;
+    }
+    if (angular.size) leg.angular.index = pairmath::angular_weight_index(leg.costheta, angular, angular_idim, &leg.angular.frac);
+    return leg;
+}
+
+// The direction of a leg of separation diff, of norm r, in local_frame, and
+// its Pbar_ell^m(mu), as make_leg in cuda/src/count3close.cu: mu, the
+// transverse components and their norm (pairmath::get_leg_direction), and
+// the Pbar of the orders m <= mmax, which couple the two legs (the others are
+// never read), in pbar in the order of the axis's multipoles, ell by ell,
+// m = 0, ..., ell: ell_offsets[ell] gives where each ell starts, -1 for an
+// ell the axis does not have (set_count3_pbar). A monopole leg has
+// Pbar_0^0 = 1 alone, and no direction that a multipole reads.
+inline void set_pole_direction(Leg& leg, double* pbar, const double diff[NDIM], double r,
+                               const double local_frame[3][3], int ellmax, const int* ell_offsets,
+                               int mmax, const Count3PbarRecursion& pbar_recursion) {
+    if (ellmax == 0) {
+        pbar[ell_offsets[0]] = 1.;
+        return;
+    }
+    pairmath::get_leg_direction(diff, r, local_frame, &leg.mu, &leg.x, &leg.y, &leg.rho);
+    set_count3_pbar(leg.mu, leg.rho, ellmax, mmax, ell_offsets, pbar_recursion, pbar);
+}
+
+// One leg with multipoles, from its two ends: its bin, cos(theta) and angular
+// axis and, within the binning, its direction (set_pole_direction). Returns
+// the leg; its bin is -1 outside the binning.
+inline Leg pole_leg(double* pbar, const BinAttrs& battrs, const MeshAttrs& mattrs,
+                    const double* sposition1, const double* sposition2,
+                    const double* position1, const double* position2,
+                    const double local_frame[3][3], int ellmax, const int* ell_offsets,
+                    int mmax, const Count3PbarRecursion& pbar_recursion,
+                    const SeparationBins& separation_bins, const AngularWeight& angular, int angular_idim) {
+    Leg leg;
+    leg.costheta = clamp_unit(dot3(sposition1, sposition2));
     const VAR_TYPE var = battrs.var[0];
+    double diff[NDIM];
+    double r = 0.;
     double value;
     if (var == VAR_S || var == VAR_POLE) {
-        double diff[NDIM];
         difference(diff, position2, position1, mattrs);
-        value = std::sqrt(dot3(diff, diff));
+        r = std::sqrt(dot3(diff, diff));
+        value = r;
     }
     else if (var == VAR_THETA) {
         value = std::acos(leg.costheta) / DTORAD;
@@ -85,371 +400,645 @@ inline Leg make_leg(const BinAttrs& battrs, bool binned, const MeshAttrs& mattrs
         leg.bin = -1;
         return leg;
     }
-    leg.bin = get_sep_bin_index(value, battrs.array[0], static_cast<int>(battrs.shape[0]),
-                                battrs.bin[0], true);
+    leg.bin = separation_bins.bin(value);
+    if (leg.bin < 0) return leg;
+    if (angular.size) leg.angular.index = pairmath::angular_weight_index(leg.costheta, angular, angular_idim, &leg.angular.frac);
+    set_pole_direction(leg, pbar, diff, r, local_frame, ellmax, ell_offsets, mmax, pbar_recursion);
     return leg;
 }
 
-// Port of add_weight3. The three legs are addressed uniformly as
-// (1, 2), (1, 3), (2, 3), which is what lets one loop bin all of them and
-// what the 3-dimensional angular table is indexed by.
-void add_weight3(double* counts, const double local_frame[3][3],
-                 const double* sposition1, const double* sposition2,
-                 const double* sposition3,
-                 const double* position1, const double* position2,
-                 const double* position3,
-                 const double* value1, const double* value2, const double* value3,
-                 const IndexValue& index_value1, const IndexValue& index_value2,
-                 const IndexValue& index_value3,
-                 const MeshAttrs& mattrs2, const MeshAttrs& mattrs3,
-                 const BinAttrs& battrs12, const BinAttrs& battrs13,
-                 const BinAttrs& battrs23, const WeightAttrs& wattrs,
-                 const Count3PoleLayout& layout) {
-    if (battrs12.ndim == 0 || battrs13.ndim == 0) return;
-    const bool has_third = (battrs23.ndim > 0);
-    const int ncoords = has_third ? 3 : 2;
-    const bool need_pole = (layout.nprojs > 0);
+// A particle's individual weight (1 without) and negative weight (0 without).
+inline double individual_weight(const Mesh& mesh, size_t iparticle) {
+    return mesh.index_value.size_individual_weight ? mesh_value(mesh, iparticle)[mesh.index_value.start_individual_weight] : 1.;
+}
 
-    const double* spos1[3] = {sposition1, sposition1, sposition2};
-    const double* spos2[3] = {sposition2, sposition3, sposition3};
-    const double* pos1[3] = {position1, position1, position2};
-    const double* pos2[3] = {position2, position3, position3};
+inline double negative_weight(const Mesh& mesh, size_t iparticle) {
+    return mesh.index_value.size_negative_weight ? mesh_value(mesh, iparticle)[mesh.index_value.start_negative_weight] : 0.;
+}
 
-    const BinAttrs* battrs[3] = {&battrs12, &battrs13, &battrs23};
-    const MeshAttrs* mattrs[3] = {&mattrs2, &mattrs3, &mattrs3};
+// The legs a walk keeps from the particle it is centred on to the particles
+// of one catalogue, with their far ends: index in their mesh, weights, and
+// position and position on the sphere, SoA, for the third leg. npbar Pbar
+// per leg with multipoles, none without.
+struct LegList {
+    size_t npbar = 0;
+    std::vector<size_t> index;
+    std::vector<int> bin;
+    std::vector<AngularAxis> angular;
+    std::vector<double> weight, negative, x, y, rho, pbar;
+    std::vector<double> ends[6];
 
-    double costheta[3];
-    double diff[3][NDIM];
-    double r[3] = {0., 0., 0.};
+    size_t size() const { return index.size(); }
 
-    for (int icoord = 0; icoord < 3; icoord++)
-        costheta[icoord] = clamp_unit(dot3(spos1[icoord], spos2[icoord]));
-
-    size_t ibin = 0;
-
-    for (int icoord = 0; icoord < 3; icoord++) {
-        if (icoord >= ncoords) continue;
-
-        const BinAttrs* battr = battrs[icoord];
-        const VAR_TYPE var = battr->var[0];
-        double value;
-
-        if (var == VAR_S || var == VAR_POLE) {
-            difference(diff[icoord], pos2[icoord], pos1[icoord], *mattrs[icoord]);
-            r[icoord] = std::sqrt(dot3(diff[icoord], diff[icoord]));
-            value = r[icoord];
-        }
-        else if (var == VAR_THETA) {
-            value = std::acos(costheta[icoord]) / DTORAD;
-        }
-        else return;
-
-        const int ib = get_sep_bin_index(value, battr->array[0],
-                                         static_cast<int>(battr->shape[0]),
-                                         battr->bin[0], true);
-        if (ib < 0) return;
-
-        ibin = ibin * battr->shape[0] + static_cast<size_t>(ib);
+    void clear() {
+        index.clear(); bin.clear(); angular.clear();
+        weight.clear(); negative.clear(); x.clear(); y.clear(); rho.clear(); pbar.clear();
+        for (auto& end : ends) end.clear();
     }
 
-    const double weight = triplet_weight(value1, value2, value3, index_value1, index_value2,
-                                         index_value3, costheta, wattrs);
-
-    if (has_third || !need_pole) {
-        counts[ibin] += weight;
-        return;
-    }
-
-    double rhat[2][NDIM];
-    for (int ivec = 0; ivec < 2; ivec++) {
-        if (r[ivec] == 0.) {
-            for (int icoord = 0; icoord < NDIM; icoord++)
-                rhat[ivec][icoord] = local_frame[0][icoord];
-        }
-        else {
-            for (int icoord = 0; icoord < NDIM; icoord++)
-                rhat[ivec][icoord] = diff[ivec][icoord] / r[ivec];
+    void push(size_t iparticle, const Mesh& mesh, const Leg& leg, const double* leg_pbar) {
+        index.push_back(iparticle);
+        bin.push_back(leg.bin);
+        angular.push_back(leg.angular);
+        weight.push_back(individual_weight(mesh, iparticle));
+        negative.push_back(negative_weight(mesh, iparticle));
+        x.push_back(leg.x);
+        y.push_back(leg.y);
+        rho.push_back(leg.rho);
+        pbar.insert(pbar.end(), leg_pbar, leg_pbar + npbar);
+        for (int icoord = 0; icoord < 3; icoord++) {
+            ends[icoord].push_back(mesh_position(mesh, iparticle)[icoord]);
+            ends[3 + icoord].push_back(mesh_sposition(mesh, iparticle)[icoord]);
         }
     }
 
-    const double* ez = local_frame[0];
-    const double* ex = local_frame[1];
-    const double* ey = local_frame[2];
-
-    double mu[2] = {0., 0.};
-    for (int ivec = 0; ivec < 2; ivec++) {
-        for (int icoord = 0; icoord < NDIM; icoord++)
-            mu[ivec] += rhat[ivec][icoord] * ez[icoord];
-        mu[ivec] = clamp_unit(mu[ivec]);
+    // Leg ileg as a triplet reads it (its cos(theta) and mu are not kept), and its Pbar.
+    Leg leg(size_t ileg) const {
+        Leg kept;
+        kept.bin = bin[ileg];
+        kept.x = x[ileg];
+        kept.y = y[ileg];
+        kept.rho = rho[ileg];
+        kept.angular = angular[ileg];
+        return kept;
     }
 
-    double xy[2][2] = {{0., 0.}, {0., 0.}};
-    for (int ivec = 0; ivec < 2; ivec++) {
-        for (int icoord = 0; icoord < NDIM; icoord++) {
-            xy[ivec][0] += rhat[ivec][icoord] * ex[icoord];
-            xy[ivec][1] += rhat[ivec][icoord] * ey[icoord];
-        }
+    const double* leg_pbar(size_t ileg) const { return pbar.data() + ileg * npbar; }
+};
+
+// Fills the base and threshold of table (ncells cells, which cell_of gives)
+// for the inner edges of nbins bins: the bins increase with the cells, or
+// decrease if reversed. The cells are monotonic in the value, so that the
+// inner edges in the cells before a value's are all passed, those after it
+// none: only the cell's own edge needs a comparison.
+template <class CellOf>
+void fill_edge_table(Count3CloseEdgeTable& table, size_t ncells, const double* edges, int64_t nbins, bool reversed, CellOf cell_of) {
+    table.base.assign(ncells, 0);
+    table.threshold.assign(ncells, std::numeric_limits<double>::quiet_NaN());
+    std::vector<int64_t> count(ncells, 0);
+    for (int64_t iedge = 1; iedge < nbins; iedge++) {
+        const size_t cell = cell_of(edges[iedge]);
+        count[cell]++;
+        table.threshold[cell] = edges[iedge];
     }
-
-    // The azimuthal separation enters only as cos and sin of m (phi1 - phi2),
-    // so it is taken from the dot and cross of the two transverse parts rather
-    // than from two arctangents.
-    double rho[2];
-    for (int ivec = 0; ivec < 2; ivec++)
-        rho[ivec] = std::sqrt(std::max(0., 1. - mu[ivec] * mu[ivec]));
-
-    double cdphi = 1., sdphi = 0.;
-    if (rho[0] > 1e-12 && rho[1] > 1e-12) {
-        const double inv = 1. / (rho[0] * rho[1]);
-        cdphi = clamp_unit((xy[0][0] * xy[1][0] + xy[0][1] * xy[1][1]) * inv);
-        // The cross product is oriented (1, 2) x (1, 3), so that sdphi is
-        // sin(phi12 - phi13) and compute_trig_up_to_m raises exp(+i dphi).
-        // Taken the other way round it raises the conjugate, which leaves the
-        // real coefficients untouched -- cos is even -- and negates every
-        // imaginary one against count3.
-        sdphi = clamp_unit((xy[0][1] * xy[1][0] - xy[0][0] * xy[1][1]) * inv);
+    int64_t passed = 0;
+    for (size_t istep = 0; istep < ncells; istep++) {
+        const size_t cell = reversed ? ncells - 1 - istep : istep;
+        table.base[cell] = (count[cell] > 1) ? -1 : passed;
+        passed += count[cell];
     }
+}
 
-    const int global_mmax = std::min(layout.ellmax1, layout.ellmax2);
+// The Count3CloseEdgeTable of nbins bins along increasing edges in s (range > 0): cells half the narrowest bin, kMaxTableCells at most.
+Count3CloseEdgeTable make_separation_table(const double* edges, int64_t nbins) {
+    Count3CloseEdgeTable table;
+    const double range = edges[nbins] - edges[0];
+    const size_t ncells = static_cast<size_t>(std::min(std::ceil(2. * range / get_narrowest_bin_width(edges, nbins)),
+                                                       static_cast<double>(kMaxTableCells - 1))) + 1;
+    table.origin = edges[0];
+    table.inv_cell = static_cast<double>(ncells - 1) / range;
+    table.base.resize(ncells);
+    // The kernel's cell of s (SeparationCell), in scalar.
+    auto cell_of = [&](double s) {
+        const double cell = std::floor((s - table.origin) * table.inv_cell);
+        return static_cast<size_t>(std::min(std::max(cell, 0.), static_cast<double>(table.base.size() - 1)));
+    };
+    fill_edge_table(table, ncells, edges, nbins, false, cell_of);
+    return table;
+}
 
-    double cm[MMAX_SIZE], sm[MMAX_SIZE];
-    compute_trig_up_to_m(global_mmax, cdphi, sdphi, cm, sm);
-
-    double P1[MMAX_SIZE][MMAX_SIZE];
-    double P2[MMAX_SIZE][MMAX_SIZE];
-    compute_pbar_all_lmax5(layout.ellmax1, mu[0], P1);
-    compute_pbar_all_lmax5(layout.ellmax2, mu[1], P2);
-
-    double* counts_bin = counts + ibin * layout.nprojs;
-
-    size_t iproj = 0;
-    for (size_t i1 = 0; i1 < layout.nells1; i1++) {
-        const int ell1 = static_cast<int>(layout.ells1[i1]);
-
-        for (size_t i2 = 0; i2 < layout.nells2; i2++) {
-            const int ell2 = static_cast<int>(layout.ells2[i2]);
-            const int mmax = std::min(ell1, ell2);
-
-            const double ell_norm =
-                std::sqrt(static_cast<double>((2 * ell1 + 1) * (2 * ell2 + 1)));
-
-            for (int m = 0; m <= mmax; m++) {
-                // The output slots of the cos and sin parts, -1 if not accumulated
-                const int icos = layout.output_index[iproj + static_cast<size_t>(m)];
-                const int isin = (m > 0) ? layout.output_index[iproj + static_cast<size_t>(mmax + m)] : -1;
-                if (icos < 0 && isin < 0) continue;
-                const double amp = weight * ell_norm * P1[ell1][m] * P2[ell2][m];
-                if (icos >= 0) counts_bin[icos] += amp * cm[m];
-                if (isin >= 0) counts_bin[isin] += amp * sm[m];
+// The Count3CloseEdgeTable of nbins bins along cos_edges, decreasing (theta
+// bins, then with the edges within guard) or increasing (the angular axis):
+// cells a third of the narrowest bin in log(1 - cos(theta)), kMaxTableCells
+// at most, from half the smallest positive 1 - cos(edge).
+Count3CloseEdgeTable make_cosine_table(const double* cos_edges, int64_t nbins, bool descending, double guard) {
+    Count3CloseEdgeTable table;
+    double x_min = 2.;
+    // The narrowest bin, in octaves of 1 - cos(theta).
+    double min_octaves = std::numeric_limits<double>::infinity();
+    for (int64_t iedge = 0; iedge <= nbins; iedge++) {
+        const double x = 1. - cos_edges[iedge];
+        if (x > 0.) x_min = std::min(x_min, x);
+        if (iedge == nbins) continue;
+        const double x_next = 1. - cos_edges[iedge + 1];
+        if (x > 0. && x_next > 0. && x_next != x) min_octaves = std::min(min_octaves, std::abs(std::log2(x_next / x)));
+    }
+    table.x_min = 0.5 * x_min;
+    const double x_max = 2.;
+    table.bits_min = hwy::BitCastScalar<uint64_t>(table.x_min);
+    const uint64_t bits_max = hwy::BitCastScalar<uint64_t>(x_max);
+    // A cell of 2^-m of an octave's mantissa spans at most 1.45 2^-m octaves.
+    int mantissa_bits = std::isfinite(min_octaves) ? static_cast<int>(std::ceil(std::log2(4.5 / min_octaves))) : 0;
+    mantissa_bits = std::min(std::max(mantissa_bits, 0), 20);
+    while (mantissa_bits > 0 && ((bits_max - table.bits_min) >> (52 - mantissa_bits)) >= kMaxTableCells) mantissa_bits--;
+    table.shift = 52 - mantissa_bits;
+    const size_t ncells = static_cast<size_t>((bits_max - table.bits_min) >> table.shift) + 1;
+    table.base.resize(ncells);
+    // The kernel's cell of cos(theta) (CosineCell), in scalar.
+    auto cell_of = [&](double costheta) {
+        const uint64_t bits = hwy::BitCastScalar<uint64_t>(std::max(1. - costheta, table.x_min));
+        return static_cast<size_t>(std::min<uint64_t>((bits - table.bits_min) >> table.shift, table.base.size() - 1));
+    };
+    // 1 - cos(theta), and so the cells, increase with the theta bins, and decrease with the angular ones.
+    fill_edge_table(table, ncells, cos_edges, nbins, !descending, cell_of);
+    if (guard > 0.) {
+        table.guard_lower.assign(ncells, std::numeric_limits<double>::quiet_NaN());
+        table.guard_upper.assign(ncells, std::numeric_limits<double>::quiet_NaN());
+        for (int64_t iedge = 0; iedge <= nbins; iedge++) {
+            const double edge = cos_edges[iedge];
+            // The cells decrease with cos(theta); twice the guard, for the rounding of edge +- guard.
+            for (size_t cell = cell_of(edge + 2. * guard); cell <= cell_of(edge - 2. * guard); cell++) {
+                if (std::isnan(table.guard_lower[cell])) table.guard_lower[cell] = edge;
+                else if (std::isnan(table.guard_upper[cell])) table.guard_upper[cell] = edge;
+                else table.base[cell] = -1;
             }
-
-            iproj += static_cast<size_t>(2 * mmax + 1);
         }
     }
+    return table;
 }
 
 }  // namespace
 
-void Count3Close(const Count3Args& args) {
-    using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
+void count3close(const Count3Args& args) {
+    CountTimer timer;
 
-    const ScalarMesh m1 = build_mesh(args.p1, args.attrs.mattrs1);
-    const ScalarMesh m2 = build_mesh(args.p2, args.attrs.mattrs2);
-    const ScalarMesh m3 = build_mesh(args.p3, args.attrs.mattrs3);
+    Mesh mesh1{}, mesh2{}, mesh3{};
+    const FreeMeshesAtExit free_meshes{&mesh1, &mesh2, &mesh3};
+    mesh1 = set_mesh(args.particles1, args.attrs.mattrs1, args.nthreads);
+    mesh2 = set_mesh(args.particles2, args.attrs.mattrs2, args.nthreads);
+    mesh3 = set_mesh(args.particles3, args.attrs.mattrs3, args.nthreads);
 
-    const auto t1 = Clock::now();
+    timer.meshed();
 
     const Count3PoleLayout layout =
         make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23, args.attrs.ells);
     const size_t csize = layout.csize;
 
     const LOS_TYPE los = get_count3_los(args.attrs.battrs12, args.attrs.battrs13);
-    const Count3Attrs& at = args.attrs;
-    // add_weight3 counts nothing without both of these axes.
-    if (at.battrs12.ndim == 0 || at.battrs13.ndim == 0) return;
+    const Count3Attrs& attrs = args.attrs;
+    // Nothing is counted without both of these axes.
+    if (attrs.battrs12.ndim == 0 || attrs.battrs13.ndim == 0) return;
 
     // The (1, 2) and (1, 3) tests, and the (2, 3) ones, shared by every strategy.
-    auto keep12 = [&](const double* s1, const double* s2, const double* p1, const double* p2) {
-        if (!is_selected_pair(s1, s2, p1, p2, at.sattrs12, at.mattrs2)) return false;
-        return !(at.veto12.ndim && is_selected_pair(s1, s2, p1, p2, at.veto12, at.mattrs2));
+    auto keep12 = [&](const double* sposition1, const double* sposition2, const double* position1, const double* position2) {
+        if (!is_selected_pair(sposition1, sposition2, position1, position2, attrs.sattrs12, attrs.mattrs2)) return false;
+        return !(attrs.veto12.ndim && is_selected_pair(sposition1, sposition2, position1, position2, attrs.veto12, attrs.mattrs2));
     };
-    auto keep13 = [&](const double* s1, const double* s3, const double* p1, const double* p3) {
-        if (!is_selected_pair(s1, s3, p1, p3, at.sattrs13, at.mattrs3)) return false;
-        return !(at.veto13.ndim && is_selected_pair(s1, s3, p1, p3, at.veto13, at.mattrs3));
+    auto keep13 = [&](const double* sposition1, const double* sposition3, const double* position1, const double* position3) {
+        if (!is_selected_pair(sposition1, sposition3, position1, position3, attrs.sattrs13, attrs.mattrs3)) return false;
+        return !(attrs.veto13.ndim && is_selected_pair(sposition1, sposition3, position1, position3, attrs.veto13, attrs.mattrs3));
     };
-    auto keep23 = [&](const double* s2, const double* s3, const double* p2, const double* p3) {
-        if (!is_selected_pair(s2, s3, p2, p3, at.sattrs23, at.mattrs3)) return false;
-        return !(at.veto23.ndim && is_selected_pair(s2, s3, p2, p3, at.veto23, at.mattrs3));
+    auto keep23 = [&](const double* sposition2, const double* sposition3, const double* position2, const double* position3) {
+        if (!is_selected_pair(sposition2, sposition3, position2, position3, attrs.sattrs23, attrs.mattrs3)) return false;
+        return !(attrs.veto23.ndim && is_selected_pair(sposition2, sposition3, position2, position3, attrs.veto23, attrs.mattrs3));
     };
 
-    // Without multipoles (no pole axis, or a (2, 3) axis, which add_weight3
-    // bins without them), a triplet is its three legs' bins and cos(theta),
-    // and each leg only depends on its two ends: it is computed once, where
-    // the walk fixes them, rather than once per triplet, and a pair outside
-    // the binning is dropped there. Otherwise every triplet goes through
-    // add_weight3, which needs the full geometry for the poles.
-    const bool has_third = (at.battrs23.ndim > 0);
-    const bool fast = has_third || (layout.nprojs == 0);
-    const size_t n13 = at.battrs13.shape[0], n23 = has_third ? at.battrs23.shape[0] : 1;
-    auto leg12 = [&](size_t i1, size_t i2) { return make_leg(at.battrs12, true, at.mattrs2, m1.sposition(i1), m2.sposition(i2), m1.position(i1), m2.position(i2)); };
-    auto leg13 = [&](size_t i1, size_t i3) { return make_leg(at.battrs13, true, at.mattrs3, m1.sposition(i1), m3.sposition(i3), m1.position(i1), m3.position(i3)); };
-    auto leg23 = [&](size_t i2, size_t i3) { return make_leg(at.battrs23, has_third, at.mattrs3, m2.sposition(i2), m3.sposition(i3), m2.position(i2), m3.position(i3)); };
+    // Without multipoles (no pole axis, or a (2, 3) axis, which is binned
+    // without them), a triplet is its three legs' bins and cos(theta), and
+    // each leg only depends on its two ends: it is computed once, where the
+    // walk fixes them, rather than once per triplet, and a pair outside the
+    // binning is dropped there. With multipoles, likewise for the legs
+    // (1, 2) and (1, 3) (pole_leg).
+    const bool has_third = (attrs.battrs23.ndim > 0);
+    const bool without_poles = has_third || (layout.nprojs == 0);
+    const size_t nbins13 = attrs.battrs13.shape[0], nbins23 = has_third ? attrs.battrs23.shape[0] : 1;
+    const CosThetaBins cos_bins12(attrs.battrs12, true), cos_bins13(attrs.battrs13, true), cos_bins23(attrs.battrs23, has_third);
+    const SeparationBins separation_bins12(attrs.battrs12), separation_bins13(attrs.battrs13), separation_bins23(attrs.battrs23);
+    const AngularWeight& angular = attrs.wattrs.angular;
+    auto make_leg12 = [&](size_t i1, size_t i2) { return make_leg(attrs.battrs12, true, attrs.mattrs2, mesh_sposition(mesh1, i1), mesh_sposition(mesh2, i2), mesh_position(mesh1, i1), mesh_position(mesh2, i2), cos_bins12, separation_bins12, angular, 0); };
+    auto make_leg13 = [&](size_t i1, size_t i3) { return make_leg(attrs.battrs13, true, attrs.mattrs3, mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3), cos_bins13, separation_bins13, angular, 1); };
+    auto make_leg23 = [&](size_t i2, size_t i3) { return make_leg(attrs.battrs23, has_third, attrs.mattrs3, mesh_sposition(mesh2, i2), mesh_sposition(mesh3, i3), mesh_position(mesh2, i2), mesh_position(mesh3, i3), cos_bins23, separation_bins23, angular, 2); };
     // Count3Attrs.nearer: the particle outside the close pair must be at least
     // as near the first particle of the pair as the second.
     auto is_nearer = [&](size_t i1, size_t i2, size_t i3) {
-        if (!at.nearer) return true;
-        const double* p1 = m1.position(i1);
-        const double* p2 = m2.position(i2);
-        const double* p3 = m3.position(i3);
+        const double* position1 = mesh_position(mesh1, i1);
+        const double* position2 = mesh_position(mesh2, i2);
+        const double* position3 = mesh_position(mesh3, i3);
         double diff_first[NDIM], diff_second[NDIM];
         if (args.close_pair == 12) {
-            difference(diff_first, p3, p1, at.mattrs3);
-            difference(diff_second, p3, p2, at.mattrs3);
+            difference(diff_first, position3, position1, attrs.mattrs3);
+            difference(diff_second, position3, position2, attrs.mattrs3);
         }
         else if (args.close_pair == 13) {
-            difference(diff_first, p2, p1, at.mattrs2);
-            difference(diff_second, p2, p3, at.mattrs3);
+            difference(diff_first, position2, position1, attrs.mattrs2);
+            difference(diff_second, position2, position3, attrs.mattrs3);
         }
         else {
-            difference(diff_first, p1, p2, at.mattrs2);
-            difference(diff_second, p1, p3, at.mattrs3);
+            difference(diff_first, position1, position2, attrs.mattrs2);
+            difference(diff_second, position1, position3, attrs.mattrs3);
         }
         return dot3(diff_first, diff_first) <= dot3(diff_second, diff_second);
     };
-    auto emit_legs = [&](double* local, const Leg& l12, const Leg& l13, const Leg& l23, size_t i1, size_t i2, size_t i3) {
-        if (l23.bin < 0) return;
-        if (!is_nearer(i1, i2, i3)) return;
-        const size_t ibin = ((static_cast<size_t>(l12.bin) * n13) + static_cast<size_t>(l13.bin)) * n23 + static_cast<size_t>(l23.bin);
-        const double costheta[3] = {l12.costheta, l13.costheta, l23.costheta};
-        local[ibin] += triplet_weight(m1.value(i1), m2.value(i2), m3.value(i3), m1.iv, m2.iv, m3.iv, costheta, at.wattrs);
+    // With multipoles, the legs (1, 2) and (1, 3) are computed once where the
+    // walk fixes them too (pole_leg), with their Pbar_ell^m; a triplet then
+    // only combines them through the azimuthal angle between them, with the
+    // operations of add_triplet in cuda/src/count3close.cu, in its order.
+    int ell_offsets1[MMAX_SIZE], ell_offsets2[MMAX_SIZE];
+    const size_t npbar1 = set_count3_ell_offsets(layout.ells1, layout.nells1, ell_offsets1);
+    const size_t npbar2 = set_count3_ell_offsets(layout.ells2, layout.nells2, ell_offsets2);
+    // The highest azimuthal order that couples the two legs: no Pbar of a higher order is ever read.
+    const int global_mmax = std::min(layout.ellmax1, layout.ellmax2);
+    // The (ell1, ell2, m) terms with an output, in the order of the loops of add_triplet in cuda/src/count3close.cu (m, then
+    // ell1, then ell2), so that a triplet only visits these: where the legs' Pbar_ell1^m and Pbar_ell2^m sit, the
+    // normalization sqrt((2 ell1 + 1) (2 ell2 + 1)), and the output slots of the cos and sin parts, -1 if not accumulated.
+    // Projections are in the order of the layout: (ell1, ell2), then cos m = 0..min(ell1, ell2) and sin m = 1..min(ell1, ell2).
+    struct PoleTerm {
+        int m, pbar_offset1, pbar_offset2;
+        double norm;
+        int icos, isin;
     };
-    auto emit = [&](double* local, const double local_frame[3][3], size_t i1, size_t i2, size_t i3) {
-        if (!is_nearer(i1, i2, i3)) return;
-        add_weight3(local, local_frame, m1.sposition(i1), m2.sposition(i2), m3.sposition(i3),
-                    m1.position(i1), m2.position(i2), m3.position(i3),
-                    m1.value(i1), m2.value(i2), m3.value(i3), m1.iv, m2.iv, m3.iv,
-                    at.mattrs2, at.mattrs3, at.battrs12, at.battrs13, at.battrs23, at.wattrs, layout);
+    std::vector<PoleTerm> pole_terms;
+    for (int m = 0; m <= global_mmax; m++) {
+        size_t proj_offset = 0;
+        for (size_t iell1 = 0; iell1 < layout.nells1; iell1++) {
+            const int ell1 = static_cast<int>(layout.ells1[iell1]);
+            for (size_t iell2 = 0; iell2 < layout.nells2; iell2++) {
+                const int ell2 = static_cast<int>(layout.ells2[iell2]);
+                const size_t iproj = proj_offset;
+                proj_offset += 2 * std::min(ell1, ell2) + 1;
+                if (ell1 < m || ell2 < m) continue;
+                const int icos = layout.output_index[iproj + static_cast<size_t>(m)];
+                const int isin = (m > 0) ? layout.output_index[iproj + static_cast<size_t>(std::min(ell1, ell2) + m)] : -1;
+                if (icos < 0 && isin < 0) continue;
+                pole_terms.push_back({m, ell_offsets1[ell1] + m, ell_offsets2[ell2] + m,
+                                      std::sqrt(static_cast<double>((2 * ell1 + 1) * (2 * ell2 + 1))), icos, isin});
+            }
+        }
+    }
+    const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
+    auto pole_leg12 = [&](double* pbar, const double local_frame[3][3], size_t i1, size_t i2) {
+        return pole_leg(pbar, attrs.battrs12, attrs.mattrs2, mesh_sposition(mesh1, i1), mesh_sposition(mesh2, i2), mesh_position(mesh1, i1), mesh_position(mesh2, i2),
+                        local_frame, layout.ellmax1, ell_offsets1, global_mmax, pbar_recursion, separation_bins12, angular, 0);
     };
+    auto pole_leg13 = [&](double* pbar, const double local_frame[3][3], size_t i1, size_t i3) {
+        return pole_leg(pbar, attrs.battrs13, attrs.mattrs3, mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3),
+                        local_frame, layout.ellmax2, ell_offsets2, global_mmax, pbar_recursion, separation_bins13, angular, 1);
+    };
+    // Adds a triplet with multipoles, from its legs (1, 2) and (1, 3) and its
+    // weight, as add_triplet in cuda/src/count3close.cu: its multipoles,
+    // which only couple the two legs through the azimuthal angle between
+    // them. (Without multipoles, the walk adds the weight to the triplet's
+    // bin itself, the close leg's part of the bin found once per close
+    // partner.)
+    auto add_triplet = [&](double* local, const Leg& leg12, const double* pbar12, const Leg& leg13, const double* pbar13,
+                           double weight) {
+        const size_t ibin = static_cast<size_t>(leg12.bin) * nbins13 + static_cast<size_t>(leg13.bin);
+        // Order by order, cos(m dphi) and sin(m dphi) by angle addition.
+        double cos_m[MMAX_SIZE] = {1.}, sin_m[MMAX_SIZE] = {0.};
+        if (global_mmax > 0) {
+            double cos_dphi = 1., sin_dphi = 0.;
+            if (leg12.rho > 1e-12 && leg13.rho > 1e-12) {
+                const double inv_rho_product = 1. / (leg12.rho * leg13.rho);
+                cos_dphi = clamp_unit((leg12.x * leg13.x + leg12.y * leg13.y) * inv_rho_product);
+                sin_dphi = clamp_unit((leg12.y * leg13.x - leg12.x * leg13.y) * inv_rho_product);
+            }
+            for (int m = 1; m <= global_mmax; m++) {
+                cos_m[m] = cos_dphi * cos_m[m - 1] - sin_dphi * sin_m[m - 1];
+                sin_m[m] = sin_dphi * cos_m[m - 1] + cos_dphi * sin_m[m - 1];
+            }
+        }
+        double* counts_bin = local + ibin * layout.nprojs;
+        for (const PoleTerm& term : pole_terms) {
+            const double amplitude = term.norm * (weight * pbar12[term.pbar_offset1]) * pbar13[term.pbar_offset2];
+            if (term.icos >= 0) counts_bin[term.icos] += amplitude * cos_m[term.m];
+            if (term.isin >= 0) counts_bin[term.isin] += amplitude * sin_m[term.m];
+        }
+    };
+    // With multipoles, the walk from particle 2 meets each particle 1 many times: its line-of-sight frame is built once, here.
+    std::vector<double> frames1;
+    if (args.close_pair == 23 && !without_poles) {
+        frames1.resize(9 * mesh1.total_nparticles);
+        const long total1 = static_cast<long>(mesh1.total_nparticles);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(args.nthreads) schedule(static)
+#endif
+        for (long i1 = 0; i1 < total1; i1++)
+            build_los_frame(mesh_sposition(mesh1, i1), los, reinterpret_cast<double (*)[3]>(frames1.data() + 9 * i1));
+    }
+    auto frame1 = [&](size_t i1) { return reinterpret_cast<const double (*)[3]>(frames1.data() + 9 * i1); };
+
+    // The third leg: (2, 3), between the close partner and the wide candidate,
+    // for the walks from particle 1; (1, 3), between the wide candidate and
+    // the close partner, for the walk from particle 2. The kernel bins it
+    // where it can; with multipoles on it, the kept loop then adds its
+    // direction. Where it cannot -- theta bins in its pole leg (an
+    // arccosine), bins with neither a formula nor a table, an angular axis
+    // without custom edges -- it keeps the pairs selected and within the range
+    // of the bins, and leaves each to the scalar path.
+    const bool third_is_23 = (args.close_pair != 23);
+    Count3CloseThirdLeg third;
+    {
+        const SelectionAttrs& selection = third_is_23 ? attrs.sattrs23 : attrs.sattrs13;
+        const SelectionAttrs& veto = third_is_23 ? attrs.veto23 : attrs.veto13;
+        const BinAttrs& battrs = third_is_23 ? attrs.battrs23 : attrs.battrs13;
+        const bool binned = third_is_23 ? has_third : true;
+        const int angular_idim = third_is_23 ? 2 : 1;
+        third.selection = get_selection_ranges(selection);
+        third.veto = get_selection_ranges(veto);
+        if (binned) {
+            const VAR_TYPE var = battrs.var[0];
+            const SeparationBins& separation_bins = third_is_23 ? separation_bins23 : separation_bins13;
+            if (var == VAR_THETA && (third_is_23 || without_poles)) {
+                third.binning = Count3CloseThirdLeg::kTheta;
+                third.cos_edges = (third_is_23 ? cos_bins23 : cos_bins13).cos_edges;
+                third.table = make_cosine_table(third.cos_edges.data(), static_cast<int64_t>(third.cos_edges.size()) - 1, true, pairmath::kCosThetaGuard);
+                third.guard = pairmath::kCosThetaGuard;
+            }
+            else if ((var == VAR_S || var == VAR_POLE) && battrs.bin[0] == BIN_LIN) {
+                third.binning = Count3CloseThirdLeg::kLinear;
+                third.edges = battrs.array[0];
+                third.nbins = static_cast<int64_t>(battrs.shape[0]);
+            }
+            else if ((var == VAR_S || var == VAR_POLE) && !separation_bins.cell_bins.empty()) {
+                third.binning = Count3CloseThirdLeg::kTable;
+                third.edges = battrs.array[0];
+                third.nbins = static_cast<int64_t>(battrs.shape[0]);
+                third.table = make_separation_table(third.edges, third.nbins);
+            }
+            else {
+                third.recheck_all = true;
+            }
+        }
+        if (angular.size) {
+            if (angular.sep_is_edges[angular_idim] && angular.bin[angular_idim] == BIN_CUSTOM) {
+                third.angular_edges = angular.sep[angular_idim];
+                third.angular_nbins = static_cast<int64_t>(angular.shape[angular_idim]);
+                third.angular_table = make_cosine_table(third.angular_edges, third.angular_nbins, false, 0.);
+            }
+            else {
+                third.recheck_all = true;
+            }
+        }
+        if (third.recheck_all) {
+            third.binning = Count3CloseThirdLeg::kUnbinned;
+            third.angular_nbins = 0;
+            // The range of the bins, with margins no rounding crosses, as a selection.
+            if (binned) {
+                const VAR_TYPE var = battrs.var[0];
+                const double edge_min = battrs.array[0][0], edge_max = battrs.array[0][battrs.shape[0]];
+                SelectionRanges& ranges = third.selection;
+                if (var == VAR_S || var == VAR_POLE) {
+                    ranges.with_s = true;
+                    ranges.s2_min = std::max(ranges.s2_min, edge_min * edge_min * (1. - 1e-12));
+                    ranges.s2_max = std::min(ranges.s2_max, edge_max * edge_max * (1. + 1e-12));
+                }
+                else if (var == VAR_THETA) {
+                    ranges.with_theta = true;
+                    ranges.costheta_min = std::max(ranges.costheta_min, (edge_max < 180.) ? std::cos(edge_max * DTORAD) - 1e-12 : -INFINITY);
+                    ranges.costheta_max = std::min(ranges.costheta_max, (edge_min > 0.) ? std::cos(edge_min * DTORAD) + 1e-12 : INFINITY);
+                }
+            }
+        }
+        third.periodic = attrs.mattrs3.periodic;
+        for (int axis = 0; axis < 3; axis++) third.boxsize[axis] = attrs.mattrs3.boxsize[axis];
+    }
+    // Pbar_0^0 of a monopole third leg (1, 3), as pole_leg leaves it.
+    const double unit_pbar[1] = {1.};
+    // Without multipoles, the strides of the bins of the legs (1, 2), (1, 3)
+    // and (2, 3) in the counts.
+    const size_t bin_strides[3] = {nbins13 * nbins23, nbins23, 1};
+    const bool with_negative = mesh1.index_value.size_negative_weight && mesh2.index_value.size_negative_weight && mesh3.index_value.size_negative_weight;
+
+    // How many wide candidates are kept before the triplets with them are formed.
+    constexpr size_t kChunk = 512;
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads(args.nthreads)
 #endif
     {
         std::vector<double> local(csize, 0.);
-        // Each candidate with its leg to the particle the walk is centred on
-        // (unused, and left default, outside the fast path).
-        std::vector<std::pair<size_t, Leg>> close, cand3;
+        // The legs to the close partners and, a chunk at a time, to the wide
+        // candidates; for (1, 2), the close partners are particles 2 and the
+        // wide candidates particles 3; for (1, 3), the reverse; for (2, 3),
+        // particles 3 and particles 1.
+        LegList close, wide;
+        if (!without_poles) {
+            close.npbar = (args.close_pair == 12) ? npbar1 : (args.close_pair == 13) ? npbar2 : 0;
+            wide.npbar = (args.close_pair == 12) ? npbar2 : npbar1;
+        }
+        std::vector<double> pbar(std::max(npbar1, npbar2) + 1), pbar_third(npbar2 + 1);
+        Count3CloseKept kept;
+        // The particle the walk is centred on, and its weights.
+        size_t centre = 0;
+        double centre_weight = 1., centre_negative = 0.;
+
+        // The scalar third leg, from close partner iclose to wide candidate
+        // iwide, with its Pbar in pbar_third for a (1, 3) leg with
+        // multipoles: false if the pair is not selected or out of the binning.
+        auto scalar_third_leg = [&](size_t iclose, size_t iwide, Leg& third_leg) {
+            if (third_is_23) {
+                const size_t i2 = (args.close_pair == 12) ? close.index[iclose] : wide.index[iwide];
+                const size_t i3 = (args.close_pair == 12) ? wide.index[iwide] : close.index[iclose];
+                if (!keep23(mesh_sposition(mesh2, i2), mesh_sposition(mesh3, i3), mesh_position(mesh2, i2), mesh_position(mesh3, i3))) return false;
+                third_leg = make_leg23(i2, i3);
+                return third_leg.bin >= 0;
+            }
+            const size_t i1 = wide.index[iwide], i3 = close.index[iclose];
+            if (!keep13(mesh_sposition(mesh1, i1), mesh_sposition(mesh3, i3), mesh_position(mesh1, i1), mesh_position(mesh3, i3))) return false;
+            third_leg = without_poles ? make_leg13(i1, i3) : pole_leg13(pbar_third.data(), frame1(i1), i1, i3);
+            return third_leg.bin >= 0;
+        };
+        // The triplets of the close partners with the chunk of wide candidates
+        // kept so far, for the strategy close_pair_constant (12, 13 or 23)
+        // and with multipoles or not (poles_constant, !without_poles), known at
+        // compile time, as count3close_kernel in cuda/src/count3close.cu is
+        // templated on them.
+        auto flush_strategy = [&](auto close_pair_constant, auto poles_constant) {
+            constexpr int kClosePair = decltype(close_pair_constant)::value;
+            constexpr bool kPoles = decltype(poles_constant)::value;
+            // Where the centre, the close partner and the wide candidate are
+            // among the particles 1, 2 and 3 of a triplet (0, 1, 2), and the
+            // close, wide and third legs among its legs (1, 2), (1, 3) and
+            // (2, 3), the axes of the angular upweight table. For the
+            // strategies (1, 2), (1, 3) and (2, 3), the centre is particle 1,
+            // 1 and 2, the close partner 2, 3 and 3, the wide candidate 3, 2
+            // and 1; the close leg is (1, 2), (1, 3) and (2, 3), the wide one
+            // (1, 3), (1, 2) and (1, 2), the third one (2, 3), (2, 3) and (1, 3).
+            constexpr int centre_slot = (kClosePair == 23) ? 1 : 0;
+            constexpr int close_slot = (kClosePair == 12) ? 1 : 2;
+            constexpr int wide_slot = (kClosePair == 12) ? 2 : (kClosePair == 13) ? 1 : 0;
+            constexpr int close_axis = (kClosePair == 12) ? 0 : (kClosePair == 13) ? 1 : 2;
+            constexpr int wide_axis = (kClosePair == 12) ? 1 : 0;
+            constexpr int third_axis = (kClosePair == 23) ? 1 : 2;
+            const double* ends[6];
+            for (int iend = 0; iend < 6; iend++) ends[iend] = wide.ends[iend].data();
+            for (size_t iclose = 0; iclose < close.size(); iclose++) {
+                const double position[3] = {close.ends[0][iclose], close.ends[1][iclose], close.ends[2][iclose]};
+                const double sposition[3] = {close.ends[3][iclose], close.ends[4][iclose], close.ends[5][iclose]};
+                const size_t nkept = count3close_third_legs(third, position, sposition, ends, wide.size(), kept);
+                // What the triplets with this close partner share: the
+                // centre and the close partner, their weights, and the close
+                // leg, in their slots of the triplet; without multipoles, the
+                // close leg's part of the bin.
+                const Leg close_leg = close.leg(iclose);
+                size_t particles[3] = {};
+                double weights[3] = {}, negatives[3] = {};
+                int angular_index[3] = {};
+                double angular_frac[3] = {};
+                particles[centre_slot] = centre;
+                weights[centre_slot] = centre_weight;
+                negatives[centre_slot] = centre_negative;
+                particles[close_slot] = close.index[iclose];
+                weights[close_slot] = close.weight[iclose];
+                negatives[close_slot] = close.negative[iclose];
+                angular_index[close_axis] = close_leg.angular.index;
+                angular_frac[close_axis] = close_leg.angular.frac;
+                const size_t close_offset = static_cast<size_t>(close_leg.bin) * bin_strides[close_axis];
+                for (size_t ikept = 0; ikept < nkept; ikept++) {
+                    const size_t iwide = static_cast<size_t>(kept.index[ikept]);
+                    // The third leg, as the kernel bins it, else from the scalar
+                    // path (into a leg of its own, so that the kernel's stays in
+                    // registers).
+                    Leg third_leg;
+                    const double* third_pbar = unit_pbar;
+                    const bool recheck = (kept.bin[ikept] == kRecheckBin);
+                    if (recheck) {
+                        Leg rechecked_leg;
+                        if (!scalar_third_leg(iclose, iwide, rechecked_leg)) continue;
+                        third_leg = rechecked_leg;
+                        third_pbar = pbar_third.data();
+                    }
+                    else {
+                        third_leg.bin = static_cast<int>(kept.bin[ikept]);
+                        third_leg.angular.index = static_cast<int>(kept.angular[ikept]);
+                    }
+                    particles[wide_slot] = wide.index[iwide];
+                    if (attrs.nearer && !is_nearer(particles[0], particles[1], particles[2])) continue;
+                    weights[wide_slot] = wide.weight[iwide];
+                    negatives[wide_slot] = wide.negative[iwide];
+                    double angular_weight = 1.;
+                    if (angular.size) {
+                        angular_index[wide_axis] = wide.angular[iwide].index;
+                        angular_frac[wide_axis] = wide.angular[iwide].frac;
+                        angular_index[third_axis] = third_leg.angular.index;
+                        angular_frac[third_axis] = third_leg.angular.frac;
+                        angular_weight = pairmath::angular_weight_at<3>(angular_index, angular_frac, angular);
+                    }
+                    const double weight = pairmath::get_triplet_weight(weights, negatives, with_negative, angular_weight);
+                    if constexpr (!kPoles) {
+                        local[close_offset + static_cast<size_t>(wide.bin[iwide]) * bin_strides[wide_axis]
+                              + static_cast<size_t>(third_leg.bin) * bin_strides[third_axis]] += weight;
+                    }
+                    else {
+                        // The third leg, when it has multipoles, the (1, 3) leg of the
+                        // walk from particle 2, is projected in the frame of particle
+                        // 1, as pole_leg13 does.
+                        if (kClosePair == 23 && !recheck && layout.ellmax2 > 0) {
+                            const size_t i1 = wide.index[iwide], i3 = close.index[iclose];
+                            double diff[NDIM];
+                            difference(diff, mesh_position(mesh3, i3), mesh_position(mesh1, i1), attrs.mattrs3);
+                            set_pole_direction(third_leg, pbar_third.data(), diff, std::sqrt(dot3(diff, diff)), frame1(i1),
+                                               layout.ellmax2, ell_offsets2, global_mmax, pbar_recursion);
+                            third_pbar = pbar_third.data();
+                        }
+                        // The legs (1, 2) and (1, 3), in the order of add_triplet.
+                        const Leg wide_leg = wide.leg(iwide);
+                        const Leg* legs[3] = {};
+                        const double* pbars[3] = {};
+                        legs[close_axis] = &close_leg;
+                        legs[wide_axis] = &wide_leg;
+                        legs[third_axis] = &third_leg;
+                        pbars[close_axis] = close.leg_pbar(iclose);
+                        pbars[wide_axis] = wide.leg_pbar(iwide);
+                        pbars[third_axis] = third_pbar;
+                        add_triplet(local.data(), *legs[0], pbars[0], *legs[1], pbars[1], weight);
+                    }
+                }
+            }
+            wide.clear();
+        };
+        auto flush_poles = [&](auto close_pair_constant) {
+            if (without_poles) flush_strategy(close_pair_constant, std::false_type{});
+            else flush_strategy(close_pair_constant, std::true_type{});
+        };
+        auto flush = [&]() {
+            if (wide.size() == 0) return;
+            if (args.close_pair == 12) flush_poles(std::integral_constant<int, 12>{});
+            else if (args.close_pair == 13) flush_poles(std::integral_constant<int, 13>{});
+            else flush_poles(std::integral_constant<int, 23>{});
+        };
+        // Keeps the leg (1, 2) or (1, 3) from particle 1 to particle i of mesh,
+        // as make_leg or pole_leg gives it (with its Pbar in pbar), in list.
+        auto keep_leg = [&](LegList& list, size_t i, const Mesh& mesh, const Leg& leg) {
+            if (leg.bin >= 0) list.push(i, mesh, leg, pbar.data());
+        };
 
         if (args.close_pair == 23) {
             // Walk from each particle 2, as CUDA does: its close particles 3
             // first, in the (2, 3) window, then particle 1 in the (1, 2) one.
-            // Centred on particle 1 instead, the (1, 3) leg -- often unbounded
-            // here -- made every primary sweep the whole of catalogue 3.
-            // The frame is particle 1's, so it is built per particle 1, and
-            // only when a pole needs it.
-            const bool need_frame = !fast;
-            const long total2 = static_cast<long>(m2.total);
+            // Centring on particle 1 would make every primary sweep the whole
+            // of catalogue 3, the (1, 3) leg being often unbounded here.
+            // The frame is particle 1's (frames1).
+            const long total2 = static_cast<long>(mesh2.total_nparticles);
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 8)
 #endif
             for (long i2 = 0; i2 < total2; i2++) {
-                const double* position2 = m2.position(i2);
-                const double* sposition2 = m2.sposition(i2);
+                centre = static_cast<size_t>(i2);
+                centre_weight = individual_weight(mesh2, centre);
+                centre_negative = negative_weight(mesh2, centre);
+                const double* position2 = mesh_position(mesh2, i2);
+                const double* sposition2 = mesh_sposition(mesh2, i2);
 
                 close.clear();
-                for_each_candidate(at.mattrs3, m3, position2, sposition2, [&](size_t i3) {
-                    if (!keep23(sposition2, m3.sposition(i3), position2, m3.position(i3))) return;
-                    Leg l23;
-                    if (fast && (l23 = leg23(i2, i3)).bin < 0) return;
-                    close.emplace_back(i3, l23);
+                for_each_candidate(attrs.mattrs3, mesh3, position2, sposition2, [&](size_t i3) {
+                    if (!keep23(sposition2, mesh_sposition(mesh3, i3), position2, mesh_position(mesh3, i3))) return;
+                    const Leg leg23 = make_leg23(i2, i3);
+                    if (without_poles && leg23.bin < 0) return;
+                    close.push(i3, mesh3, leg23, nullptr);
                 });
-                if (close.empty()) continue;
+                if (close.size() == 0) continue;
 
-                for_each_candidate(at.mattrs1, m1, position2, sposition2, [&](size_t i1) {
-                    const double* position1 = m1.position(i1);
-                    const double* sposition1 = m1.sposition(i1);
-                    if (!keep12(sposition1, sposition2, position1, position2)) return;
-                    if (fast) {
-                        const Leg l12 = leg12(i1, i2);
-                        if (l12.bin < 0) return;
-                        for (const auto& [i3, l23] : close) {
-                            if (!keep13(sposition1, m3.sposition(i3), position1, m3.position(i3))) continue;
-                            const Leg l13 = leg13(i1, i3);
-                            if (l13.bin < 0) continue;
-                            emit_legs(local.data(), l12, l13, l23, i1, i2, i3);
-                        }
-                        return;
-                    }
-                    double local_frame[3][3] = {};
-                    if (need_frame) build_los_frame(sposition1, los, local_frame);
-                    for (const auto& [i3, l23] : close) {
-                        if (!keep13(sposition1, m3.sposition(i3), position1, m3.position(i3))) continue;
-                        emit(local.data(), local_frame, i1, i2, i3);
-                    }
+                for_each_candidate(attrs.mattrs1, mesh1, position2, sposition2, [&](size_t i1) {
+                    if (!keep12(mesh_sposition(mesh1, i1), sposition2, mesh_position(mesh1, i1), position2)) return;
+                    keep_leg(wide, i1, mesh1, without_poles ? make_leg12(i1, i2) : pole_leg12(pbar.data(), frame1(i1), i1, i2));
+                    if (wide.size() == kChunk) flush();
                 });
+                flush();
             }
         }
         else {
-            const long total1 = static_cast<long>(m1.total);
+            const long total1 = static_cast<long>(mesh1.total_nparticles);
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 8)
 #endif
             for (long i1 = 0; i1 < total1; i1++) {
-                const double* position1 = m1.position(i1);
-                const double* sposition1 = m1.sposition(i1);
+                centre = static_cast<size_t>(i1);
+                centre_weight = individual_weight(mesh1, centre);
+                centre_negative = negative_weight(mesh1, centre);
+                const double* position1 = mesh_position(mesh1, i1);
+                const double* sposition1 = mesh_sposition(mesh1, i1);
 
                 double local_frame[3][3] = {};
-                if (!fast) build_los_frame(sposition1, los, local_frame);
+                if (!without_poles) build_los_frame(sposition1, los, local_frame);
 
-                // Leg 3's candidates, and the (1, 3) tests, depend only on the
-                // primary, so they are gathered once here rather than re-walked
-                // for every candidate of leg 2. Centred on particle 1, like the
-                // CUDA traversal: the (1, 3) window bounds this leg, not (2, 3).
-                auto gather3 = [&]() {
-                    cand3.clear();
-                    for_each_candidate(at.mattrs3, m3, position1, sposition1, [&](size_t i3) {
-                        if (!keep13(sposition1, m3.sposition(i3), position1, m3.position(i3))) return;
-                        Leg l13;
-                        if (fast && (l13 = leg13(i1, i3)).bin < 0) return;
-                        cand3.emplace_back(i3, l13);
+                // The legs from particle 1 to particle 2 (from the mesh of
+                // catalogue 2, whose window bounds the (1, 2) leg) and to
+                // particle 3, for the close or the wide list.
+                auto sweep2 = [&](LegList& list, bool chunked) {
+                    for_each_candidate(attrs.mattrs2, mesh2, position1, sposition1, [&](size_t i2) {
+                        if (!keep12(sposition1, mesh_sposition(mesh2, i2), position1, mesh_position(mesh2, i2))) return;
+                        keep_leg(list, i2, mesh2, without_poles ? make_leg12(i1, i2) : pole_leg12(pbar.data(), local_frame, i1, i2));
+                        if (chunked && list.size() == kChunk) flush();
                     });
                 };
-                // The triplets of particle 1 with particle 2 and its leg.
-                auto triplets = [&](size_t i2, const Leg& l12) {
-                    for (const auto& [i3, l13] : cand3) {
-                        if (!keep23(m2.sposition(i2), m3.sposition(i3), m2.position(i2), m3.position(i3))) continue;
-                        if (fast) emit_legs(local.data(), l12, l13, leg23(i2, i3), i1, i2, i3);
-                        else emit(local.data(), local_frame, i1, i2, i3);
-                    }
+                auto sweep3 = [&](LegList& list, bool chunked) {
+                    for_each_candidate(attrs.mattrs3, mesh3, position1, sposition1, [&](size_t i3) {
+                        if (!keep13(sposition1, mesh_sposition(mesh3, i3), position1, mesh_position(mesh3, i3))) return;
+                        keep_leg(list, i3, mesh3, without_poles ? make_leg13(i1, i3) : pole_leg13(pbar.data(), local_frame, i1, i3));
+                        if (chunked && list.size() == kChunk) flush();
+                    });
                 };
 
-                if (args.close_pair == 12) {
-                    // The close particles 2 first: most primaries have none,
-                    // and then the wide (1, 3) window is never swept. The
-                    // visit order is that of the walk below, so the
-                    // accumulation order is unchanged.
-                    close.clear();
-                    for_each_candidate(at.mattrs2, m2, position1, sposition1, [&](size_t i2) {
-                        if (!keep12(sposition1, m2.sposition(i2), position1, m2.position(i2))) return;
-                        Leg l12;
-                        if (fast && (l12 = leg12(i1, i2)).bin < 0) return;
-                        close.emplace_back(i2, l12);
-                    });
-                    if (close.empty()) continue;
-                    gather3();
-                    for (const auto& [i2, l12] : close) triplets(i2, l12);
-                    continue;
-                }
-
-                gather3();
-                if (cand3.empty()) continue;
-                for_each_candidate(at.mattrs2, m2, position1, sposition1, [&](size_t i2) {
-                    if (!keep12(sposition1, m2.sposition(i2), position1, m2.position(i2))) return;
-                    Leg l12;
-                    if (fast && (l12 = leg12(i1, i2)).bin < 0) return;
-                    triplets(i2, l12);
-                });
+                // The close partners first: most primaries have none, and
+                // then the wide window is never swept.
+                close.clear();
+                if (args.close_pair == 12) sweep2(close, false);
+                else sweep3(close, false);
+                if (close.size() == 0) continue;
+                if (args.close_pair == 12) sweep3(wide, true);
+                else sweep2(wide, true);
+                flush();
             }
         }
 
@@ -459,12 +1048,10 @@ void Count3Close(const Count3Args& args) {
         for (size_t b = 0; b < csize; b++) args.out[b] += local[b];
     }
 
-    if (args.timings) {
-        using Sec = std::chrono::duration<double>;
-        args.timings[0] = Sec(t1 - t0).count();
-        args.timings[1] = Sec(Clock::now() - t1).count();
-    }
+    timer.write(args.timings);
 }
 
 }  // namespace cpu
 }  // namespace cucount
+
+#endif  // HWY_ONCE

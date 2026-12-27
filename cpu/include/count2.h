@@ -1,59 +1,91 @@
-// The CPU pair counts: both entry points, and the data layout they share.
+// The CPU pair counts, as cuda/include/count2.h declares them: the entry point
+// of both CPU bindings (cpu/src/bind.cpp and cpu/src/ffi_bind.cpp), the two
+// paths it takes, and the walk over the mesh cells within reach of a particle,
+// which the triplet counts take too.
 //
-// Count2Kernel is the vectorised Highway path, over the shapes worth
-// vectorising -- s, (s, mu) and (s, pole) binning on a cartesian mesh. Count2
-// is the scalar path serving everything else the CUDA backend accepts (theta
-// / rp / pi / k axes in any combination, the angular mesh), one pair at a time
-// over the shared attrs structs. is_vectorized says which one a request takes.
+// count2_kernel is the Highway kernel for the shapes worth a kernel of their
+// own -- s, (s, mu) and (s, pole) binning on a cartesian mesh. count2_generic
+// is the generic path serving everything else the CUDA backend accepts (theta /
+// rp / pi / k axes in any combination, the angular mesh): a vectorised sweep
+// bins the pairs, and the scalar weighting of the CUDA backend
+// (include/weight2.h) weights them. count2 says which one a request takes.
 //
-// The two are deliberately separate translation units. Folding the generic
-// cases into the kernel would put runtime branches in its inner loop, which
-// the A/B benchmark has twice shown costs the plain path 2-8% even when the
-// branch is never taken.
+// The two are compiled apart, both from cpu/src/count2.cpp (cpu/CMakeLists.txt).
+// Folding the generic cases into the kernel would put runtime branches in its
+// inner loop.
 //
 // Nothing here depends on Highway, so this header is safe to include once per
-// program rather than once per SIMD target; the kernel body that is compiled
-// per target lives in count2-inl.h.
+// program rather than once per SIMD target; the code compiled per target is in
+// cpu/src/count2.cpp and count2-inl.h.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <utility>
 #include <vector>
 
 // BIN_TYPE, LOS_TYPE and the rest of the shared vocabulary. Both backends
-// classify a request with the same enumerators, so this header carries no
-// mirror of its own. The CUDA include is skipped: nothing here needs it.
-//
-// common.h defines its convenience macros (FLOAT, INT, MIN, MAX, CLIP)
-// outside its include guard; cmath.h undefines them again, so a SIMD
-// translation unit includes this header before that one and the macros never
-// reach the per-target code.
-#ifndef CUCOUNT_NO_CUDA
-#define CUCOUNT_NO_CUDA
-#endif
+// classify a request with the same enumerators.
 #include "common.h"
-// The scalar per-pair math, and the shared request bundle: what to count,
-// identical on both backends.
+// The per-pair math, the shared request bundle and the pair weighting, identical
+// on both backends.
 #include "cmath.h"
 #include "args.h"
+#include "layout.h"
+#include "weight2.h"
+#include "mesh.h"
 
 namespace cucount {
 namespace cpu {
 
-// How the histogram is written back. No CUDA counterpart: it is a CPU tuning
-// knob, not part of what a request asks for. See the scatter note in
-// kernel-inl.h for what the two strategies cost.
-enum class ScatterKind { Scalar, BinMajor };
+// ---------------------------------------------------------------------------
+// The entry point
+// ---------------------------------------------------------------------------
+
+// What count2 needs: the shared request bundle, plus what this backend runs
+// it with. Plain descriptors holding borrowed pointers into
+// buffers the caller keeps alive for the duration of the call.
+struct Count2Args {
+    Particles particles1;
+    Particles particles2;
+    Count2Attrs attrs;
+
+    int nthreads = 1;
+
+    // nweights * spattrs.size * battrs.size accumulators, channel-major, the
+    // layout get_count2_layout describes. Zeroed by the caller.
+    double* out = nullptr;
+
+    // Optional [mesh_seconds, count_seconds], to separate setup from the counting.
+    double* timings = nullptr;
+};
+
+// The tuning of the vectorised kernel. The generic path ignores it.
+struct Count2Tuning {
+    // The two catalogues are the same particles (an autocorrelation): each
+    // unordered pair is visited once, for the same counts in about half the time.
+    bool symmetric = false;
+    bool float32 = false;
+    ScatterKind scatter = ScatterKind::Scalar;
+};
+
+// Fills args.out, zeroed by the caller, with the counts of the request: the
+// Highway kernel (count2_kernel) when it covers the request, else the generic
+// path (count2_generic).
+void count2(const Count2Args& args, const Count2Tuning& tuning = Count2Tuning());
+
+
+// ---------------------------------------------------------------------------
+// The Highway kernel
+// ---------------------------------------------------------------------------
 
 struct Config {
-    int ndim = 1;  // 1 -> bin in s; 2 -> bin in (s, mu)
+    int ndim = 1;  // 1: s or (s, pole); 2: (s, mu)
     // The vectorised kernel serves BIN_LIN, BIN_LOG and BIN_CUSTOM (arbitrary
-    // edges); the line of sight is ignored when ndim == 1, and LOS_FIRSTPOINT
-    // / LOS_ENDPOINT need spositions carried through the mesh.
+    // edges); the line of sight is ignored without a mu axis or multipoles,
+    // and LOS_FIRSTPOINT / LOS_ENDPOINT need spositions carried through the mesh.
     BIN_TYPE sbin = BIN_LIN;
     LOS_TYPE los = LOS_Z;
-    bool periodic = false;
     bool float32 = false;
     ScatterKind scatter = ScatterKind::Scalar;
 };
@@ -65,73 +97,40 @@ struct Config {
 // the squared edges for those two, and is left empty for the mu axis.
 template <class Float>
 struct BinSpec {
-    std::vector<Float> edges;
     std::vector<Float> sq;
     Float lo = 0, hi = 0;
     Float sq_lo = 0, sq_hi = 0;
     Float inv_step = 0;  // Linear: 1/step. Log: 1/log(step), halved so it applies to s^2.
     Float log_sq_lo = 0;  // Log only: log of the first squared edge.
     size_t nbins = 0;
+    Float last = 0;  // the last index, nbins - 1
 
-    void set(const double* e, size_t n, bool squared) {
-        nbins = n;
-        edges.assign(e, e + n + 1);
-        lo = edges.front();
-        hi = edges.back();
+    void set(const double* bin_edges, size_t size, bool squared) {
+        nbins = size;
+        last = static_cast<Float>(size ? size - 1 : 0);
+        lo = static_cast<Float>(bin_edges[0]);
+        hi = static_cast<Float>(bin_edges[size]);
         if (squared) {
-            sq.resize(n + 1);
-            for (size_t i = 0; i <= n; ++i) sq[i] = edges[i] * edges[i];
+            sq.resize(size + 1);
+            for (size_t i = 0; i <= size; ++i) {
+                const Float edge = static_cast<Float>(bin_edges[i]);
+                sq[i] = edge * edge;
+            }
             sq_lo = sq.front();
             sq_hi = sq.back();
         }
     }
 };
 
-// Particles bucketed into cells and stored SoA, so the candidate loop can
-// load whole vectors of x (then y, then z) without a gather. This is the one
-// deliberate layout divergence from the CUDA Mesh, which interleaves xyz;
-// the scalar paths keep that interleaved layout, in cpu/walk.h's ScalarMesh,
-// so the shared per-pair math reads either backend's mesh unchanged.
-template <class Float>
-struct VectorMesh {
-    std::vector<Float> x, y, z, w;
-    // Filled only when the pair count involves spin: unit-sphere positions
-    // (both meshes; the projection frame needs both endpoints) and this
-    // catalogue's two spin components (only where they exist).
-    std::vector<Float> sx, sy, sz;
-    std::vector<Float> e1, e2;
-    // Filled only for PIP weighting: nbitwise 64-bit realization masks per
-    // particle, interleaved, kept as doubles (the wire format's bit patterns)
-    // whatever the working precision; and the optional negative-weight column.
-    std::vector<double> bw;
-    std::vector<Float> nw;
-    // Particles of one cell that share a jackknife split (all those of the cell
-    // without splits), contiguous in x/y/z/w, with the box that bounds them.
-    struct Run {
-        size_t begin, end;
-        size_t split;
-        Float lo[3], hi[3];
-    };
-    std::vector<Run> runs;
-    std::vector<size_t> start;  // ncells + 1 offsets into runs
-    int dims[3] = {1, 1, 1};
-    Float cell[3] = {0, 0, 0};
-    Float origin[3] = {0, 0, 0};  // low corner of the box
-
-    size_t ncells() const {
-        return static_cast<size_t>(dims[0]) * dims[1] * dims[2];
-    }
-};
-
 // Everything the entry point needs, in double regardless of the working
 // precision; conversion happens once the Float type has been chosen.
 struct Count2KernelArgs {
-    const double* pos1 = nullptr;  // interleaved xyz, n1 * 3
-    const double* w1 = nullptr;
-    size_t n1 = 0;
-    const double* pos2 = nullptr;
-    const double* w2 = nullptr;
-    size_t n2 = 0;
+    const double* positions1 = nullptr;  // interleaved xyz, nparticles1 * 3
+    const double* weights1 = nullptr;
+    size_t nparticles1 = 0;
+    const double* positions2 = nullptr;
+    const double* weights2 = nullptr;
+    size_t nparticles2 = 0;
 
     const double* sedges = nullptr;
     size_t nsbins = 0;
@@ -151,8 +150,8 @@ struct Count2KernelArgs {
     // particle stored as doubles, interleaved; applied only when both sides
     // carry them, like the CUDA kernel. The correction table, when present,
     // is (p_nbits x p_nbits) doubles indexed by the per-particle popcounts.
-    const double* bw1 = nullptr;
-    const double* bw2 = nullptr;
+    const double* bitwise_weights1 = nullptr;
+    const double* bitwise_weights2 = nullptr;
     size_t nbitwise = 0;
     double bitwise_default = 0.;
     double bitwise_nrealizations = 0.;
@@ -161,17 +160,17 @@ struct Count2KernelArgs {
     const double* bitwise_p_correction = nullptr;
 
     // Optional negative weights (one column per side; subtracted as
-    // nw1 * nw2 when both sides carry one, after the bitwise factor).
-    const double* nw1 = nullptr;
-    const double* nw2 = nullptr;
+    // negative_weights1 * negative_weights2 when both sides carry one, after the bitwise factor).
+    const double* negative_weights1 = nullptr;
+    const double* negative_weights2 = nullptr;
 
     // Optional pair selections (VAR_S / VAR_THETA), INCLUSIVE on both ends
     // like is_selected_pair. A selection routes the request through the
     // scalar tail, so the plain vector path stays untouched.
-    bool sel_s = false;
-    double sel_s_min = 0., sel_s_max = 0.;
-    bool sel_theta = false;
-    double sel_ct_min = 0., sel_ct_max = 0.;
+    bool select_s = false;
+    double select_s_min = 0., select_s_max = 0.;
+    bool select_theta = false;
+    double costheta_min = 0., costheta_max = 0.;
 
     // Optional multipole axis (VAR_POLE). It is the FASTEST bin axis: for
     // each pair the kernel adds (2 ell + 1) P_ell(mu) into nells consecutive
@@ -204,20 +203,13 @@ struct Count2KernelArgs {
     // ignore it.
     bool symmetric = false;
 
-    double boxsize[3] = {0, 0, 0};
-    double origin[3] = {0, 0, 0};
+    // The mesh, exactly as the CUDA backend receives it: the kernel buckets the
+    // particles into its cells and sweeps the window of cells of
+    // include/mesh_math.h, so any resolution is correct and the caller's choice
+    // is honoured.
+    MeshAttrs mattrs = {};
 
-    // The mesh, from MeshAttrs, exactly as the CUDA backend receives it: the
-    // kernel sweeps ceil(smax / boxsize * meshsize) cells each way, so any
-    // resolution is correct and the caller's choice is honoured. Both are
-    // required -- every entry point has a MeshAttrs to take them from, and
-    // MeshAttrs rejects a meshsize below 1, so the kernel has no heuristic of
-    // its own to fall back to and no way for the two backends to disagree on
-    // which mesh ran.
-    size_t meshsize[3] = {0, 0, 0};
-    double smax = 0.;
-
-    Config cfg;
+    Config config;
     int nthreads = 1;
 
     // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators
@@ -231,76 +223,158 @@ struct Count2KernelArgs {
     double* timings = nullptr;
 };
 
-void Count2Kernel(const Count2KernelArgs& args);
+void count2_kernel(const Count2KernelArgs& args);
 
-// Jackknife split label of each particle, empty if it carries none. The labels
-// ride the packed double values as 64-bit integers.
-inline std::vector<size_t> extract_splits(const Particles& p) {
-    const IndexValue& iv = p.index_value;
-    std::vector<size_t> splits(iv.size_split ? p.size : 0);
-    for (size_t i = 0; i < splits.size(); i++) {
-        long split;
-        std::memcpy(&split, &p.values[i * iv.size + iv.start_split], sizeof(long));
-        splits[i] = static_cast<size_t>(split);
-    }
-    return splits;
-}
-
-// Whether the vectorised kernel covers a request. Anything outside it is served
-// by the scalar path, which is slower but complete; the result is the same.
-inline bool is_vectorized(const IndexValue& index_value1, const IndexValue& index_value2,
-                          const BinAttrs& battrs, const WeightAttrs& wattrs,
-                          const SelectionAttrs& sattrs, const MeshAttrs& mattrs,
-                          const SplitAttrs& spattrs) {
-    if (mattrs.type != MESH_CARTESIAN) return false;
-    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
-    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                          battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
-    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S &&
-                             battrs.var[1] == VAR_POLE);
-    if (spattrs.nsplits || index_value1.size_split || index_value2.size_split) {
-        // Jackknife splits choose the histogram of a pair, which the kernel
-        // does for the w1 * w2 weighting, without selections or multipoles.
-        const bool with_splits = spattrs.mode == SPLIT_JACKKNIFE && spattrs.nsplits &&
-                                 index_value1.size_split && index_value2.size_split;
-        const bool plain = !(index_value1.size_spin || index_value2.size_spin ||
-                             (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) ||
-                             (index_value1.size_negative_weight && index_value2.size_negative_weight) ||
-                             wattrs.angular.size || sattrs.ndim);
-        return with_splits && plain && (with_s || with_mu);
-    }
-    return with_s || with_mu || with_poles;
-}
+// The part of the kernel for one precision, one shape (0: s, 1: (s, pole),
+// 2: (s, mu)) and one s binning, each defined by a compilation of
+// cpu/src/count2.cpp of its own; count2_kernel picks one.
+template <bool Float32, int Shape, BIN_TYPE SBin>
+void count2_kernel_part(const Count2KernelArgs& args);
 
 
-// What the scalar entry point needs: the shared request bundle, plus what
-// this backend runs it with. Plain descriptors holding borrowed pointers into
-// buffers the caller keeps alive for the duration of the call.
-struct Count2Args {
-    Particles p1;
-    Particles p2;
-    Count2Attrs attrs;
 
-    int nthreads = 1;
 
-    // nweights * spattrs.size * battrs.size accumulators, channel-major, the
-    // layout get_count2_layout describes. Zeroed by the caller.
-    double* out = nullptr;
+// ---------------------------------------------------------------------------
+// The generic path
+// ---------------------------------------------------------------------------
+//
+// The sweep computes the pair variables (s, mu, theta, rp, pi) and their bins
+// a vector of candidates at a time, as the scalar add_weight2 does, operation
+// for operation. A candidate within a narrow guard of a bin edge or of a
+// selection bound -- where a last-bit difference (theta and log bins go
+// through Highway's acos and log, not libm's) could change the outcome -- is
+// handed to the scalar add_weight2 whole; the others are binned by the sweep,
+// and only their weighting and accumulation, which need no comparison, run in
+// scalar. The counts are thus binned exactly as the scalar path bins them.
 
-    // Optional [mesh_seconds, count_seconds], to separate setup from the counting.
-    double* timings = nullptr;
+// A binned axis, as get_sep_bin_index reads it, with the guards of the sweep.
+struct GenericAxis {
+    VAR_TYPE var = VAR_NONE;
+    BIN_TYPE bin = BIN_LIN;
+    const double* edges = nullptr;
+    size_t nbins = 0;
+    double min = 0., max = 0.;  // edges[0] and edges[nbins]
+    // The sweep multiplies by the inverses, 1 / step or 1 / logstep: the
+    // guards cover the last bit by which that differs from the division.
+    double inverse_step = 0.;
+    // A value closer than guard to an edge, or a fractional bin index closer
+    // than guard_index to an integer, is binned by the scalar code.
+    double guard = 0.;
+    double guard_index = 0.;
+    // Every pair is binned by the scalar code: log bins starting at or below
+    // zero, which get_sep_bin_index serves through its own early return.
+    bool scalar_only = false;
 };
 
-void Count2(const Count2Args& args);
+// The guard on a value, relative to the largest edge of its axis: far above
+// the few units in the last place by which Highway's acos and log, the only
+// operations the sweep does not share with the scalar code, differ from
+// libm's, and still so narrow that next to no pair falls within it.
+constexpr double kGenericGuard = 1e-12;
 
-// Force Highway to a specific ISA, for the cross-target determinism check and
-// the SIMD-width scaling measurement. Empty string restores the default.
-// Returns the name of the target actually selected afterwards.
-const char* SetTarget(const char* name);
+// The axis of a binning variable, with its guards (cpu/src/count2.cpp).
+GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, size_t nbins);
 
-const char* CurrentTarget();
+// A request, as the sweep runs it.
+struct GenericPlan {
+    const Count2Attrs* attrs = nullptr;
+    Count2PoleLayout layout;
+    const Mesh* mesh1 = nullptr;
+    const Mesh* mesh2 = nullptr;
 
-std::vector<const char*> AvailableTargets();
+    // The leading binned axes of the layout.
+    GenericAxis axes[MAX_NBIN];
+
+    // Which of s, mu and mu2 the tail reads.
+    bool tail_s = false, tail_mu = false, tail_mu2 = false;
+    // Pairs weighted by the product of the individual weights alone, and
+    // accumulated plainly: the sweep computes the weight, and the tail is a
+    // single add. weight2 holds the second catalogue's individual weights, if any.
+    bool plain_weights = false;
+    std::vector<double> weight2;
+    // The k of a (k, pole) tail.
+    std::vector<double> k;
+
+    // The second catalogue's positions and unit-sphere positions, SoA, in the
+    // order of its scalar mesh; each filled only when the sweep reads it.
+    bool with_positions = false, with_spositions = false;
+    std::vector<double> x, y, z, sx, sy, sz;
+
+    // The selections of is_selected_pair, and the guards of their bounds on
+    // cos(theta) and s^2.
+    SelectionRanges selection;
+    double costheta_guard = 0., s2_guard = 0.;
+
+    // Bounds no binned pair crosses, with a margin: candidates beyond them
+    // are dropped before s, mu or theta are computed.
+    double cull_s2 = 0.;                   // on s^2
+    double cull_costheta_min = 0., cull_costheta_max = 0.;  // on cos(theta)
+};
+
+// The candidates of one primary as the sweep sorts them: those it binned,
+// with what the tail reads, and those left to the scalar add_weight2. Flushed
+// before they can overflow, so they stay in cache.
+struct GenericScratch {
+    static constexpr size_t kCapacity = 1024;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    std::vector<int64_t> index, ambiguous;
+    std::vector<double> bin, weight, s, mu, mu2;
+    // The spherical Bessel functions of a (k, pole) tail, one per k.
+    std::vector<double> bessel;
+};
+
+// The plan of a request, over the two catalogues' scalar meshes.
+GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
+                              const Count2PoleLayout& layout);
+
+// Accumulates the candidates of primary i1 in scratch into counts: the first
+// nbinned with the bins the sweep found, the first nambiguous through the
+// scalar add_weight2.
+void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, size_t nbinned,
+                   size_t nambiguous, double* counts);
+
+// The counts of any request count2 accepts, one primary's candidates at a time
+// through the vectorised sweep; count2 takes it for what count2_kernel does not cover.
+void count2_generic(const Count2Args& args);
+
+
+// ---------------------------------------------------------------------------
+// Candidate windows
+// ---------------------------------------------------------------------------
+
+// Call `op(begin, end)` for the particles of `mesh` in the cells the candidate
+// window reaches, where [begin, end) indexes the cell-ordered mesh. Cells
+// whose particles follow each other in memory are merged into one range, so
+// the vectorised sweeps load whole vectors across cell boundaries; the
+// particles are visited in the order, and with the multiplicity, of the cell
+// walk itself.
+template <class Op>
+inline void for_each_candidate_range(const MeshAttrs& mattrs, const Mesh& mesh,
+                                     const double* position1, const double* sposition1,
+                                     Op&& op) {
+    size_t begin = 0, end = 0;
+    // The cells are walked in the order of include/mesh_math.h, the CUDA kernels' too.
+    for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), [&](size_t icell) {
+        if (mesh.cumnparticles[icell] == mesh.cumnparticles[icell + 1]) return;
+        if (mesh.cumnparticles[icell] != end) {
+            if (end > begin) op(begin, end);
+            begin = mesh.cumnparticles[icell];
+        }
+        end = mesh.cumnparticles[icell + 1];
+    });
+    if (end > begin) op(begin, end);
+}
+
+// Call `op(j)` for every particle of `mesh` in a cell the candidate window
+// reaches, in the order of for_each_candidate_range.
+template <class Op>
+inline void for_each_candidate(const MeshAttrs& mattrs, const Mesh& mesh,
+                               const double* position1, const double* sposition1,
+                               Op&& op) {
+    for_each_candidate_range(mattrs, mesh, position1, sposition1, [&](size_t begin, size_t end) {
+        for (size_t j = begin; j < end; j++) op(j);
+    });
+}
 
 }  // namespace cpu
 }  // namespace cucount

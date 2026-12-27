@@ -1,210 +1,62 @@
+#include <algorithm>
+#include <stdexcept>
 #include <stdlib.h>
-#include <stdio.h>
-#include <cuda.h>
-#include <cuda_runtime.h>
-#include "common.h"
+#include <string>
+
+#include "device.h"
+
+namespace cucount {
+namespace cuda {
 
 
-
-
-// Wrapper for calloc with error handling
-void* my_calloc(size_t num, size_t size) {
-    void* ptr = calloc(num, size);
-    if (!ptr) {
-        log_message(LOG_LEVEL_ERROR, "Memory allocation failed in my_calloc for %zu elements of size %zu.\n", num, size);
-        exit(EXIT_FAILURE); // Exit the program on allocation failure
-    }
-    return ptr;
+DeviceMemoryBuffer::~DeviceMemoryBuffer() {
+    // A destructor must not throw, so a failure to free is ignored
+    for (void* allocation : allocations) cudaFree(allocation);
 }
 
-// Wrapper for malloc with error handling
-void* my_malloc(size_t size) {
-    void* ptr = malloc(size);
-    if (!ptr) {
-        log_message(LOG_LEVEL_ERROR, "Memory allocation failed in my_malloc for size %zu.\n", size);
-        exit(EXIT_FAILURE); // Exit the program on allocation failure
-    }
-    return ptr;
-}
-
-// C-compliant device malloc: returns pointer or NULL on error
+// Returns nbytes of device memory: the next slice of buffer if it has a size,
+// else a cudaMalloc allocation that buffer keeps until it is freed.
 void* my_device_malloc(size_t nbytes, DeviceMemoryBuffer* buffer) {
-    if ((buffer) && (buffer->size > 0)) {
-        // Use pre-allocated buffer if enough space
-        // printf("nbytes, size = %zu, %zu, %zu %zu\n", nbytes / 8, buffer->offset / 8, (buffer->offset + nbytes) / 8, (buffer->size) / 8);
-        if (buffer->offset + nbytes > buffer->size) {
-            log_message(LOG_LEVEL_ERROR, "DeviceMemoryBuffer at %s:%d: not enough space for allocation (%zu requested, %zu available)\n", __FILE__, __LINE__, nbytes, buffer->size - buffer->offset);
-            exit(EXIT_FAILURE);
-        }
-        char* p = (char*)buffer->ptr + buffer->offset;
+    if (buffer->size > 0) {
+        if (buffer->offset + nbytes > buffer->size)
+            throw std::runtime_error("DeviceMemoryBuffer: no space for " + std::to_string(nbytes) + " bytes, "
+                                     + std::to_string(buffer->size - buffer->offset) + " left");
+        char* slice = static_cast<char *>(buffer->ptr) + buffer->offset;
         buffer->offset += nbytes;
-        return (void*)p;
-    } else {
-        // Fallback to cudaMalloc
-        void* ptr = NULL;
-        CUDA_CHECK(cudaMalloc((void **)&ptr, nbytes));
-        return ptr;
+        return slice;
     }
+    void* allocation = nullptr;
+    CUDA_CHECK(cudaMalloc(&allocation, nbytes));
+    buffer->allocations.push_back(allocation);
+    return allocation;
 }
 
-// Example: free fallback allocations (not buffer allocations)
+// Frees an allocation that my_device_malloc took from cudaMalloc; the slices
+// of a buffer with a size stay with the buffer.
 void my_device_free(void* ptr, DeviceMemoryBuffer* buffer) {
-    if ((buffer) && (buffer->size > 0)) {
-        // Only free if not part of the buffer
-        // Do nothing
-    }
-    else {
-        CUDA_CHECK(cudaFree(ptr));
-    }
-}
-
-void copy_particles_to_device(Particles particles, Particles *device_particles, int mode) {
-    // mode == 0: copy C struct and arrays to device
-    // mode == 1: copy C struct only to device
-    // mode == 2: copy arrays only to device
-    if (mode == 2) {
-        *device_particles = particles;
-    } else {
-        CUDA_CHECK(cudaMalloc((void**) device_particles, sizeof(Particles)));
-        CUDA_CHECK(cudaMemcpy(device_particles, &particles, sizeof(Particles), cudaMemcpyHostToDevice));
-    }
-    if (mode == 1) {
-        device_particles->positions = particles.positions;
-        device_particles->values = particles.values;
-    }
-    else {
-        CUDA_CHECK(cudaMalloc((void **) &(device_particles->positions), NDIM * particles.size * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_particles->positions, particles.positions, NDIM * particles.size * sizeof(FLOAT), cudaMemcpyHostToDevice));
-
-        size_t nvalues = particles.index_value.size;
-        CUDA_CHECK(cudaMalloc((void **) &(device_particles->values), particles.size * nvalues * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_particles->values, particles.values, particles.size * nvalues * sizeof(FLOAT), cudaMemcpyHostToDevice));
-    }
+    if (buffer->size > 0) return;
+    const auto allocation = std::find(buffer->allocations.begin(), buffer->allocations.end(), ptr);
+    if (allocation != buffer->allocations.end()) buffer->allocations.erase(allocation);
+    CUDA_CHECK(cudaFree(ptr));
 }
 
 
-void copy_particles_to_host(Particles particles, Particles *host_particles, int mode) {
-    // mode == 0: copy C struct and arrays to host
-    // mode == 1: copy C struct only to host
-    // mode == 2: copy arrays only to host
-    if (mode == 2) {
-        *host_particles = particles;
-    } else {
-        CUDA_CHECK(cudaMemcpy(host_particles, &particles, sizeof(Particles), cudaMemcpyDeviceToHost));
-    }
-    if (mode == 1) {
-        host_particles->positions = particles.positions;
-        host_particles->values = particles.values;
-    }
-    else {
-        host_particles->positions = (FLOAT*) my_malloc(NDIM * particles.size * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_particles->positions, particles.positions, NDIM * particles.size * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-        size_t nvalues = particles.index_value.size;
-        host_particles->values = (FLOAT*) my_malloc(particles.size * nvalues * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_particles->values, particles.values, particles.size * nvalues * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-    }
+// A copy of particles whose positions and values are in device memory, taken from buffer.
+Particles copy_particles_to_device(const Particles &particles, DeviceMemoryBuffer *buffer) {
+    Particles device_particles = particles;
+    const size_t positions_nbytes = NDIM * particles.size * sizeof(FLOAT);
+    const size_t values_nbytes = particles.index_value.size * particles.size * sizeof(FLOAT);
+    device_particles.positions = static_cast<FLOAT *>(my_device_malloc(positions_nbytes, buffer));
+    CUDA_CHECK(cudaMemcpy(device_particles.positions, particles.positions, positions_nbytes, cudaMemcpyHostToDevice));
+    device_particles.values = static_cast<FLOAT *>(my_device_malloc(values_nbytes, buffer));
+    CUDA_CHECK(cudaMemcpy(device_particles.values, particles.values, values_nbytes, cudaMemcpyHostToDevice));
+    return device_particles;
 }
 
 
-void copy_mesh_to_device(Mesh mesh, Mesh *device_mesh, int mode) {
-    if (mode == 2) {
-        *device_mesh = mesh;
-    } else {
-        CUDA_CHECK(cudaMalloc((void**) device_mesh, sizeof(Mesh)));
-        CUDA_CHECK(cudaMemcpy(device_mesh, &mesh, sizeof(Mesh), cudaMemcpyHostToDevice));
-    }
-    if (mode == 1) {
-        device_mesh->nparticles = mesh.nparticles;
-        device_mesh->cumnparticles = mesh.cumnparticles;
-        device_mesh->spositions = mesh.spositions;
-        device_mesh->positions = mesh.positions;
-        device_mesh->values = mesh.values;
-    }
-    else {
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->nparticles), mesh.size * sizeof(size_t)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->nparticles, mesh.nparticles, mesh.size * sizeof(size_t), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->cumnparticles), mesh.size * sizeof(size_t)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->cumnparticles, mesh.cumnparticles, mesh.size * sizeof(size_t), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->spositions), NDIM * mesh.total_nparticles * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->spositions, mesh.spositions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->positions), NDIM * mesh.total_nparticles * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->positions, mesh.positions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyHostToDevice));
-
-        size_t nvalues = mesh.index_value.size;
-        CUDA_CHECK(cudaMalloc((void **) &(device_mesh->values), mesh.total_nparticles * nvalues * sizeof(FLOAT)));
-        CUDA_CHECK(cudaMemcpy(device_mesh->values, mesh.values, mesh.total_nparticles * nvalues * sizeof(FLOAT), cudaMemcpyHostToDevice));
-    }
-}
-
-
-void copy_mesh_to_host(Mesh mesh, Mesh *host_mesh, int mode) {
-    if (mode == 2) {
-        *host_mesh = mesh;
-    } else {
-        CUDA_CHECK(cudaMemcpy(host_mesh, &mesh, sizeof(Mesh), cudaMemcpyDeviceToHost));
-    }
-    if (mode == 1) {
-        host_mesh->nparticles = mesh.nparticles;
-        host_mesh->cumnparticles = mesh.cumnparticles;
-        host_mesh->spositions = mesh.spositions;
-        host_mesh->positions = mesh.positions;
-        host_mesh->values = mesh.values;
-    }
-    else {
-        host_mesh->nparticles = (size_t*) my_malloc(mesh.size * sizeof(size_t));
-        CUDA_CHECK(cudaMemcpy(host_mesh->nparticles, mesh.nparticles, mesh.size * sizeof(size_t), cudaMemcpyDeviceToHost));
-
-        host_mesh->cumnparticles = (size_t*) my_malloc(mesh.size * sizeof(size_t));
-        CUDA_CHECK(cudaMemcpy(host_mesh->cumnparticles, mesh.cumnparticles, mesh.size * sizeof(size_t), cudaMemcpyDeviceToHost));
-
-        host_mesh->spositions = (FLOAT*) my_malloc(NDIM * mesh.total_nparticles * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->spositions, mesh.spositions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-        host_mesh->positions = (FLOAT*) my_malloc(NDIM * mesh.total_nparticles * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->positions, mesh.positions, NDIM * mesh.total_nparticles * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-        size_t nvalues = mesh.index_value.size;
-        host_mesh->values = (FLOAT*) my_malloc(mesh.total_nparticles * nvalues * sizeof(FLOAT));
-        CUDA_CHECK(cudaMemcpy(host_mesh->values, mesh.values, mesh.total_nparticles * nvalues * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-    }
-}
-
-
-void free_device_particles(Particles *particles) {
-    // Free GPU memory
-    CUDA_CHECK(cudaFree(particles->positions));
-    CUDA_CHECK(cudaFree(particles->values));
-}
-
-
-void free_device_mesh(Mesh *mesh) {
-    // Free GPU memory
-    CUDA_CHECK(cudaFree(mesh->nparticles));
-    CUDA_CHECK(cudaFree(mesh->cumnparticles));
-    CUDA_CHECK(cudaFree(mesh->spositions));
-    CUDA_CHECK(cudaFree(mesh->positions));
-    CUDA_CHECK(cudaFree(mesh->values));
-}
-
-
-void free_host_particles(Particles *particles) {
-    // Free host memory
-    free(particles->positions);
-    free(particles->values);
-}
-
-void free_host_mesh(Mesh *mesh) {
-    // Free host memory
-    free(mesh->nparticles);
-    free(mesh->cumnparticles);
-    free(mesh->spositions);
-    free(mesh->positions);
-    free(mesh->values);
+void free_device_particles(Particles *particles, DeviceMemoryBuffer *buffer) {
+    my_device_free(particles->positions, buffer);
+    my_device_free(particles->values, buffer);
 }
 
 
@@ -213,13 +65,13 @@ void copy_bin_attrs_to_device(BinAttrs *device_battrs, const BinAttrs *host_batt
     *device_battrs = *host_battrs;
 
     for (size_t idim = 0; idim < MAX_NBIN; idim++) {
-        device_battrs->array[idim] = NULL;
+        device_battrs->array[idim] = nullptr;
     }
 
     for (size_t idim = 0; idim < host_battrs->ndim; idim++) {
         if (host_battrs->asize[idim] > 0) {
-            FLOAT *device_array = (FLOAT*) my_device_malloc(
-                host_battrs->asize[idim] * sizeof(FLOAT), buffer);
+            FLOAT *device_array = static_cast<FLOAT *>(my_device_malloc(
+                host_battrs->asize[idim] * sizeof(FLOAT), buffer));
 
             CUDA_CHECK(cudaMemcpy(
                 device_array,
@@ -235,10 +87,7 @@ void copy_bin_attrs_to_device(BinAttrs *device_battrs, const BinAttrs *host_batt
 void free_device_bin_attrs(BinAttrs *device_battrs, DeviceMemoryBuffer *buffer)
 {
     for (size_t idim = 0; idim < device_battrs->ndim; idim++) {
-        if (device_battrs->array[idim]) {
-            my_device_free(device_battrs->array[idim], buffer);
-            device_battrs->array[idim] = NULL;
-        }
+        if (device_battrs->array[idim]) my_device_free(device_battrs->array[idim], buffer);
     }
 }
 
@@ -253,15 +102,15 @@ void copy_weight_attrs_to_device(
     // -----------------
     // BitwiseWeight
     // -----------------
-    device_attrs->bitwise.p_correction_nbits = NULL;
+    device_attrs->bitwise.p_correction_nbits = nullptr;
 
     if (host_attrs->bitwise.p_nbits > 0 &&
         host_attrs->bitwise.p_correction_nbits) {
         const size_t size =
             host_attrs->bitwise.p_nbits * host_attrs->bitwise.p_nbits;
 
-        FLOAT *device_p_correction_nbits = (FLOAT*) my_device_malloc(
-            size * sizeof(FLOAT), buffer);
+        FLOAT *device_p_correction_nbits = static_cast<FLOAT *>(my_device_malloc(
+            size * sizeof(FLOAT), buffer));
 
         CUDA_CHECK(cudaMemcpy(
             device_p_correction_nbits,
@@ -276,22 +125,22 @@ void copy_weight_attrs_to_device(
     // AngularWeight
     // -----------------
     for (size_t idim = 0; idim < MAX_NBIN; idim++) {
-        device_attrs->angular.sep[idim] = NULL;
+        device_attrs->angular.sep[idim] = nullptr;
     }
 
-    device_attrs->angular.weight = NULL;
+    device_attrs->angular.weight = nullptr;
 
     if (host_attrs->angular.ndim == 0) return;
 
     for (size_t idim = 0; idim < host_attrs->angular.ndim; idim++) {
         const size_t nsep =
-            host_attrs->angular.sep_is_edges
+            host_attrs->angular.sep_is_edges[idim]
                 ? host_attrs->angular.shape[idim] + 1
                 : host_attrs->angular.shape[idim];
 
         if (host_attrs->angular.sep[idim]) {
-            FLOAT *device_sep = (FLOAT*) my_device_malloc(
-                nsep * sizeof(FLOAT), buffer);
+            FLOAT *device_sep = static_cast<FLOAT *>(my_device_malloc(
+                nsep * sizeof(FLOAT), buffer));
 
             CUDA_CHECK(cudaMemcpy(
                 device_sep,
@@ -305,8 +154,8 @@ void copy_weight_attrs_to_device(
 
     if (host_attrs->angular.size > 0 &&
         host_attrs->angular.weight) {
-        FLOAT *device_weight = (FLOAT*) my_device_malloc(
-            host_attrs->angular.size * sizeof(FLOAT), buffer);
+        FLOAT *device_weight = static_cast<FLOAT *>(my_device_malloc(
+            host_attrs->angular.size * sizeof(FLOAT), buffer));
 
         CUDA_CHECK(cudaMemcpy(
             device_weight,
@@ -320,131 +169,140 @@ void copy_weight_attrs_to_device(
 
 void free_device_weight_attrs(WeightAttrs *device_attrs, DeviceMemoryBuffer *buffer)
 {
-    // -----------------
-    // AngularWeight
-    // -----------------
     for (size_t idim = 0; idim < device_attrs->angular.ndim; idim++) {
-        if (device_attrs->angular.sep[idim]) {
-            my_device_free(device_attrs->angular.sep[idim], buffer);
-            device_attrs->angular.sep[idim] = NULL;
-        }
-
-        device_attrs->angular.sep_is_edges[idim] = false;
-        device_attrs->angular.bin[idim] = BIN_CUSTOM;
-        device_attrs->angular.shape[idim] = 0;
+        if (device_attrs->angular.sep[idim]) my_device_free(device_attrs->angular.sep[idim], buffer);
     }
-
-    if (device_attrs->angular.weight) {
-        my_device_free(device_attrs->angular.weight, buffer);
-        device_attrs->angular.weight = NULL;
-    }
-
-    device_attrs->angular.size = 0;
-    device_attrs->angular.ndim = 0;
-
-    // -----------------
-    // BitwiseWeight
-    // -----------------
-    if (device_attrs->bitwise.p_correction_nbits) {
-        my_device_free(device_attrs->bitwise.p_correction_nbits, buffer);
-        device_attrs->bitwise.p_correction_nbits = NULL;
-    }
-
-    device_attrs->bitwise.p_nbits = 0;
+    if (device_attrs->angular.weight) my_device_free(device_attrs->angular.weight, buffer);
+    if (device_attrs->bitwise.p_correction_nbits) my_device_free(device_attrs->bitwise.p_correction_nbits, buffer);
 }
 
 
-#define BLOCK_SIZE 512  // threads per block (scans 2*BLOCK_SIZE elements)
+size_t bin_attrs_scratch_size(const BinAttrs &battrs)
+{
+    size_t nbytes = 0;
+    for (size_t idim = 0; idim < battrs.ndim; idim++) nbytes += battrs.asize[idim] * sizeof(FLOAT);
+    return nbytes;
+}
 
 
-__global__ void scan_block_kernel(const size_t *in, size_t *out, size_t *block_sums, size_t n) {
+size_t weight_attrs_scratch_size(const WeightAttrs &wattrs)
+{
+    size_t nbytes = 0;
+    if (wattrs.bitwise.p_nbits > 0 && wattrs.bitwise.p_correction_nbits)
+        nbytes += wattrs.bitwise.p_nbits * wattrs.bitwise.p_nbits * sizeof(FLOAT);
+    if (wattrs.angular.ndim == 0) return nbytes;
+    for (size_t idim = 0; idim < wattrs.angular.ndim; idim++) {
+        const size_t nsep = wattrs.angular.sep_is_edges[idim] ? wattrs.angular.shape[idim] + 1 : wattrs.angular.shape[idim];
+        if (wattrs.angular.sep[idim]) nbytes += nsep * sizeof(FLOAT);
+    }
+    if (wattrs.angular.size > 0 && wattrs.angular.weight) nbytes += wattrs.angular.size * sizeof(FLOAT);
+    return nbytes;
+}
 
-    __shared__ size_t sdata[2 * BLOCK_SIZE];
+
+constexpr int SCAN_BLOCK_SIZE = 512;  // threads per block, each block scanning 2 * SCAN_BLOCK_SIZE elements
+
+
+// The exclusive scan of each block of 2 * SCAN_BLOCK_SIZE elements of input,
+// with the total of each block in block_sums when given.
+__global__ void scan_block_kernel(const size_t *input, size_t *output, size_t *block_sums, size_t n) {
+
+    __shared__ size_t shared_data[2 * SCAN_BLOCK_SIZE];
 
     size_t tid = threadIdx.x;
-    size_t start = blockIdx.x * (2 * BLOCK_SIZE);
+    size_t start = blockIdx.x * (2 * SCAN_BLOCK_SIZE);
 
     size_t i1 = start + tid;
-    size_t i2 = start + BLOCK_SIZE + tid;
+    size_t i2 = start + SCAN_BLOCK_SIZE + tid;
 
-    sdata[tid] = (i1 < n) ? in[i1] : 0;
-    sdata[BLOCK_SIZE + tid] = (i2 < n) ? in[i2] : 0;
+    shared_data[tid] = (i1 < n) ? input[i1] : 0;
+    shared_data[SCAN_BLOCK_SIZE + tid] = (i2 < n) ? input[i2] : 0;
 
     __syncthreads();
 
-    // upsweep
-    for (size_t stride = 1; stride <= BLOCK_SIZE; stride <<= 1) {
+    // The up-sweep builds partial sums in place.
+    for (size_t stride = 1; stride <= SCAN_BLOCK_SIZE; stride <<= 1) {
         __syncthreads();
-        size_t idx = (tid + 1) * (stride << 1) - 1;
-        if (idx < 2 * BLOCK_SIZE) {
-            sdata[idx] += sdata[idx - stride];
+        size_t iright = (tid + 1) * (stride << 1) - 1;
+        if (iright < 2 * SCAN_BLOCK_SIZE) {
+            shared_data[iright] += shared_data[iright - stride];
         }
     }
 
-    // save block total & clear root for exclusive scan
+    // The root holds the block total, which is saved before it is cleared for the exclusive scan.
     if (tid == 0) {
-        if (block_sums) block_sums[blockIdx.x] = sdata[2 * BLOCK_SIZE - 1];
-        sdata[2 * BLOCK_SIZE - 1] = 0;
+        if (block_sums) block_sums[blockIdx.x] = shared_data[2 * SCAN_BLOCK_SIZE - 1];
+        shared_data[2 * SCAN_BLOCK_SIZE - 1] = 0;
     }
 
-    // downsweep
-    for (size_t stride = BLOCK_SIZE; stride >= 1; stride >>= 1) {
+    // The down-sweep distributes the partial sums.
+    for (size_t stride = SCAN_BLOCK_SIZE; stride >= 1; stride >>= 1) {
         __syncthreads();
-        size_t idx = (tid + 1) * (stride << 1) - 1;
-        if (idx < 2 * BLOCK_SIZE) {
-            size_t t = sdata[idx - stride];
-            sdata[idx - stride] = sdata[idx];
-            sdata[idx] += t;
+        size_t iright = (tid + 1) * (stride << 1) - 1;
+        if (iright < 2 * SCAN_BLOCK_SIZE) {
+            size_t left = shared_data[iright - stride];
+            shared_data[iright - stride] = shared_data[iright];
+            shared_data[iright] += left;
         }
     }
     __syncthreads();
 
-    if (i1 < n) out[i1] = sdata[tid];
-    if (i2 < n) out[i2] = sdata[BLOCK_SIZE + tid];
+    if (i1 < n) output[i1] = shared_data[tid];
+    if (i2 < n) output[i2] = shared_data[SCAN_BLOCK_SIZE + tid];
 }
 
-__global__ void add_block_sums_kernel(size_t *out, const size_t *block_sums, size_t n) {
+// Adds to each block of output the scanned total of the blocks before it.
+__global__ void add_block_sums_kernel(size_t *output, const size_t *block_sums, size_t n) {
     size_t tid = threadIdx.x;
-    size_t start = blockIdx.x * (2 * BLOCK_SIZE);
+    size_t start = blockIdx.x * (2 * SCAN_BLOCK_SIZE);
 
     size_t offset = block_sums[blockIdx.x];
 
     size_t i1 = start + tid;
-    size_t i2 = start + BLOCK_SIZE + tid;
+    size_t i2 = start + SCAN_BLOCK_SIZE + tid;
 
-    if (i1 < n) out[i1] += offset;
-    if (i2 < n) out[i2] += offset;
+    if (i1 < n) output[i1] += offset;
+    if (i2 < n) output[i2] += offset;
 }
 
 
-void exclusive_scan_size_t_device(const size_t *d_in, size_t *d_out, size_t n, DeviceMemoryBuffer* buffer) {
+void exclusive_scan_size_t_device(const size_t *input, size_t *output, size_t n, DeviceMemoryBuffer* buffer, cudaStream_t stream) {
     if (n == 0) return;
 
-    const size_t ITEMS_PER_BLOCK = 2 * BLOCK_SIZE;
-    size_t nblocks = (n + ITEMS_PER_BLOCK - 1) / ITEMS_PER_BLOCK;
+    const size_t items_per_block = 2 * SCAN_BLOCK_SIZE;
+    size_t nblocks = (n + items_per_block - 1) / items_per_block;
 
-    size_t *d_block_sums = NULL;
-    size_t *d_block_sums_scanned = NULL;
+    size_t *block_sums = nullptr;
+    size_t *block_sums_scanned = nullptr;
 
     if (nblocks > 1) {
-        d_block_sums = (size_t*) my_device_malloc(nblocks * sizeof(size_t), buffer);
+        block_sums = static_cast<size_t *>(my_device_malloc(nblocks * sizeof(size_t), buffer));
     }
 
-    // First pass: scan each block
-    scan_block_kernel<<<nblocks, BLOCK_SIZE>>>(d_in, d_out, d_block_sums, n);
-    cudaDeviceSynchronize();
+    // The first pass scans each block.
+    scan_block_kernel<<<nblocks, SCAN_BLOCK_SIZE, 0, stream>>>(input, output, block_sums, n);
 
     if (nblocks > 1) {
-        // Recursively scan block sums
-        d_block_sums_scanned = (size_t*) my_device_malloc(nblocks * sizeof(size_t), buffer);
-        exclusive_scan_size_t_device(d_block_sums, d_block_sums_scanned, nblocks, buffer);
+        // The block totals are scanned recursively, then added to their blocks.
+        block_sums_scanned = static_cast<size_t *>(my_device_malloc(nblocks * sizeof(size_t), buffer));
+        exclusive_scan_size_t_device(block_sums, block_sums_scanned, nblocks, buffer, stream);
+        add_block_sums_kernel<<<nblocks, SCAN_BLOCK_SIZE, 0, stream>>>(output, block_sums_scanned, n);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        // Add block sums to outputs
-        add_block_sums_kernel<<<nblocks, BLOCK_SIZE>>>(d_out, d_block_sums_scanned, n);
-        cudaDeviceSynchronize();
-
-        my_device_free(d_block_sums, buffer);
-        my_device_free(d_block_sums_scanned, buffer);
-        if ((buffer) && (buffer->size > 0)) buffer->offset -= 2 * nblocks * sizeof(size_t);
+        my_device_free(block_sums, buffer);
+        my_device_free(block_sums_scanned, buffer);
+        if (buffer->size > 0) buffer->offset -= 2 * nblocks * sizeof(size_t);
     }
 }
+
+
+size_t exclusive_scan_scratch_size(size_t n)
+{
+    const size_t nblocks = (n + 2 * SCAN_BLOCK_SIZE - 1) / (2 * SCAN_BLOCK_SIZE);
+    if (nblocks <= 1) return 0;
+    // The totals of the blocks and their scan, then the scan of the totals
+    return 2 * nblocks * sizeof(size_t) + exclusive_scan_scratch_size(nblocks);
+}
+
+}  // namespace cuda
+}  // namespace cucount

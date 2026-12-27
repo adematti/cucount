@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_ARGS_
-#define _CUCOUNT_ARGS_
+#pragma once
 
 // What an entry point is asked to count, bundled: the mesh, the binning, the
 // weighting, the selections and the splits. Shared by both backends, so the
@@ -27,8 +26,7 @@ struct Count2Attrs {
 
 
 // One bundle for both triplet entry points: count3 is count3close without a
-// (2, 3) axis, so it simply leaves battrs23 / sattrs23 / veto23 default. The
-// CUDA count3 already zeroed a local battrs23 for exactly this reason.
+// (2, 3) axis, so it simply leaves battrs23 / sattrs23 / veto23 default.
 struct Count3Attrs {
     MeshAttrs mattrs1;
     MeshAttrs mattrs2;
@@ -53,11 +51,14 @@ struct Count3Attrs {
     // is counted once, from the nearer member of its close pair.
     bool nearer = false;
 
-    // count3close only: the projections (ell1, ell2, m) to accumulate, among
-    // the products of the multipoles of the legs (1, 2) and (1, 3), in the
-    // order of the output; m < 0 stands for the imaginary part of |m|. If
-    // empty, all the projections are accumulated, in the order of the layout.
+    // The projections (ell1, ell2, m) to accumulate, among the products of the
+    // multipoles of the legs (1, 2) and (1, 3), in the order of the output;
+    // m < 0 stands for the imaginary part of |m|. If empty, all the
+    // projections are accumulated, in the order of the layout.
     std::vector<std::array<int, 3>> ells;
-};
 
-#endif  // _CUCOUNT_ARGS_
+    // count3 only: catalogues 2 and 3 are the same particles. With the same
+    // binning, selection, veto and mesh on both legs, the histograms of the
+    // leg (1, 3) then serve the leg (1, 2) too (count3_same_legs).
+    bool symmetric = false;
+};

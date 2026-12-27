@@ -1,706 +1,175 @@
+// The CUDA extension, cucountlib.cuda: the pair and triplet counts of numpy
+// catalogues, on one or several GPUs.
+
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
-#include <pybind11/stl.h>  // for std::vector conversion
-#include <cstring>  // for std::memcpy
+#include <pybind11/stl.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <thread>
 #include <vector>
-#include <memory>
-#include <stdexcept>
 
-#include "mesh.h"
 #include "count2.h"
 #include "count3close.h"
 #include "count3.h"
-#include "common.h"
 #include "cucount.h"
+#include "bind.h"
 
 namespace py = pybind11;
+using namespace cucount::cuda;
+
+namespace {
+
+// A CUDA stream of the current device, destroyed with this object.
+struct CudaStream {
+    cudaStream_t stream = nullptr;
+    CudaStream() { CUDA_CHECK(cudaStreamCreate(&stream)); }
+    ~CudaStream() { cudaStreamDestroy(stream); }
+    CudaStream(const CudaStream&) = delete;
+    CudaStream& operator=(const CudaStream&) = delete;
+};
 
 
-// The backstop the Python shim's nicer-worded checks sit in front of. It
-// exists because cucountlib.cuda is an importable module: a caller reaching
-// it directly bypasses every frontend check, and the two limits below are not
-// preferences but bounds on fixed-size arrays. Mirrors validate() in
-// cpu/src/bind.cpp, which carries the same two plus the CPU-only ones.
-static void validate_count2(const BinAttrs& battrs, const WeightAttrs& wattrs,
-                            const IndexValue& iv1, const IndexValue& iv2) {
-    // The ell list rides a buffer of MAX_POLE + 2, and legendre_cache in
-    // count2.cu is MAX_POLE + 1 entries indexed BY ell -- so the largest ell
-    // is the bound, not how many were asked for. A single ell = 10 passes a
-    // count-based check and writes off the end of the cache, in device code,
-    // where there is nothing to catch it.
-    for (size_t i = 0; i < battrs.ndim; i++) {
-        if (battrs.var[i] != VAR_POLE) continue;
-        if (battrs.shape[i] > MAX_POLE + 2)
-            throw std::invalid_argument("cuda backend: too many multipoles requested");
-        for (size_t j = 0; j < battrs.shape[i]; j++) {
-            if (battrs.array[i][j] > MAX_POLE)
-                throw std::invalid_argument(
-                    "cuda backend: multipole ell above MAX_POLE requested");
-        }
+// Runs a count on min(nthreads, device count) GPUs, one host thread each.
+// Catalogue 1 is split into contiguous slices, one per GPU; the other
+// catalogues are copied whole. Each GPU builds one mesh per catalogue,
+// catalogue i with mattrs[i], then count(device_counts, meshes, membuffer,
+// stream) fills its zeroed histogram, and the histograms are summed into
+// output.counts. The GPUs run concurrently, so the timings are those of the
+// slowest. An exception on a GPU, its device memory freed, is rethrown here
+// once every GPU is done.
+template <typename Count>
+void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const size_t ncatalogues,
+                   const int nthreads, const CountOutput& output, Count count)
+{
+    int ngpus = 1;
+    CUDA_CHECK(cudaGetDeviceCount(&ngpus));
+    ngpus = std::min(nthreads, ngpus);
+    const size_t size = output.size, nparticles1 = catalogues[0].size;
+    std::vector<std::vector<FLOAT>> device_counts_host(ngpus);
+    std::vector<std::array<double, 2>> device_timings(ngpus, {0., 0.});
+    std::vector<std::exception_ptr> errors(ngpus);
+    std::vector<std::thread> workers;
+
+    for (int device = 0; device < ngpus; ++device) {
+        const size_t start = (device * nparticles1) / ngpus, end = ((device + 1) * nparticles1) / ngpus;
+        if (end <= start) continue;
+        workers.emplace_back([&, device, start, end]() {
+            using Clock = std::chrono::steady_clock;
+            using Seconds = std::chrono::duration<double>;
+            // An exception cannot leave its thread: it is kept for the caller
+            try {
+                CUDA_CHECK(cudaSetDevice(device));
+                const CudaStream owner;
+                const cudaStream_t stream = owner.stream;
+                // Without a size, every allocation goes to cudaMalloc, and those still held are freed with membuffer
+                DeviceMemoryBuffer membuffer;
+
+                Particles host_particles[MAX_NMESH] = {}, device_particles[MAX_NMESH] = {};
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) host_particles[icatalogue] = catalogues[icatalogue];
+                Particles& slice = host_particles[0];
+                slice.size = end - start;
+                slice.positions += start * NDIM;
+                if (slice.values != nullptr) slice.values += start * slice.index_value.size;
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+                    device_particles[icatalogue] = copy_particles_to_device(host_particles[icatalogue], &membuffer);
+
+                // set_mesh and the counts synchronize internally, so the host
+                // clock needs no barrier of its own.
+                const auto mesh_start = Clock::now();
+                Mesh meshes[MAX_NMESH];
+                set_meshes(device_particles, mattrs, ncatalogues, meshes, &membuffer, stream);
+                const auto count_start = Clock::now();
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+                    free_device_particles(&device_particles[icatalogue], &membuffer);
+
+                FLOAT* device_counts = static_cast<FLOAT *>(my_device_malloc(size * sizeof(FLOAT), &membuffer));
+                CUDA_CHECK(cudaMemsetAsync(device_counts, 0, size * sizeof(FLOAT), stream));
+                count(device_counts, meshes, &membuffer, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                device_timings[device] = {Seconds(count_start - mesh_start).count(), Seconds(Clock::now() - count_start).count()};
+
+                device_counts_host[device].resize(size);
+                CUDA_CHECK(cudaMemcpy(device_counts_host[device].data(), device_counts, size * sizeof(FLOAT), cudaMemcpyDeviceToHost));
+                // The meshes and the counts are freed with membuffer
+            } catch (...) {
+                errors[device] = std::current_exception();
+            }
+        });
     }
-    // count2 looks the angular upweight up against the one angle a pair has
-    // (lookup_angular_weight<1> in count2.cu), so a table of any other
-    // dimensionality is a malformed request rather than an unserved one: the
-    // extra axes would be read past, or silently ignored.
-    if (wattrs.angular.size && wattrs.angular.ndim != 1)
-        throw std::invalid_argument(
-            "cuda backend: only 1D angular weights are implemented");
-    // compute_spin_projection_cartesian, shared by both backends, reads two
-    // components from &values[start_spin]. One is not a smaller request but a
-    // misread: the second component comes from whatever the packed row holds
-    // next, or from past its end when spin is the last field.
-    for (const IndexValue* iv : {&iv1, &iv2}) {
-        if (iv->size_spin && iv->size_spin != 2)
-            throw std::invalid_argument("cuda backend: spin needs exactly 2 components");
+    for (auto& worker : workers) worker.join();
+    for (const std::exception_ptr& error : errors) {
+        if (error) std::rethrow_exception(error);
+    }
+
+    for (int device = 0; device < ngpus; ++device) {
+        for (size_t i = 0; i < device_counts_host[device].size(); ++i) output.counts[i] += device_counts_host[device][i];
+    }
+    if (output.timings) {
+        for (int device = 0; device < ngpus; ++device) {
+            output.timings[0] = std::max(output.timings[0], device_timings[device][0]);
+            output.timings[1] = std::max(output.timings[1], device_timings[device][1]);
+        }
     }
 }
 
 
 py::object count2_py(Particles_py& particles1, Particles_py& particles2,
-                     MeshAttrs_py mattrs_py, BinAttrs_py battrs_py, WeightAttrs_py wattrs_py = WeightAttrs_py(),
-                     const SelectionAttrs_py sattrs_py = SelectionAttrs_py(),
-                     const SplitAttrs_py spattrs_py = SplitAttrs_py(),
+                     MeshAttrs_py mattrs, BinAttrs_py battrs, WeightAttrs_py wattrs = WeightAttrs_py(),
+                     const SelectionAttrs_py sattrs = SelectionAttrs_py(),
+                     const SplitAttrs_py spattrs = SplitAttrs_py(),
                      const int nthreads = 1,
-                     const bool return_timings = false) {
-
-    BinAttrs battrs = battrs_py.data();
-    WeightAttrs wattrs = wattrs_py.data();
-    SelectionAttrs sattrs = sattrs_py.data();
-    MeshAttrs mattrs = mattrs_py.data();
-    SplitAttrs spattrs = spattrs_py.data();
-
-    // prepare host-side particle descriptors (point into numpy buffers)
-    Particles p1_host = particles1.data();
-    Particles p2_host = particles2.data();
-
-    // Before the first CUDA call, so a malformed request is refused the same
-    // way on a machine with no device as on one with eight.
-    validate_count2(battrs, wattrs, p1_host.index_value, p2_host.index_value);
-
-    // number of GPUs available
-    int ngpus = 1;
-    CUDA_CHECK(cudaGetDeviceCount(&ngpus));
-    ngpus = MIN(nthreads, ngpus);
-
-    // output layout
-    Count2Layout layout = get_count2_layout(p1_host.index_value, p2_host.index_value, battrs, spattrs);
-    size_t csize = layout.nweights * layout.size;
-
-    // Host output (accumulated across GPUs)
-    py::array_t<FLOAT> counts_py(csize);
-    auto counts_ptr = counts_py.mutable_data();
-    std::fill_n(counts_ptr, csize, static_cast<FLOAT>(0.0));
-
-    // Partition particles1 across GPUs (split by particle index)
-    const size_t n1 = p1_host.size;
-    std::vector<size_t> starts(ngpus), ends(ngpus);
-    for (int d = 0; d < ngpus; ++d) {
-        starts[d] = (d * n1) / ngpus;
-        ends[d] = ((d + 1) * n1) / ngpus;
-    }
-
-    // Prepare container for per-GPU results, and for the mesh/count split
-    // each reports. The devices run concurrently, so the wall clock the
-    // caller waited is the slowest of them, not the sum.
-    std::vector<std::vector<FLOAT>> dev_results(ngpus);
-    std::vector<std::array<double, 2>> dev_timings(ngpus, {0., 0.});
-
-    // Launch one std::thread per GPU so each thread can set its own current device
-    std::vector<std::thread> workers;
-    workers.reserve(ngpus);
-
-    for (int dev = 0; dev < ngpus; ++dev) {
-        const size_t start = starts[dev];
-        const size_t end = ends[dev];
-        const size_t nchunk = (end > start) ? (end - start) : 0;
-        if (nchunk == 0) continue;
-
-        workers.emplace_back([dev, start, nchunk, &p1_host, &p2_host, &battrs, &mattrs, &sattrs, &wattrs, &spattrs, csize, &dev_results, &dev_timings]() {
-            CUDA_CHECK(cudaSetDevice(dev));
-
-            cudaStream_t stream;
-            CUDA_CHECK(cudaStreamCreate(&stream));
-
-            // nullptr means use internal allocator
-            DeviceMemoryBuffer *membuffer = NULL;
-
-            // create host-side Particles describing the chunk
-            Particles chunk_p1 = p1_host;
-            chunk_p1.size = nchunk;
-            chunk_p1.positions = p1_host.positions + (start * NDIM);
-            if (p1_host.values != nullptr) {
-                size_t width = p1_host.index_value.size;
-                chunk_p1.values = p1_host.values + (start * width);
-            }
-
-            // copy chunk and full second catalogue to device
-            Particles list_particles_dev[MAX_NMESH];
-            for (size_t i = 0; i < MAX_NMESH; ++i) list_particles_dev[i].size = 0;
-            copy_particles_to_device(chunk_p1, &list_particles_dev[0], 2);
-            copy_particles_to_device(p2_host, &list_particles_dev[1], 2);
-
-            // build meshes. set_mesh and count2 each synchronize internally,
-            // so a host clock around them needs no extra barrier of its own.
-            using Clock = std::chrono::steady_clock;
-            using Sec = std::chrono::duration<double>;
-            const auto t_mesh0 = Clock::now();
-
-            Mesh list_mesh_dev[MAX_NMESH];
-            for (size_t i = 0; i < MAX_NMESH; ++i) list_mesh_dev[i].total_nparticles = 0;
-            set_mesh(list_particles_dev, list_mesh_dev, mattrs, membuffer, stream);
-
-            const auto t_mesh1 = Clock::now();
-
-            // free device particle buffers
-            for (size_t i = 0; i < 2; ++i) free_device_particles(&(list_particles_dev[i]));
-
-            // allocate device histogram
-            FLOAT *device_counts = (FLOAT*) my_device_malloc(csize * sizeof(FLOAT), membuffer);
-            CUDA_CHECK(cudaMemsetAsync(device_counts, 0, csize * sizeof(FLOAT), stream));
-
-            // run count2
-            const Count2Attrs attrs{mattrs, battrs, wattrs, sattrs, spattrs};
-            count2(device_counts, list_mesh_dev, attrs, membuffer, stream);
-
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-
-            dev_timings[dev] = {Sec(t_mesh1 - t_mesh0).count(),
-                                Sec(Clock::now() - t_mesh1).count()};
-
-            // copy back
-            dev_results[dev].assign(csize, static_cast<FLOAT>(0.0));
-            CUDA_CHECK(cudaMemcpy(dev_results[dev].data(), device_counts, csize * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-
-            // cleanup
-            my_device_free(device_counts, membuffer);
-            for (size_t i = 0; i < 2; ++i) free_device_mesh(&(list_mesh_dev[i]));
-
-            CUDA_CHECK(cudaStreamDestroy(stream));
-        });
-    }
-
-    // wait for all workers
-    for (auto &t : workers) t.join();
-
-    // Concurrent devices, so the wall clock the caller waited is the slowest,
-    // not the sum. Same two numbers, in the same order, as the CPU binding.
-    double mesh_seconds = 0., count_seconds = 0.;
-    for (int dev = 0; dev < ngpus; ++dev) {
-        mesh_seconds = MAX(mesh_seconds, dev_timings[dev][0]);
-        count_seconds = MAX(count_seconds, dev_timings[dev][1]);
-    }
-
-    // accumulate per-GPU results
-    for (int dev = 0; dev < ngpus; ++dev) {
-        if (dev_results[dev].empty()) continue;
-        for (size_t i = 0; i < csize; ++i) counts_ptr[i] += dev_results[dev][i];
-    }
-
-    // Return named arrays reshaped to output shape
-    py::dict result;
-    for (size_t iweight = 0; iweight < layout.nweights; ++iweight) {
-        py::array_t<FLOAT> array_py(
-            {(ssize_t) layout.size},
-            {(ssize_t) sizeof(FLOAT)},
-            counts_ptr + iweight * layout.size,
-            counts_py
-        );
-        result[layout.names[iweight].c_str()] =
-            array_py.attr("reshape")(layout.shape).cast<py::array_t<FLOAT>>();
-    }
-
-    if (return_timings) {
-        return py::make_tuple(result, py::make_tuple(mesh_seconds, count_seconds));
-    }
-    return result;
-}
-
-
-py::object count3close_py(
-    Particles_py& particles1,
-    Particles_py& particles2,
-    Particles_py& particles3,
-    MeshAttrs_py mattrs1_py,
-    MeshAttrs_py mattrs2_py,
-    MeshAttrs_py mattrs3_py,
-    BinAttrs_py battrs12_py,
-    BinAttrs_py battrs13_py,
-    py::object battrs23_obj = py::none(),
-    WeightAttrs_py wattrs_py = WeightAttrs_py(),
-    const SelectionAttrs_py sattrs12_py = SelectionAttrs_py(),
-    const SelectionAttrs_py sattrs13_py = SelectionAttrs_py(),
-    const SelectionAttrs_py sattrs23_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto12_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto23_py = SelectionAttrs_py(),
-    py::tuple close_pair = py::make_tuple(1, 2),
-    const bool nearer = false,
-    const std::vector<std::array<int, 3>>& ells = {},
-    const int nthreads = 1,
-    const bool return_timings = false)
+                     const bool return_timings = false)
 {
-    const CLOSE_PAIR close_pair_value = parse_close_pair(close_pair);
-
-    MeshAttrs mattrs1 = mattrs1_py.data();
-    MeshAttrs mattrs2 = mattrs2_py.data();
-    MeshAttrs mattrs3 = mattrs3_py.data();
-
-    BinAttrs battrs12 = battrs12_py.data();
-    BinAttrs battrs13 = battrs13_py.data();
-
-    const bool has23 = !battrs23_obj.is_none();
-    std::unique_ptr<BinAttrs_py> battrs23_py;
-    BinAttrs battrs23{};
-    if (has23) {
-        battrs23_py = std::make_unique<BinAttrs_py>(
-            py::cast<BinAttrs_py>(battrs23_obj));
-        battrs23 = battrs23_py->data();
-    }
-
-    WeightAttrs wattrs = wattrs_py.data();
-    SelectionAttrs sattrs12 = sattrs12_py.data();
-    SelectionAttrs sattrs13 = sattrs13_py.data();
-    SelectionAttrs sattrs23 = sattrs23_py.data();
-
-    SelectionAttrs veto12 = veto12_py.data();
-    SelectionAttrs veto13 = veto13_py.data();
-    SelectionAttrs veto23 = veto23_py.data();
-
-    Particles p1_host = particles1.data();
-    Particles p2_host = particles2.data();
-    Particles p3_host = particles3.data();
-
-    int ngpus = 1;
-    CUDA_CHECK(cudaGetDeviceCount(&ngpus));
-    ngpus = MIN(nthreads, ngpus);
-
-    Count3Layout layout = get_count3_layout(
-        battrs12,
-        battrs13,
-        battrs23,
-        ells);
-
-    size_t csize = layout.nweights * layout.size;
-
-    py::array_t<FLOAT> counts_py(csize);
-    auto counts_ptr = counts_py.mutable_data();
-    std::fill_n(counts_ptr, csize, static_cast<FLOAT>(0.0));
-
-    const size_t n1 = p1_host.size;
-    std::vector<size_t> starts(ngpus), ends(ngpus);
-    for (int d = 0; d < ngpus; ++d) {
-        starts[d] = (d * n1) / ngpus;
-        ends[d] = ((d + 1) * n1) / ngpus;
-    }
-
-    std::vector<std::vector<FLOAT>> dev_results(ngpus);
-    std::vector<std::array<double, 2>> dev_timings(ngpus, {0., 0.});
-    std::vector<std::thread> workers;
-    workers.reserve(ngpus);
-
-    for (int dev = 0; dev < ngpus; ++dev) {
-        const size_t start = starts[dev];
-        const size_t end = ends[dev];
-        const size_t nchunk = (end > start) ? (end - start) : 0;
-        if (nchunk == 0) continue;
-
-        workers.emplace_back(
-            [dev, start, nchunk,
-             &p1_host, &p2_host, &p3_host,
-             &mattrs1, &mattrs2, &mattrs3,
-             &wattrs, &sattrs12, &sattrs13, &sattrs23,
-             &veto12, &veto13, &veto23,
-             &battrs12, &battrs13, &battrs23,
-             has23, close_pair_value, nearer, &ells,
-             csize, &dev_results, &dev_timings]()
-        {
-            CUDA_CHECK(cudaSetDevice(dev));
-
-            cudaStream_t stream;
-            CUDA_CHECK(cudaStreamCreate(&stream));
-
-            DeviceMemoryBuffer *membuffer = NULL;
-
-            Particles chunk_p1 = p1_host;
-            chunk_p1.size = nchunk;
-            chunk_p1.positions = p1_host.positions + (start * NDIM);
-
-            if (p1_host.spositions != nullptr) {
-                chunk_p1.spositions = p1_host.spositions + (start * NDIM);
-            }
-
-            if (p1_host.values != nullptr) {
-                size_t width = p1_host.index_value.size;
-                chunk_p1.values = p1_host.values + (start * width);
-            }
-
-            Particles list_particles_dev[MAX_NMESH];
-            for (size_t i = 0; i < MAX_NMESH; ++i) {
-                list_particles_dev[i].size = 0;
-            }
-
-            copy_particles_to_device(chunk_p1, &list_particles_dev[0], 3);
-            copy_particles_to_device(p2_host,   &list_particles_dev[1], 3);
-            copy_particles_to_device(p3_host,   &list_particles_dev[2], 3);
-
-            // set_mesh and the count each synchronize internally, so a host
-            // clock around them needs no extra barrier of its own.
-            using Clock = std::chrono::steady_clock;
-            using Sec = std::chrono::duration<double>;
-            const auto t_mesh0 = Clock::now();
-
-            Mesh mesh1;
-            Mesh mesh2;
-            Mesh mesh3;
-
-            Particles plist[MAX_NMESH];
-            Mesh mlist[MAX_NMESH];
-
-            for (size_t i = 0; i < MAX_NMESH; ++i) {
-                plist[i].size = 0;
-                mlist[i].total_nparticles = 0;
-            }
-
-            plist[0] = list_particles_dev[0];
-            set_mesh(plist, mlist, mattrs1, membuffer, stream);
-            mesh1 = mlist[0];
-
-            plist[0] = list_particles_dev[1];
-            set_mesh(plist, mlist, mattrs2, membuffer, stream);
-            mesh2 = mlist[0];
-
-            plist[0] = list_particles_dev[2];
-            set_mesh(plist, mlist, mattrs3, membuffer, stream);
-
-            const auto t_mesh1 = Clock::now();
-            mesh3 = mlist[0];
-
-            for (size_t i = 0; i < 3; ++i) {
-                free_device_particles(&(list_particles_dev[i]));
-            }
-
-            FLOAT *device_counts = (FLOAT*) my_device_malloc(
-                csize * sizeof(FLOAT),
-                membuffer);
-
-            CUDA_CHECK(cudaMemsetAsync(
-                device_counts,
-                0,
-                csize * sizeof(FLOAT),
-                stream));
-
-            const Count3Attrs attrs{
-                mattrs1, mattrs2, mattrs3,
-                battrs12, battrs13, has23 ? battrs23 : BinAttrs{},
-                wattrs,
-                sattrs12, sattrs13, sattrs23,
-                veto12, veto13, veto23,
-                nearer, ells};
-
-            count3close(
-                device_counts,
-                mesh1,
-                mesh2,
-                mesh3,
-                attrs,
-                close_pair_value,
-                membuffer,
-                stream);
-
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-
-            dev_timings[dev] = {Sec(t_mesh1 - t_mesh0).count(),
-                                Sec(Clock::now() - t_mesh1).count()};
-
-            dev_results[dev].assign(csize, static_cast<FLOAT>(0.0));
-
-            CUDA_CHECK(cudaMemcpy(
-                dev_results[dev].data(),
-                device_counts,
-                csize * sizeof(FLOAT),
-                cudaMemcpyDeviceToHost));
-
-            my_device_free(device_counts, membuffer);
-
-            free_device_mesh(&mesh1);
-            free_device_mesh(&mesh2);
-            free_device_mesh(&mesh3);
-
-            CUDA_CHECK(cudaStreamDestroy(stream));
-        });
-    }
-
-    for (auto &t : workers) {
-        t.join();
-    }
-
-    // Concurrent devices, so the wall clock the caller waited is the slowest,
-    // not the sum. Same two numbers, in the same order, as the CPU binding.
-    double mesh_seconds = 0., count_seconds = 0.;
-    for (int dev = 0; dev < ngpus; ++dev) {
-        mesh_seconds = MAX(mesh_seconds, dev_timings[dev][0]);
-        count_seconds = MAX(count_seconds, dev_timings[dev][1]);
-    }
-
-    for (int dev = 0; dev < ngpus; ++dev) {
-        if (dev_results[dev].empty()) continue;
-        for (size_t i = 0; i < csize; ++i) {
-            counts_ptr[i] += dev_results[dev][i];
-        }
-    }
-
-    py::dict result;
-    for (size_t iweight = 0; iweight < layout.nweights; ++iweight) {
-        py::array_t<FLOAT> array_py(
-            {(ssize_t) layout.size},
-            {(ssize_t) sizeof(FLOAT)},
-            counts_ptr + iweight * layout.size,
-            counts_py);
-
-        result[layout.names[iweight].c_str()] =
-            array_py.attr("reshape")(layout.shape).cast<py::array_t<FLOAT>>();
-    }
-
-    if (return_timings) {
-        return py::make_tuple(result, py::make_tuple(mesh_seconds, count_seconds));
-    }
-    return result;
+    const Particles particles[2] = {particles1.data(), particles2.data()};
+    const Count2Attrs attrs{mattrs.data(), battrs.data(), wattrs.data(), sattrs.data(), spattrs.data()};
+    // Before the first CUDA call, so that a malformed request is refused the
+    // same way on a machine without a GPU.
+    validate_count2(attrs, particles[0].index_value, particles[1].index_value);
+    const CountLayout layout = get_count2_layout(particles[0].index_value, particles[1].index_value,
+                                                  attrs.battrs, attrs.spattrs);
+    return run_counts(layout, return_timings, [&](const CountOutput& output) {
+        const MeshAttrs list_mattrs[2] = {attrs.mattrs, attrs.mattrs};
+        count_on_gpus(particles, list_mattrs, 2, nthreads, output,
+                      [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
+                          Count2Args args;
+                          args.mesh1 = meshes[0];
+                          args.mesh2 = meshes[1];
+                          args.attrs = attrs;
+                          args.buffer = membuffer;
+                          args.stream = stream;
+                          args.out = device_counts;
+                          count2(args);
+                      });
+    });
 }
 
 
-py::object count3_py(
-    Particles_py& particles1,
-    Particles_py& particles2,
-    Particles_py& particles3,
-    MeshAttrs_py mattrs1_py,
-    MeshAttrs_py mattrs2_py,
-    MeshAttrs_py mattrs3_py,
-    BinAttrs_py battrs12_py,
-    BinAttrs_py battrs13_py,
-    WeightAttrs_py wattrs_py = WeightAttrs_py(),
-    const SelectionAttrs_py sattrs12_py = SelectionAttrs_py(),
-    const SelectionAttrs_py sattrs13_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto12_py = SelectionAttrs_py(),
-    const SelectionAttrs_py veto13_py = SelectionAttrs_py(),
-    const int nthreads = 1,
-    const bool return_timings = false)
-{
-    MeshAttrs mattrs1 = mattrs1_py.data();
-    MeshAttrs mattrs2 = mattrs2_py.data();
-    MeshAttrs mattrs3 = mattrs3_py.data();
-
-    BinAttrs battrs12 = battrs12_py.data();
-    BinAttrs battrs13 = battrs13_py.data();
-
-    WeightAttrs wattrs = wattrs_py.data();
-
-    SelectionAttrs sattrs12 = sattrs12_py.data();
-    SelectionAttrs sattrs13 = sattrs13_py.data();
-
-    SelectionAttrs veto12 = veto12_py.data();
-    SelectionAttrs veto13 = veto13_py.data();
-
-    Particles p1_host = particles1.data();
-    Particles p2_host = particles2.data();
-    Particles p3_host = particles3.data();
-
-    int ngpus = 1;
-    CUDA_CHECK(cudaGetDeviceCount(&ngpus));
-    ngpus = MIN(nthreads, ngpus);
-
-    BinAttrs battrs23{};
-    Count3Layout layout = get_count3_layout(
-        battrs12,
-        battrs13,
-        battrs23);
-
-    size_t csize = layout.nweights * layout.size;
-
-    py::array_t<FLOAT> counts_py(csize);
-    auto counts_ptr = counts_py.mutable_data();
-    std::fill_n(counts_ptr, csize, static_cast<FLOAT>(0.0));
-
-    const size_t n1 = p1_host.size;
-    std::vector<size_t> starts(ngpus), ends(ngpus);
-    for (int d = 0; d < ngpus; ++d) {
-        starts[d] = (d * n1) / ngpus;
-        ends[d] = ((d + 1) * n1) / ngpus;
+// The triplet counts of def_triplet_counts.
+struct CudaBackend {
+    // Runs count on the GPUs of the call, each with the args of its meshes, buffer, stream and histogram.
+    template <typename Count>
+    static void run_on_gpus(const Count3Call& call, const CountOutput& output, Count count) {
+        const MeshAttrs mattrs[3] = {call.attrs.mattrs1, call.attrs.mattrs2, call.attrs.mattrs3};
+        count_on_gpus(call.particles, mattrs, 3, call.nthreads, output,
+                      [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
+                          Count3Args args;
+                          args.mesh1 = meshes[0];
+                          args.mesh2 = meshes[1];
+                          args.mesh3 = meshes[2];
+                          args.attrs = call.attrs;
+                          args.close_pair = call.close_pair;
+                          args.buffer = membuffer;
+                          args.stream = stream;
+                          args.out = device_counts;
+                          count(args);
+                      });
     }
-
-    std::vector<std::vector<FLOAT>> dev_results(ngpus);
-    std::vector<std::array<double, 2>> dev_timings(ngpus, {0., 0.});
-    std::vector<std::thread> workers;
-    workers.reserve(ngpus);
-
-    for (int dev = 0; dev < ngpus; ++dev) {
-        const size_t start = starts[dev];
-        const size_t end = ends[dev];
-        const size_t nchunk = (end > start) ? (end - start) : 0;
-        if (nchunk == 0) continue;
-
-        workers.emplace_back(
-            [dev, start, nchunk,
-             &p1_host, &p2_host, &p3_host,
-             &mattrs1, &mattrs2, &mattrs3,
-             &wattrs, &sattrs12, &sattrs13,
-             &veto12, &veto13,
-             &battrs12, &battrs13,
-             csize, &dev_results, &dev_timings]()
-        {
-            CUDA_CHECK(cudaSetDevice(dev));
-
-            cudaStream_t stream;
-            CUDA_CHECK(cudaStreamCreate(&stream));
-
-            DeviceMemoryBuffer *membuffer = NULL;
-
-            Particles chunk_p1 = p1_host;
-            chunk_p1.size = nchunk;
-            chunk_p1.positions = p1_host.positions + (start * NDIM);
-
-            if (p1_host.spositions != nullptr) {
-                chunk_p1.spositions = p1_host.spositions + (start * NDIM);
-            }
-
-            if (p1_host.values != nullptr) {
-                size_t width = p1_host.index_value.size;
-                chunk_p1.values = p1_host.values + (start * width);
-            }
-
-            Particles list_particles_dev[MAX_NMESH];
-            for (size_t i = 0; i < MAX_NMESH; ++i) {
-                list_particles_dev[i].size = 0;
-            }
-
-            copy_particles_to_device(chunk_p1, &list_particles_dev[0], 3);
-            copy_particles_to_device(p2_host,   &list_particles_dev[1], 3);
-            copy_particles_to_device(p3_host,   &list_particles_dev[2], 3);
-
-            // set_mesh and the count each synchronize internally, so a host
-            // clock around them needs no extra barrier of its own.
-            using Clock = std::chrono::steady_clock;
-            using Sec = std::chrono::duration<double>;
-            const auto t_mesh0 = Clock::now();
-
-            Mesh mesh1;
-            Mesh mesh2;
-            Mesh mesh3;
-
-            Particles plist[MAX_NMESH];
-            Mesh mlist[MAX_NMESH];
-
-            for (size_t i = 0; i < MAX_NMESH; ++i) {
-                plist[i].size = 0;
-                mlist[i].total_nparticles = 0;
-            }
-
-            plist[0] = list_particles_dev[0];
-            set_mesh(plist, mlist, mattrs1, membuffer, stream);
-            mesh1 = mlist[0];
-
-            plist[0] = list_particles_dev[1];
-            set_mesh(plist, mlist, mattrs2, membuffer, stream);
-            mesh2 = mlist[0];
-
-            plist[0] = list_particles_dev[2];
-            set_mesh(plist, mlist, mattrs3, membuffer, stream);
-
-            const auto t_mesh1 = Clock::now();
-            mesh3 = mlist[0];
-
-            for (size_t i = 0; i < 3; ++i) {
-                free_device_particles(&(list_particles_dev[i]));
-            }
-
-            FLOAT *device_counts = (FLOAT*) my_device_malloc(
-                csize * sizeof(FLOAT),
-                membuffer);
-
-            CUDA_CHECK(cudaMemsetAsync(
-                device_counts,
-                0,
-                csize * sizeof(FLOAT),
-                stream));
-
-            // count3 has no (2, 3) axis, so those members stay default.
-            const Count3Attrs attrs{
-                MeshAttrs{}, mattrs2, mattrs3,
-                battrs12, battrs13, BinAttrs{},
-                wattrs,
-                sattrs12, sattrs13, SelectionAttrs{},
-                veto12, veto13, SelectionAttrs{}};
-
-            count3(
-                device_counts,
-                mesh1,
-                mesh2,
-                mesh3,
-                attrs,
-                membuffer,
-                stream);
-
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-
-            dev_timings[dev] = {Sec(t_mesh1 - t_mesh0).count(),
-                                Sec(Clock::now() - t_mesh1).count()};
-
-            dev_results[dev].assign(csize, static_cast<FLOAT>(0.0));
-
-            CUDA_CHECK(cudaMemcpy(
-                dev_results[dev].data(),
-                device_counts,
-                csize * sizeof(FLOAT),
-                cudaMemcpyDeviceToHost));
-
-            my_device_free(device_counts, membuffer);
-
-            free_device_mesh(&mesh1);
-            free_device_mesh(&mesh2);
-            free_device_mesh(&mesh3);
-
-            CUDA_CHECK(cudaStreamDestroy(stream));
-        });
-    }
-
-    for (auto &t : workers) {
-        t.join();
-    }
-
-    // Concurrent devices, so the wall clock the caller waited is the slowest,
-    // not the sum. Same two numbers, in the same order, as the CPU binding.
-    double mesh_seconds = 0., count_seconds = 0.;
-    for (int dev = 0; dev < ngpus; ++dev) {
-        mesh_seconds = MAX(mesh_seconds, dev_timings[dev][0]);
-        count_seconds = MAX(count_seconds, dev_timings[dev][1]);
-    }
-
-    for (int dev = 0; dev < ngpus; ++dev) {
-        if (dev_results[dev].empty()) continue;
-        for (size_t i = 0; i < csize; ++i) {
-            counts_ptr[i] += dev_results[dev][i];
-        }
-    }
-
-    py::dict result;
-    for (size_t iweight = 0; iweight < layout.nweights; ++iweight) {
-        py::array_t<FLOAT> array_py(
-            {(ssize_t) layout.size},
-            {(ssize_t) sizeof(FLOAT)},
-            counts_ptr + iweight * layout.size,
-            counts_py);
-
-        result[layout.names[iweight].c_str()] =
-            array_py.attr("reshape")(layout.shape).cast<py::array_t<FLOAT>>();
-    }
-
-    if (return_timings) {
-        return py::make_tuple(result, py::make_tuple(mesh_seconds, count_seconds));
-    }
-    return result;
-}
+    static void count3(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3); }
+    static void count3close(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3close); }
+};
 
 
 // GPUs this process can use, honouring CUDA_VISIBLE_DEVICES. No device or no
@@ -715,8 +184,9 @@ int device_count_py() {
     return count;
 }
 
+}  // namespace
 
-// Bind the function and structs to Python
+
 PYBIND11_MODULE(cuda, m) {
 
     register_attrs(m);
@@ -729,51 +199,15 @@ PYBIND11_MODULE(cuda, m) {
         py::arg("particles2"),
         py::arg("mattrs"),
         py::arg("battrs"),
-        py::arg("wattrs") = WeightAttrs_py(), // Default value
+        py::arg("wattrs") = WeightAttrs_py(),
         py::arg("sattrs") = SelectionAttrs_py(),
         py::arg("spattrs") = SplitAttrs_py(),
         py::arg("nthreads") = 1,
         py::arg("return_timings") = false);
 
-    m.def("count3close", &count3close_py,
-        "Take three particle catalogs, run 3-point close counts on the GPU and return numpy arrays",
-        py::arg("particles1"),
-        py::arg("particles2"),
-        py::arg("particles3"),
-        py::arg("mattrs1"),
-        py::arg("mattrs2"),
-        py::arg("mattrs3"),
-        py::arg("battrs12"),
-        py::arg("battrs13"),
-        py::arg("battrs23") = py::none(),
-        py::arg("wattrs") = WeightAttrs_py(),
-        py::arg("sattrs12") = SelectionAttrs_py(),
-        py::arg("sattrs13") = SelectionAttrs_py(),
-        py::arg("sattrs23") = SelectionAttrs_py(),
-        py::arg("veto12") = SelectionAttrs_py(),
-        py::arg("veto13") = SelectionAttrs_py(),
-        py::arg("veto23") = SelectionAttrs_py(),
-        py::arg("close_pair") = py::make_tuple(1, 2),
-        py::arg("nearer") = false,
-        py::arg("ells") = std::vector<std::array<int, 3>>{},
-        py::arg("nthreads") = 1,
-        py::arg("return_timings") = false);
-
-    m.def("count3", &count3_py,
-        "Take three particle catalogs, run factorized 3-point counts on the GPU and return numpy arrays",
-        py::arg("particles1"),
-        py::arg("particles2"),
-        py::arg("particles3"),
-        py::arg("mattrs1"),
-        py::arg("mattrs2"),
-        py::arg("mattrs3"),
-        py::arg("battrs12"),
-        py::arg("battrs13"),
-        py::arg("wattrs") = WeightAttrs_py(),
-        py::arg("sattrs12") = SelectionAttrs_py(),
-        py::arg("sattrs13") = SelectionAttrs_py(),
-        py::arg("veto12") = SelectionAttrs_py(),
-        py::arg("veto13") = SelectionAttrs_py(),
-        py::arg("nthreads") = 1,
-        py::arg("return_timings") = false);
+    def_triplet_counts<CudaBackend>(m,
+        "Take three particle catalogs, run factorized 3-point counts on the GPU and return numpy arrays; "
+        "nthreads means GPUs, and isa, a CPU tuning key, is ignored",
+        "Take three particle catalogs, run 3-point close counts on the GPU and return numpy arrays; "
+        "nthreads means GPUs, and isa, a CPU tuning key, is ignored");
 }

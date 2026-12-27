@@ -1,44 +1,27 @@
-#ifndef _CUCOUNT_CUCOUNT_
-#define _CUCOUNT_CUCOUNT_
+// What the CUDA extensions share (cuda/src/bind.cu, cuda/src/ffi_bind.cu) on
+// top of the kernels.
 
-#include <vector>
-#include <pybind11/pybind11.h>
-#include <pybind11/numpy.h>
+#pragma once
 
 #include "common.h"
+#include "mesh.h"
 #include "count3close.h"
 #include "attrs.h"
 #include "layout.h"
+#include "validate.h"
 
-namespace py = pybind11;
+namespace cucount {
+namespace cuda {
 
-
-
-// The triplet output layout (Count3Layout, get_count3_layout) lives in the
-// shared include/layout.h, alongside count2's: one definition per layout, so
-// the two backends cannot present their results differently.
-
-
-
-static CLOSE_PAIR parse_close_pair(py::tuple close_pair)
+// One mesh per catalogue, catalogue i with mattrs[i], into meshes, whose other
+// entries up to MAX_NMESH stay empty.
+inline void set_meshes(const Particles* particles, const MeshAttrs* mattrs, const size_t ncatalogues,
+                       Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream)
 {
-    if (close_pair.size() != 2) {
-        throw std::invalid_argument(
-            "count3close: close_pair must be a tuple of length 2: "
-            "(1, 2), (1, 3), or (2, 3)");
-    }
-
-    int i = py::cast<int>(close_pair[0]);
-    int j = py::cast<int>(close_pair[1]);
-
-    if (i > j) std::swap(i, j);
-
-    if (i == 1 && j == 2) return CLOSE_PAIR_12;
-    if (i == 1 && j == 3) return CLOSE_PAIR_13;
-    if (i == 2 && j == 3) return CLOSE_PAIR_23;
-
-    throw std::invalid_argument(
-        "count3close: close_pair must be one of (1, 2), (1, 3), or (2, 3)");
+    for (size_t imesh = 0; imesh < MAX_NMESH; imesh++) meshes[imesh] = Mesh{};
+    for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+        meshes[icatalogue] = set_mesh(particles[icatalogue], mattrs[icatalogue], membuffer, stream);
 }
 
-#endif
+}  // namespace cuda
+}  // namespace cucount
