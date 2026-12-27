@@ -16,11 +16,7 @@
 #include <initializer_list>
 #include <vector>
 
-// Particles, MeshAttrs and the rest of the shared vocabulary; the CUDA include
-// is skipped, nothing here needs it.
-#ifndef CUCOUNT_NO_CUDA
-#define CUCOUNT_NO_CUDA
-#endif
+// Particles, MeshAttrs and the rest of the shared vocabulary.
 #include "common.h"
 #include "cmath.h"
 #include "mesh_math.h"

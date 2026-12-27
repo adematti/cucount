@@ -3,7 +3,10 @@
 #include <stdlib.h>
 #include <string>
 
-#include "common.h"
+#include "device.h"
+
+namespace cucount {
+namespace cuda {
 
 
 DeviceMemoryBuffer::~DeviceMemoryBuffer() {
@@ -300,3 +303,6 @@ size_t exclusive_scan_scratch_size(size_t n)
     // The totals of the blocks and their scan, then the scan of the totals
     return 2 * nblocks * sizeof(size_t) + exclusive_scan_scratch_size(nblocks);
 }
+
+}  // namespace cuda
+}  // namespace cucount

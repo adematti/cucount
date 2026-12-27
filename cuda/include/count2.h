@@ -1,15 +1,30 @@
 #ifndef _CUCOUNT_COUNT2_
 #define _CUCOUNT_COUNT2_
 
-#include "common.h"
+#include "device.h"
 #include "cmath.h"
 #include "mesh_math.h"
 #include "layout.h"
 #include "args.h"
 
 
-void count2(FLOAT* counts, const Mesh *list_mesh, const Count2Attrs &attrs,
-    DeviceMemoryBuffer *buffer, cudaStream_t stream);
+namespace cucount {
+namespace cuda {
+
+// What count2 needs: the shared request bundle, plus what this backend runs
+// it with, as the CPU Count2Args: the meshes of the two catalogues, already on
+// the device, the buffer its device memory comes from and its stream.
+struct Count2Args {
+    Mesh mesh1;
+    Mesh mesh2;
+    Count2Attrs attrs;
+    DeviceMemoryBuffer* buffer = nullptr;
+    cudaStream_t stream = nullptr;
+    // The device histogram of the layout get_count2_layout describes, which count2 zeroes first.
+    FLOAT* out = nullptr;
+};
+
+void count2(const Count2Args& args);
 
 // The device memory (bytes) count2 takes from a buffer of at most nblocks blocks, beyond the meshes.
 size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_value1, const IndexValue &index_value2,
@@ -66,5 +81,7 @@ __device__ inline void for_each_candidate(
     });
 }
 
+}  // namespace cuda
+}  // namespace cucount
 
 #endif

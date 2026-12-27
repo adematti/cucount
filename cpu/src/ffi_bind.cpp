@@ -19,7 +19,6 @@
 
 #include "cucount.h"
 
-#define CUCOUNT_NO_CUDA
 #include "ffi_handler.h"
 
 namespace py = pybind11;
@@ -28,7 +27,7 @@ using namespace cucount_ffi;
 
 namespace {
 
-ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positions2, F64Buffer values2,
+ffi::Error count2_handler(F64Buffer positions1, F64Buffer values1, F64Buffer positions2, F64Buffer values2,
                       ffi::ResultBuffer<ffi::F64> counts, ffi::ResultBuffer<ffi::F64> buffer,
                       ffi::Span<const uint8_t> request_bytes) {
     (void)buffer;  // device scratch on the CUDA side; unused here
@@ -49,7 +48,7 @@ ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positio
     });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(count2ffi, count2Impl, bind_count<2>(ffi::Ffi::Bind()));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(count2ffi, count2_handler, bind_count<2>(ffi::Ffi::Bind()));
 
 // count3 and count3close: the same request, the same particles; count3 has no
 // (2, 3) leg and ignores close_pair.

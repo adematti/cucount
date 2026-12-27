@@ -1,7 +1,10 @@
-#include "common.h"
-
 #ifndef _CUCOUNT_MESH_
 #define _CUCOUNT_MESH_
+
+#include "device.h"
+
+namespace cucount {
+namespace cuda {
 
 Mesh set_mesh(const Particles &particles, const MeshAttrs &mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream);
 
@@ -13,5 +16,8 @@ void exclusive_scan_size_t_device(const size_t *input, size_t *output, size_t n,
 
 // The device memory (bytes) exclusive_scan_size_t_device takes from a buffer for n entries, and gives back when it returns.
 size_t exclusive_scan_scratch_size(size_t n);
+
+}  // namespace cuda
+}  // namespace cucount
 
 #endif

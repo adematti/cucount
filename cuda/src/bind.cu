@@ -17,7 +17,9 @@
 #include "bind.h"
 
 namespace py = pybind11;
+using namespace cucount::cuda;
 
+namespace {
 
 // A CUDA stream of the current device, destroyed with this object.
 struct CudaStream {
@@ -131,7 +133,14 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
         const MeshAttrs list_mattrs[2] = {attrs.mattrs, attrs.mattrs};
         count_on_gpus(particles, list_mattrs, 2, nthreads, output,
                       [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
-                          count2(device_counts, meshes, attrs, membuffer, stream);
+                          Count2Args args;
+                          args.mesh1 = meshes[0];
+                          args.mesh2 = meshes[1];
+                          args.attrs = attrs;
+                          args.buffer = membuffer;
+                          args.stream = stream;
+                          args.out = device_counts;
+                          count2(args);
                       });
     });
 }
@@ -139,21 +148,26 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
 
 // The triplet counts of def_triplet_counts.
 struct CudaBackend {
-    static void count3(const Count3Call& call, const CountOutput& output) {
+    // Runs count on the GPUs of the call, each with the args of its meshes, buffer, stream and histogram.
+    template <typename Count>
+    static void run_on_gpus(const Count3Call& call, const CountOutput& output, Count count) {
         const MeshAttrs mattrs[3] = {call.attrs.mattrs1, call.attrs.mattrs2, call.attrs.mattrs3};
         count_on_gpus(call.particles, mattrs, 3, call.nthreads, output,
                       [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
-                          ::count3(device_counts, meshes[0], meshes[1], meshes[2], call.attrs, membuffer, stream);
+                          Count3Args args;
+                          args.mesh1 = meshes[0];
+                          args.mesh2 = meshes[1];
+                          args.mesh3 = meshes[2];
+                          args.attrs = call.attrs;
+                          args.close_pair = call.close_pair;
+                          args.buffer = membuffer;
+                          args.stream = stream;
+                          args.out = device_counts;
+                          count(args);
                       });
     }
-    static void count3close(const Count3Call& call, const CountOutput& output) {
-        const MeshAttrs mattrs[3] = {call.attrs.mattrs1, call.attrs.mattrs2, call.attrs.mattrs3};
-        const CLOSE_PAIR close_pair = close_pair_enum(call.close_pair);
-        count_on_gpus(call.particles, mattrs, 3, call.nthreads, output,
-                      [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
-                          ::count3close(device_counts, meshes[0], meshes[1], meshes[2], call.attrs, close_pair, membuffer, stream);
-                      });
-    }
+    static void count3(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3); }
+    static void count3close(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3close); }
 };
 
 
@@ -168,6 +182,8 @@ int device_count_py() {
     }
     return count;
 }
+
+}  // namespace
 
 
 PYBIND11_MODULE(cuda, m) {

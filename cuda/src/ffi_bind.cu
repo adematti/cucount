@@ -16,7 +16,10 @@
 #include "ffi_handler.h"
 
 namespace py = pybind11;
+using namespace cucount::cuda;
 using namespace cucount_ffi;
+
+namespace {
 
 #define MAX_NBLOCKS 256
 #define MAX_NTHREADS_PER_BLOCK 512
@@ -66,7 +69,7 @@ ffi::Error cuda_status()
     return ffi::Error::Success();
 }
 
-ffi::Error count2Impl(
+ffi::Error count2_handler(
     cudaStream_t stream,
     F64Buffer positions1, F64Buffer values1,
     F64Buffer positions2, F64Buffer values2,
@@ -82,12 +85,19 @@ ffi::Error count2Impl(
         DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK * 16);
         Mesh meshes[MAX_NMESH];
         set_meshes(particles, mattrs, 2, meshes, &membuffer, stream);
-        count2(counts->typed_data(), meshes, request.attrs, &membuffer, stream);
+        Count2Args args;
+        args.mesh1 = meshes[0];
+        args.mesh2 = meshes[1];
+        args.attrs = request.attrs;
+        args.buffer = &membuffer;
+        args.stream = stream;
+        args.out = counts->typed_data();
+        count2(args);
         return cuda_status();
     });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(count2ffi, count2Impl, bind_count<2>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
+XLA_FFI_DEFINE_HANDLER_SYMBOL(count2ffi, count2_handler, bind_count<2>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
 
 // count3 and count3close: the same request, the same particles, one mesh per
 // catalogue; count3 has no (2, 3) leg and ignores close_pair.
@@ -110,17 +120,25 @@ ffi::Error count3_handler(
         DeviceMemoryBuffer membuffer = scratch_buffer(buffer, close ? MAX_NTHREADS_PER_BLOCK * 16 : MAX_NTHREADS_PER_BLOCK);
         Mesh meshes[MAX_NMESH];
         set_meshes(particles, mattrs, 3, meshes, &membuffer, stream);
-        if (close)
-            count3close(counts->typed_data(), meshes[0], meshes[1], meshes[2], attrs,
-                        close_pair_enum(request.close_pair), &membuffer, stream);
-        else
-            count3(counts->typed_data(), meshes[0], meshes[1], meshes[2], attrs, &membuffer, stream);
+        Count3Args args;
+        args.mesh1 = meshes[0];
+        args.mesh2 = meshes[1];
+        args.mesh3 = meshes[2];
+        args.attrs = attrs;
+        args.close_pair = request.close_pair;
+        args.buffer = &membuffer;
+        args.stream = stream;
+        args.out = counts->typed_data();
+        if (close) count3close(args);
+        else count3(args);
         return cuda_status();
     });
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<true>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<false>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
+}  // namespace
+
 
 PYBIND11_MODULE(ffi_cuda, m) {
     register_attrs(m);

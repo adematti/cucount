@@ -1,10 +1,12 @@
-#include "common.h"
 #include "count2.h"
 #include "cmath.h"
 #include "count3close.h"
 #include "count3_batch.h"
 
 #include <vector>
+
+namespace cucount {
+namespace cuda {
 
 
 using cucount::pairmath::lookup_angular_weight;
@@ -539,32 +541,25 @@ static void launch_count3close_kernel(
 
 #define LAUNCH_COUNT3_CLOSE_KERNEL(CLOSE, POLES)                                  \
     launch_count3close_kernel<CLOSE, POLES>(                                     \
-        counts, csize, npbar_close,                                              \
-        mesh1, mesh2, mesh3,                                                     \
-        attrs.mattrs1, attrs.mattrs2, attrs.mattrs3,                                               \
-        attrs.sattrs12, attrs.sattrs13, attrs.sattrs23,                                            \
-        attrs.veto12, attrs.veto13, attrs.veto23,                                                  \
+        args.out, csize, npbar_close,                                            \
+        args.mesh1, args.mesh2, args.mesh3,                                      \
+        args.attrs.mattrs1, args.attrs.mattrs2, args.attrs.mattrs3,              \
+        args.attrs.sattrs12, args.attrs.sattrs13, args.attrs.sattrs23,           \
+        args.attrs.veto12, args.attrs.veto13, args.attrs.veto23,                 \
         device_battrs12, device_battrs13, device_battrs23,                       \
         cos_edges[0], cos_edges[1], cos_edges[2],                                \
-        device_wattrs, buffer, stream)
+        device_wattrs, args.buffer, args.stream)
 
 
 // ============================================================================
 // Higher-level wrapper
 // ============================================================================
 
-void count3close(
-    FLOAT *counts,
-    Mesh mesh1,
-    Mesh mesh2,
-    Mesh mesh3,
-    const Count3Attrs &attrs,
-    CLOSE_PAIR close_pair,
-    DeviceMemoryBuffer *buffer,
-    cudaStream_t stream)
+void count3close(const Count3Args& args)
 {
+    const CLOSE_PAIR close_pair = close_pair_enum(args.close_pair);
     Count3PoleLayout layout = make_count3_pole_layout(
-        attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
+        args.attrs.battrs12, args.attrs.battrs13, args.attrs.battrs23, args.attrs.ells);
     size_t csize = layout.csize;
 
     int ell_offsets1[MMAX_SIZE], ell_offsets2[MMAX_SIZE];
@@ -584,7 +579,7 @@ void count3close(
     }
     const int mmax = MIN(layout.ellmax1, layout.ellmax2);
     const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
-    const bool with_poles = (attrs.battrs23.ndim == 0) && (layout.nprojs > 0);
+    const bool with_poles = (args.attrs.battrs23.ndim == 0) && (layout.nprojs > 0);
     // The listed partner carries the leg (1, 2) for close pair (1, 2), (1, 3)
     // for (1, 3), and (2, 3), without multipoles, for (2, 3).
     size_t npbar_close = 0;
@@ -595,26 +590,26 @@ void count3close(
 
     BinAttrs device_battrs12, device_battrs13, device_battrs23;
 
-    copy_bin_attrs_to_device(&device_battrs12, &attrs.battrs12, buffer);
-    copy_bin_attrs_to_device(&device_battrs13, &attrs.battrs13, buffer);
-    copy_bin_attrs_to_device(&device_battrs23, &attrs.battrs23, buffer);
+    copy_bin_attrs_to_device(&device_battrs12, &args.attrs.battrs12, args.buffer);
+    copy_bin_attrs_to_device(&device_battrs13, &args.attrs.battrs13, args.buffer);
+    copy_bin_attrs_to_device(&device_battrs23, &args.attrs.battrs23, args.buffer);
 
     WeightAttrs device_wattrs;
-    copy_weight_attrs_to_device(&device_wattrs, &attrs.wattrs, buffer);
+    copy_weight_attrs_to_device(&device_wattrs, &args.attrs.wattrs, args.buffer);
 
     // The cosines of the edges of each binned theta leg, for make_leg.
     FLOAT *cos_edges[3] = {nullptr, nullptr, nullptr};
-    const BinAttrs *leg_battrs[3] = {&attrs.battrs12, &attrs.battrs13, &attrs.battrs23};
+    const BinAttrs *leg_battrs[3] = {&args.attrs.battrs12, &args.attrs.battrs13, &args.attrs.battrs23};
     for (int ileg = 0; ileg < 3; ileg++) {
         const BinAttrs &battrs = *leg_battrs[ileg];
         if (battrs.ndim == 0 || battrs.var[0] != VAR_THETA) continue;
         std::vector<FLOAT> cos_edges_host(battrs.shape[0] + 1);
         for (size_t iedge = 0; iedge < cos_edges_host.size(); iedge++) cos_edges_host[iedge] = cos(battrs.array[0][iedge] * DTORAD);
-        cos_edges[ileg] = (FLOAT *)my_device_malloc(cos_edges_host.size() * sizeof(FLOAT), buffer);
+        cos_edges[ileg] = (FLOAT *)my_device_malloc(cos_edges_host.size() * sizeof(FLOAT), args.buffer);
         CUDA_CHECK(cudaMemcpy(cos_edges[ileg], cos_edges_host.data(), cos_edges_host.size() * sizeof(FLOAT), cudaMemcpyHostToDevice));
     }
 
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
+    CUDA_CHECK(cudaMemsetAsync(args.out, 0, csize * sizeof(FLOAT), args.stream));
     CUDA_CHECK(cudaMemcpyToSymbol(device_layout, &layout, sizeof(Count3PoleLayout)));
     CUDA_CHECK(cudaMemcpyToSymbol(device_ell_offsets1, ell_offsets1, sizeof(ell_offsets1)));
     CUDA_CHECK(cudaMemcpyToSymbol(device_ell_offsets2, ell_offsets2, sizeof(ell_offsets2)));
@@ -622,7 +617,7 @@ void count3close(
     CUDA_CHECK(cudaMemcpyToSymbol(device_ell_norms, ell_norms, sizeof(ell_norms)));
     CUDA_CHECK(cudaMemcpyToSymbol(device_mmax, &mmax, sizeof(int)));
     CUDA_CHECK(cudaMemcpyToSymbol(device_pbar, &pbar_recursion, sizeof(Count3PbarRecursion)));
-    const int nearer = attrs.nearer ? 1 : 0;
+    const int nearer = args.attrs.nearer ? 1 : 0;
     CUDA_CHECK(cudaMemcpyToSymbol(device_nearer, &nearer, sizeof(int)));
 
     // One instantiation per close pair, with and without multipoles; the
@@ -640,13 +635,13 @@ void count3close(
         else LAUNCH_COUNT3_CLOSE_KERNEL(CLOSE_PAIR_23, false);
     }
 
-    free_device_bin_attrs(&device_battrs12, buffer);
-    free_device_bin_attrs(&device_battrs13, buffer);
-    free_device_bin_attrs(&device_battrs23, buffer);
+    free_device_bin_attrs(&device_battrs12, args.buffer);
+    free_device_bin_attrs(&device_battrs13, args.buffer);
+    free_device_bin_attrs(&device_battrs23, args.buffer);
 
-    free_device_weight_attrs(&device_wattrs, buffer);
+    free_device_weight_attrs(&device_wattrs, args.buffer);
     for (int ileg = 2; ileg >= 0; ileg--) {
-        if (cos_edges[ileg]) my_device_free(cos_edges[ileg], buffer);
+        if (cos_edges[ileg]) my_device_free(cos_edges[ileg], args.buffer);
     }
 }
 
@@ -662,3 +657,6 @@ size_t count3close_scratch_size(const Count3Attrs &attrs, size_t nblocks)
     }
     return nbytes;
 }
+
+}  // namespace cuda
+}  // namespace cucount

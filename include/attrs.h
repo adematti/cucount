@@ -4,8 +4,7 @@
 // The Python-facing attribute classes (BinAttrs, SelectionAttrs, WeightAttrs,
 // MeshAttrs, SplitAttrs, Particles) and their helpers, in host C++ over the
 // types of common.h. Every extension compiles them (cucountlib.attrs, .cpu,
-// .cuda, .ffi_cpu and .ffi_cuda), the CPU ones with CUCOUNT_NO_CUDA defined,
-// and registers them module_local; instances still cast across modules
+// .cuda, .ffi_cpu and .ffi_cuda) and registers them module_local; instances still cast across modules
 // through pybind's foreign module_local loading.
 
 #include <algorithm>

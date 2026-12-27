@@ -25,11 +25,7 @@
 #include <vector>
 
 // BIN_TYPE, LOS_TYPE and the rest of the shared vocabulary. Both backends
-// classify a request with the same enumerators. The CUDA include is skipped,
-// since nothing here needs it.
-#ifndef CUCOUNT_NO_CUDA
-#define CUCOUNT_NO_CUDA
-#endif
+// classify a request with the same enumerators.
 #include "common.h"
 // The per-pair math, the shared request bundle and the pair weighting, identical
 // on both backends.

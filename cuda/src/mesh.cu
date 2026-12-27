@@ -1,6 +1,9 @@
 #include "mesh.h"
 #include "mesh_math.h"
 
+namespace cucount {
+namespace cuda {
+
 
 // Counts the particles of nonzero individual weight in each cell, and records
 // the cell of each in particle_cell.
@@ -93,3 +96,6 @@ size_t mesh_scratch_size(const MeshAttrs &mattrs, const IndexValue &index_value,
     return nparticles * sizeof(size_t) + 2 * (ncells + 1) * sizeof(size_t) + exclusive_scan_scratch_size(ncells + 1)
            + (2 * NDIM + index_value.size) * nparticles * sizeof(FLOAT);
 }
+
+}  // namespace cuda
+}  // namespace cucount

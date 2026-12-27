@@ -20,11 +20,6 @@
 #define CUCOUNT_HOST_DEVICE
 #define CUCOUNT_EXEC_CHECK_DISABLE
 #include <cmath>
-// The shared descriptors (LOS_TYPE, IndexValue, BitwiseWeight) come from
-// common.h, whose CUDA include must be skipped in a CUDA-free consumer.
-#ifndef CUCOUNT_NO_CUDA
-#define CUCOUNT_NO_CUDA
-#endif
 #endif
 #include <string.h>
 #include "common.h"

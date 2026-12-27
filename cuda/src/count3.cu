@@ -1,4 +1,3 @@
-#include "common.h"
 #include "count2.h"
 #include "cmath.h"
 #include "count3.h"
@@ -8,6 +7,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <vector>
+
+namespace cucount {
+namespace cuda {
 
 /*
  * count3.cu
@@ -489,58 +491,51 @@ size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1)
 }
 
 
-void count3(
-    FLOAT *counts,
-    Mesh mesh1,
-    Mesh mesh2,
-    Mesh mesh3,
-    const Count3Attrs &attrs,
-    DeviceMemoryBuffer *buffer,
-    cudaStream_t stream)
+void count3(const Count3Args& args)
 {
     const BinAttrs battrs23 = {};
 
-    const Count3PoleLayout layout = make_count3_pole_layout(attrs.battrs12, attrs.battrs13, battrs23, attrs.ells);
-    const Count3Batch batch = make_count3_batch(layout, attrs.battrs12, attrs.battrs13, count3_same_legs(attrs));
+    const Count3PoleLayout layout = make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, battrs23, args.attrs.ells);
+    const Count3Batch batch = make_count3_batch(layout, args.attrs.battrs12, args.attrs.battrs13, count3_same_legs(args.attrs));
     const Count3Plan plan = make_count3_plan(batch, layout);
     const size_t csize = layout.csize;
-    const size_t nparticles1 = mesh1.total_nparticles;
+    const size_t nparticles1 = args.mesh1.total_nparticles;
 
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
+    CUDA_CHECK(cudaMemsetAsync(args.out, 0, csize * sizeof(FLOAT), args.stream));
     if (batch.norders == 0 || nparticles1 == 0) return;
     if (nparticles1 > 0xffffffffu) throw std::invalid_argument("count3: more than 2^32 - 1 particles 1 on a device");
 
     Count3Legs legs;
-    legs.mesh1 = mesh1;
-    legs.leg12 = {mesh2, attrs.mattrs2, attrs.sattrs12, attrs.veto12, attrs.battrs12};
-    legs.leg13 = {mesh3, attrs.mattrs3, attrs.sattrs13, attrs.veto13, attrs.battrs13};
-    copy_bin_attrs_to_device(&legs.leg12.battrs, &attrs.battrs12, buffer);
-    copy_bin_attrs_to_device(&legs.leg13.battrs, &attrs.battrs13, buffer);
+    legs.mesh1 = args.mesh1;
+    legs.leg12 = {args.mesh2, args.attrs.mattrs2, args.attrs.sattrs12, args.attrs.veto12, args.attrs.battrs12};
+    legs.leg13 = {args.mesh3, args.attrs.mattrs3, args.attrs.sattrs13, args.attrs.veto13, args.attrs.battrs13};
+    copy_bin_attrs_to_device(&legs.leg12.battrs, &args.attrs.battrs12, args.buffer);
+    copy_bin_attrs_to_device(&legs.leg13.battrs, &args.attrs.battrs13, args.buffer);
 
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_layout, &layout, sizeof(Count3PoleLayout), 0, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_batch, &batch, sizeof(Count3Batch), 0, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_layout, &layout, sizeof(Count3PoleLayout), 0, cudaMemcpyHostToDevice, args.stream));
+    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_batch, &batch, sizeof(Count3Batch), 0, cudaMemcpyHostToDevice, args.stream));
     const Count3PbarRecursion pbar_recursion = make_count3_pbar_recursion();
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_pbar, &pbar_recursion, sizeof(Count3PbarRecursion), 0, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyToSymbolAsync(device_pbar, &pbar_recursion, sizeof(Count3PbarRecursion), 0, cudaMemcpyHostToDevice, args.stream));
 
     // The primaries of nonzero weight, in mesh order: counted per chunk, the
     // offsets of the chunks summed on the host, then listed.
     const size_t nchunks = (nparticles1 + COUNT3_SELECT_THREADS - 1) / COUNT3_SELECT_THREADS;
-    unsigned int *chunk_counts = (unsigned int *)my_device_malloc(round_up_even(nchunks) * sizeof(unsigned int), buffer);
-    unsigned int *primaries = (unsigned int *)my_device_malloc(round_up_even(nparticles1) * sizeof(unsigned int), buffer);
+    unsigned int *chunk_counts = (unsigned int *)my_device_malloc(round_up_even(nchunks) * sizeof(unsigned int), args.buffer);
+    unsigned int *primaries = (unsigned int *)my_device_malloc(round_up_even(nparticles1) * sizeof(unsigned int), args.buffer);
 
-    count3_count_primaries_kernel<<<(unsigned int)nchunks, COUNT3_SELECT_THREADS, 0, stream>>>(mesh1, chunk_counts);
+    count3_count_primaries_kernel<<<(unsigned int)nchunks, COUNT3_SELECT_THREADS, 0, args.stream>>>(args.mesh1, chunk_counts);
     CUDA_CHECK(cudaGetLastError());
     std::vector<unsigned int> chunk_offsets(nchunks);
-    CUDA_CHECK(cudaMemcpyAsync(chunk_offsets.data(), chunk_counts, nchunks * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpyAsync(chunk_offsets.data(), chunk_counts, nchunks * sizeof(unsigned int), cudaMemcpyDeviceToHost, args.stream));
+    CUDA_CHECK(cudaStreamSynchronize(args.stream));
     size_t nprimaries = 0;
     for (size_t ichunk = 0; ichunk < nchunks; ichunk++) {
         const unsigned int count = chunk_offsets[ichunk];
         chunk_offsets[ichunk] = (unsigned int)nprimaries;
         nprimaries += count;
     }
-    CUDA_CHECK(cudaMemcpyAsync(chunk_counts, chunk_offsets.data(), nchunks * sizeof(unsigned int), cudaMemcpyHostToDevice, stream));
-    count3_list_primaries_kernel<<<(unsigned int)nchunks, COUNT3_SELECT_THREADS, 0, stream>>>(mesh1, chunk_counts, primaries);
+    CUDA_CHECK(cudaMemcpyAsync(chunk_counts, chunk_offsets.data(), nchunks * sizeof(unsigned int), cudaMemcpyHostToDevice, args.stream));
+    count3_list_primaries_kernel<<<(unsigned int)nchunks, COUNT3_SELECT_THREADS, 0, args.stream>>>(args.mesh1, chunk_counts, primaries);
     CUDA_CHECK(cudaGetLastError());
 
     if (nprimaries > 0) {
@@ -551,22 +546,22 @@ void count3(
         const int nproblems = (int)problems_host.size();
         const size_t nparts_max = count3_gemm_nparts(ntiles, nrows);
 
-        Count3GemmProblem *problems = (Count3GemmProblem *)my_device_malloc(problems_host.size() * sizeof(Count3GemmProblem), buffer);
-        CUDA_CHECK(cudaMemcpyAsync(problems, problems_host.data(), problems_host.size() * sizeof(Count3GemmProblem), cudaMemcpyHostToDevice, stream));
-        FLOAT *hist2 = (FLOAT *)my_device_malloc(nrows * ncols2 * sizeof(FLOAT), buffer);
-        FLOAT *hist3 = (FLOAT *)my_device_malloc(nrows * ncols3 * sizeof(FLOAT), buffer);
-        FLOAT *products = (FLOAT *)my_device_malloc(plan.size * sizeof(FLOAT), buffer);
-        FLOAT *parts = (nparts_max > 1) ? (FLOAT *)my_device_malloc(nparts_max * plan.size * sizeof(FLOAT), buffer) : NULL;
-        CUDA_CHECK(cudaMemsetAsync(products, 0, plan.size * sizeof(FLOAT), stream));
+        Count3GemmProblem *problems = (Count3GemmProblem *)my_device_malloc(problems_host.size() * sizeof(Count3GemmProblem), args.buffer);
+        CUDA_CHECK(cudaMemcpyAsync(problems, problems_host.data(), problems_host.size() * sizeof(Count3GemmProblem), cudaMemcpyHostToDevice, args.stream));
+        FLOAT *hist2 = (FLOAT *)my_device_malloc(nrows * ncols2 * sizeof(FLOAT), args.buffer);
+        FLOAT *hist3 = (FLOAT *)my_device_malloc(nrows * ncols3 * sizeof(FLOAT), args.buffer);
+        FLOAT *products = (FLOAT *)my_device_malloc(plan.size * sizeof(FLOAT), args.buffer);
+        FLOAT *parts = (nparts_max > 1) ? (FLOAT *)my_device_malloc(nparts_max * plan.size * sizeof(FLOAT), args.buffer) : NULL;
+        CUDA_CHECK(cudaMemsetAsync(products, 0, plan.size * sizeof(FLOAT), args.stream));
         // The tiles below the diagonal of the symmetric products are never written: zero, they add nothing.
-        if (parts) CUDA_CHECK(cudaMemsetAsync(parts, 0, nparts_max * plan.size * sizeof(FLOAT), stream));
+        if (parts) CUDA_CHECK(cudaMemsetAsync(parts, 0, nparts_max * plan.size * sizeof(FLOAT), args.stream));
 
         for (size_t start = 0; start < nprimaries; start += nrows) {
             const size_t nbatch = MIN(nrows, nprimaries - start);
 
-            if (!batch.same_legs) CUDA_CHECK(cudaMemsetAsync(hist2, 0, nbatch * ncols2 * sizeof(FLOAT), stream));
-            CUDA_CHECK(cudaMemsetAsync(hist3, 0, nbatch * ncols3 * sizeof(FLOAT), stream));
-            count3_histogram_kernel<<<(unsigned int)nbatch, COUNT3_HISTOGRAM_THREADS, 0, stream>>>(primaries, start, hist2, hist3, legs);
+            if (!batch.same_legs) CUDA_CHECK(cudaMemsetAsync(hist2, 0, nbatch * ncols2 * sizeof(FLOAT), args.stream));
+            CUDA_CHECK(cudaMemsetAsync(hist3, 0, nbatch * ncols3 * sizeof(FLOAT), args.stream));
+            count3_histogram_kernel<<<(unsigned int)nbatch, COUNT3_HISTOGRAM_THREADS, 0, args.stream>>>(primaries, start, hist2, hist3, legs);
             CUDA_CHECK(cudaGetLastError());
 
             size_t nparts = count3_gemm_nparts(ntiles, nbatch);
@@ -575,36 +570,39 @@ void count3(
             nparts = (nbatch + depth_part - 1) / depth_part;
             const dim3 grid((unsigned int)ntiles, (unsigned int)nparts);
             if (nparts == 1) {
-                count3_gemm_kernel<<<grid, COUNT3_GEMM_THREADS, 0, stream>>>(
+                count3_gemm_kernel<<<grid, COUNT3_GEMM_THREADS, 0, args.stream>>>(
                     problems, nproblems, hist2, ncols2, hist3, ncols3, nbatch, depth_part, products, 0, true);
             }
             else {
-                count3_gemm_kernel<<<grid, COUNT3_GEMM_THREADS, 0, stream>>>(
+                count3_gemm_kernel<<<grid, COUNT3_GEMM_THREADS, 0, args.stream>>>(
                     problems, nproblems, hist2, ncols2, hist3, ncols3, nbatch, depth_part, parts, plan.size, false);
                 const unsigned int nblocks_add = (unsigned int)MIN((plan.size + 255) / 256, (size_t)4096);
-                count3_add_parts_kernel<<<nblocks_add, 256, 0, stream>>>(products, parts, plan.size, nparts);
+                count3_add_parts_kernel<<<nblocks_add, 256, 0, args.stream>>>(products, parts, plan.size, nparts);
             }
             CUDA_CHECK(cudaGetLastError());
         }
 
         // The contraction over m, on the host.
         std::vector<FLOAT> products_host(plan.size), counts_host(csize, (FLOAT)0.);
-        CUDA_CHECK(cudaMemcpyAsync(products_host.data(), products, plan.size * sizeof(FLOAT), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpyAsync(products_host.data(), products, plan.size * sizeof(FLOAT), cudaMemcpyDeviceToHost, args.stream));
+        CUDA_CHECK(cudaStreamSynchronize(args.stream));
         count3_contract(batch, layout, plan, products_host.data(), counts_host.data());
-        CUDA_CHECK(cudaMemcpyAsync(counts, counts_host.data(), csize * sizeof(FLOAT), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpyAsync(args.out, counts_host.data(), csize * sizeof(FLOAT), cudaMemcpyHostToDevice, args.stream));
+        CUDA_CHECK(cudaStreamSynchronize(args.stream));
 
-        if (parts) my_device_free(parts, buffer);
-        my_device_free(products, buffer);
-        my_device_free(hist3, buffer);
-        my_device_free(hist2, buffer);
-        my_device_free(problems, buffer);
+        if (parts) my_device_free(parts, args.buffer);
+        my_device_free(products, args.buffer);
+        my_device_free(hist3, args.buffer);
+        my_device_free(hist2, args.buffer);
+        my_device_free(problems, args.buffer);
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamSynchronize(args.stream));
 
-    my_device_free(primaries, buffer);
-    my_device_free(chunk_counts, buffer);
-    free_device_bin_attrs(&legs.leg12.battrs, buffer);
-    free_device_bin_attrs(&legs.leg13.battrs, buffer);
+    my_device_free(primaries, args.buffer);
+    my_device_free(chunk_counts, args.buffer);
+    free_device_bin_attrs(&legs.leg12.battrs, args.buffer);
+    free_device_bin_attrs(&legs.leg13.battrs, args.buffer);
 }
+
+}  // namespace cuda
+}  // namespace cucount

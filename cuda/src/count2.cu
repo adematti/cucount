@@ -1,7 +1,9 @@
-#include "common.h"
 #include "count2.h"
 // The pair weighting and accumulation, shared with the CPU backend.
 #include "weight2.h"
+
+namespace cucount {
+namespace cuda {
 
 using cucount::pairmath::get_bessel;
 
@@ -187,12 +189,7 @@ __global__ void reduce_add_kernel(
 // The largest histograms per block count2 keeps, those that fit in the L2 cache.
 static const size_t BLOCK_HISTOGRAMS_MAX_BYTES = (size_t)8 << 20;
 
-void count2(
-    FLOAT *counts,
-    const Mesh *list_mesh,
-    const Count2Attrs &attrs,
-    DeviceMemoryBuffer *buffer,
-    cudaStream_t stream)
+void count2(const Count2Args& args)
 {
     int nblocks, nthreads_per_block;
 
@@ -200,21 +197,21 @@ void count2(
         count2_kernel,
         nblocks,
         nthreads_per_block,
-        buffer);
+        args.buffer);
 
     Count2PoleLayout layout = make_count2_pole_layout(
-        list_mesh[0].index_value,
-        list_mesh[1].index_value,
-        attrs.battrs,
-        attrs.spattrs);
+        args.mesh1.index_value,
+        args.mesh2.index_value,
+        args.attrs.battrs,
+        args.attrs.spattrs);
 
     const size_t csize = layout.csize;
 
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
+    CUDA_CHECK(cudaMemsetAsync(args.out, 0, csize * sizeof(FLOAT), args.stream));
 
     CUDA_CHECK(cudaMemcpyToSymbol(
         device_spattrs,
-        &attrs.spattrs,
+        &args.attrs.spattrs,
         sizeof(SplitAttrs)));
 
     CUDA_CHECK(cudaMemcpyToSymbol(
@@ -223,16 +220,16 @@ void count2(
         sizeof(Count2PoleLayout)));
 
     BinAttrs device_battrs;
-    copy_bin_attrs_to_device(&device_battrs, &attrs.battrs, buffer);
+    copy_bin_attrs_to_device(&device_battrs, &args.attrs.battrs, args.buffer);
 
     WeightAttrs device_wattrs;
-    copy_weight_attrs_to_device(&device_wattrs, &attrs.wattrs, buffer);
+    copy_weight_attrs_to_device(&device_wattrs, &args.attrs.wattrs, args.buffer);
 
     // A histogram per block, reduced afterwards, while they all fit in the L2
     // cache, where the atomics are resolved; beyond, the blocks add to the
-    // counts directly, rather than to histograms in memory.
+    // args.out directly, rather than to histograms in memory.
     const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= BLOCK_HISTOGRAMS_MAX_BYTES;
-    FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), buffer) : NULL;
+    FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), args.buffer) : NULL;
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -240,34 +237,34 @@ void count2(
         nblocks,
         nthreads_per_block,
         0,
-        stream>>>(
-            counts,
+        args.stream>>>(
+            args.out,
             block_counts,
             block_histograms,
             csize,
-            list_mesh[0],
-            list_mesh[1],
-            attrs.mattrs,
-            attrs.sattrs,
+            args.mesh1,
+            args.mesh2,
+            args.attrs.mattrs,
+            args.attrs.sattrs,
             device_battrs,
             device_wattrs);
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
     if (block_histograms) {
-        reduce_add_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(
+        reduce_add_kernel<<<nblocks, nthreads_per_block, 0, args.stream>>>(
             block_counts,
             nblocks,
-            counts,
+            args.out,
             csize);
 
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
-    if (block_histograms) my_device_free(block_counts, buffer);
+    if (block_histograms) my_device_free(block_counts, args.buffer);
 
-    free_device_bin_attrs(&device_battrs, buffer);
-    free_device_weight_attrs(&device_wattrs, buffer);
+    free_device_bin_attrs(&device_battrs, args.buffer);
+    free_device_weight_attrs(&device_wattrs, args.buffer);
 }
 
 
@@ -279,3 +276,6 @@ size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_val
     return bin_attrs_scratch_size(attrs.battrs) + weight_attrs_scratch_size(attrs.wattrs)
            + MIN(nblocks * csize * sizeof(FLOAT), BLOCK_HISTOGRAMS_MAX_BYTES);
 }
+
+}  // namespace cuda
+}  // namespace cucount

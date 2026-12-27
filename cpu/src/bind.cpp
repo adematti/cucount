@@ -7,7 +7,6 @@
 
 #include "cucount.h"
 
-#define CUCOUNT_NO_CUDA
 #include "bind.h"
 
 namespace py = pybind11;

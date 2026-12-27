@@ -11,14 +11,8 @@
 #include "layout.h"
 #include "validate.h"
 
-// The CUDA kernels' name for a close pair, from its code 12, 13 or 23
-// (close_pair_code in attrs.h).
-inline CLOSE_PAIR close_pair_enum(int code)
-{
-    if (code == 13) return CLOSE_PAIR_13;
-    if (code == 23) return CLOSE_PAIR_23;
-    return CLOSE_PAIR_12;
-}
+namespace cucount {
+namespace cuda {
 
 // One mesh per catalogue, catalogue i with mattrs[i], into meshes, whose other
 // entries up to MAX_NMESH stay empty.
@@ -29,5 +23,8 @@ inline void set_meshes(const Particles* particles, const MeshAttrs* mattrs, cons
     for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
         meshes[icatalogue] = set_mesh(particles[icatalogue], mattrs[icatalogue], membuffer, stream);
 }
+
+}  // namespace cuda
+}  // namespace cucount
 
 #endif
