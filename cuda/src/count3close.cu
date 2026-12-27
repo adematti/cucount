@@ -649,3 +649,16 @@ void count3close(
         if (cos_edges[ileg]) my_device_free(cos_edges[ileg], buffer);
     }
 }
+
+
+size_t count3close_scratch_size(const Count3Attrs &attrs, size_t nblocks)
+{
+    const size_t csize = make_count3_pole_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells).csize;
+    // The weights, the histograms per block, and the edges of each leg, with their cosines for a theta leg
+    size_t nbytes = weight_attrs_scratch_size(attrs.wattrs) + nblocks * csize * sizeof(FLOAT);
+    for (const BinAttrs *battrs : {&attrs.battrs12, &attrs.battrs13, &attrs.battrs23}) {
+        nbytes += bin_attrs_scratch_size(*battrs);
+        if (battrs->ndim > 0 && battrs->var[0] == VAR_THETA) nbytes += (battrs->shape[0] + 1) * sizeof(FLOAT);
+    }
+    return nbytes;
+}

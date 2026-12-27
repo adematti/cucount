@@ -226,7 +226,8 @@ platform as `count2_cpu` / `count3_cpu` / `count3close_cpu`. `cucount.jax`
 takes a `backend=` keyword ('cuda' or 'cpu', or `CUCOUNT_BACKEND`, else jax's
 platform) and picks the target; each target carries its backend suffix
 (`count2_cuda`, `count2_cpu`, ...). The handlers take no stream, and the scratch buffer
-the CUDA handlers carve device allocations out of is accepted and ignored.
+the CUDA handlers carve device allocations out of is accepted and ignored. The CUDA module sizes that buffer
+(`count2_scratch_size`, `count3close_scratch_size`, `count3_scratch_size`); the CPU one gives it one value.
 
 Multi-device works through the existing `shard_map` path: catalogue 1 is split
 across devices and the counts are `psum`ed, so it is the device count that

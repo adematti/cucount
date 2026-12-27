@@ -6,6 +6,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <array>
 #include <string>
 
 #include "count2.h"
@@ -20,13 +21,33 @@ using namespace cucount_ffi;
 #define MAX_NBLOCKS 256
 #define MAX_NTHREADS_PER_BLOCK 512
 
-// The scratch count3 needs (in float64 values) for nparticles1 particles 1,
-// with the settings of a request from count3_request.
-size_t count3_scratch_size_py(py::array_t<uint8_t, py::array::c_style | py::array::forcecast> request, size_t nparticles1)
+using RequestBytes = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
+
+// The scratch buffer (float64 values) the count2 handler takes for catalogues
+// of nparticles particles, with the settings of a request from count2_request:
+// the two meshes, then the count.
+size_t count2_scratch_size_py(RequestBytes request_bytes, const std::array<size_t, 2>& nparticles)
 {
-    const DecodedRequest<Count3Request> decoded(request.data(), request.size());
-    const size_t nbytes = count3_scratch_size(decoded.request.attrs, nparticles1);
-    return (nbytes + sizeof(FLOAT) - 1) / sizeof(FLOAT);
+    const DecodedRequest<Count2Request> decoded(request_bytes.data(), request_bytes.size());
+    const Count2Request& request = decoded.request;
+    size_t nbytes = count2_scratch_size(request.attrs, request.index_value[0], request.index_value[1], MAX_NBLOCKS);
+    for (size_t icatalogue = 0; icatalogue < 2; icatalogue++)
+        nbytes += mesh_scratch_size(request.attrs.mattrs, request.index_value[icatalogue], nparticles[icatalogue]);
+    return (nbytes + sizeof(double) - 1) / sizeof(double);
+}
+
+// The same for the count3close (close) and count3 handlers, with a request
+// from count3_request: the three meshes, then the count.
+template <bool close>
+size_t count3_scratch_size_py(RequestBytes request_bytes, const std::array<size_t, 3>& nparticles)
+{
+    const DecodedRequest<Count3Request> decoded(request_bytes.data(), request_bytes.size());
+    const Count3Attrs& attrs = decoded.request.attrs;
+    const MeshAttrs mattrs[3] = {attrs.mattrs1, attrs.mattrs2, attrs.mattrs3};
+    size_t nbytes = close ? count3close_scratch_size(attrs, MAX_NBLOCKS) : count3_scratch_size(attrs, nparticles[0]);
+    for (size_t icatalogue = 0; icatalogue < 3; icatalogue++)
+        nbytes += mesh_scratch_size(mattrs[icatalogue], decoded.request.index_value[icatalogue], nparticles[icatalogue]);
+    return (nbytes + sizeof(double) - 1) / sizeof(double);
 }
 
 // The device allocations of a handler, carved out of its scratch buffer.
@@ -112,7 +133,13 @@ PYBIND11_MODULE(ffi_cuda, m) {
     m.def("count2", []() { return encapsulate(count2ffi); });
     m.def("count3close", []() { return encapsulate(count3closeffi); });
     m.def("count3", []() { return encapsulate(count3ffi); });
-    m.def("count3_scratch_size", &count3_scratch_size_py,
-          "The count3 scratch size (float64 values) for nparticles1 particles 1, with the settings of a request.",
-          py::arg("request"), py::arg("nparticles1"));
+    m.def("count2_scratch_size", &count2_scratch_size_py,
+          "The scratch buffer (float64 values) of a count2 call on catalogues of nparticles particles, with the settings of a request.",
+          py::arg("request"), py::arg("nparticles"));
+    m.def("count3close_scratch_size", &count3_scratch_size_py<true>,
+          "The scratch buffer (float64 values) of a count3close call on catalogues of nparticles particles, with the settings of a request.",
+          py::arg("request"), py::arg("nparticles"));
+    m.def("count3_scratch_size", &count3_scratch_size_py<false>,
+          "The scratch buffer (float64 values) of a count3 call on catalogues of nparticles particles, with the settings of a request.",
+          py::arg("request"), py::arg("nparticles"));
 }

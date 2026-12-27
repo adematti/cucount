@@ -9,8 +9,9 @@
 // Two differences from the CUDA module, both because there is no device. The
 // handlers take no stream, and the scratch buffer the CUDA handlers carve
 // device allocations out of is accepted and ignored: the CPU paths allocate
-// their own per-thread buffers. Keeping it in the signature means the jax
-// frontend can call either module through one code path.
+// their own per-thread buffers. Keeping it in the signature, its size given by
+// the same *_scratch_size functions, means the jax frontend can call either
+// module through one code path.
 
 #include <algorithm>
 
@@ -87,4 +88,9 @@ PYBIND11_MODULE(ffi_cpu, m) {
     m.def("count2", []() { return encapsulate(count2ffi); });
     m.def("count3close", []() { return encapsulate(count3closeffi); });
     m.def("count3", []() { return encapsulate(count3ffi); });
+    // The scratch buffer goes unused: it takes one value, whatever the call.
+    for (const char* name : {"count2_scratch_size", "count3close_scratch_size", "count3_scratch_size"})
+        m.def(name, [](py::object, py::object) { return 1; },
+              "The scratch buffer (float64 values) of a call: one value, unused on the CPU.",
+              py::arg("request"), py::arg("nparticles"));
 }

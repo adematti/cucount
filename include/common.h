@@ -231,5 +231,10 @@ void copy_weight_attrs_to_device(WeightAttrs *device_attrs, const WeightAttrs *h
 
 void free_device_weight_attrs(WeightAttrs *device_attrs, DeviceMemoryBuffer *buffer);
 
+// The device memory (bytes) copy_bin_attrs_to_device and copy_weight_attrs_to_device take from a buffer.
+size_t bin_attrs_scratch_size(const BinAttrs &battrs);
+
+size_t weight_attrs_scratch_size(const WeightAttrs &wattrs);
+
 
 #endif //_CUCOUNT_COMMON_

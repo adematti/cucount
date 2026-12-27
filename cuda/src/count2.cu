@@ -184,6 +184,9 @@ __global__ void reduce_add_kernel(
 // Host entry point
 // ============================================================================
 
+// The largest histograms per block count2 keeps, those that fit in the L2 cache.
+static const size_t BLOCK_HISTOGRAMS_MAX_BYTES = (size_t)8 << 20;
+
 void count2(
     FLOAT *counts,
     const Mesh *list_mesh,
@@ -228,7 +231,7 @@ void count2(
     // A histogram per block, reduced afterwards, while they all fit in the L2
     // cache, where the atomics are resolved; beyond, the blocks add to the
     // counts directly, rather than to histograms in memory.
-    const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= ((size_t)8 << 20);
+    const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= BLOCK_HISTOGRAMS_MAX_BYTES;
     FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), buffer) : NULL;
 
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -265,4 +268,14 @@ void count2(
 
     free_device_bin_attrs(&device_battrs, buffer);
     free_device_weight_attrs(&device_wattrs, buffer);
+}
+
+
+size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_value1, const IndexValue &index_value2,
+                           size_t nblocks)
+{
+    const size_t csize = make_count2_pole_layout(index_value1, index_value2, attrs.battrs, attrs.spattrs).csize;
+    // The histograms per block, whatever number of blocks up to nblocks the launch settles on
+    return bin_attrs_scratch_size(attrs.battrs) + weight_attrs_scratch_size(attrs.wattrs)
+           + MIN(nblocks * csize * sizeof(FLOAT), BLOCK_HISTOGRAMS_MAX_BYTES);
 }

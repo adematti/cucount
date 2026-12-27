@@ -83,3 +83,13 @@ Mesh set_mesh(const Particles &particles, const MeshAttrs &mattrs, DeviceMemoryB
     log_message(LOG_LEVEL_DEBUG, "Mesh variables successfully set.\n");
     return mesh;
 }
+
+
+size_t mesh_scratch_size(const MeshAttrs &mattrs, const IndexValue &index_value, size_t nparticles)
+{
+    const size_t ncells = cucount::meshmath::mesh_ncells(mattrs);
+    // The cell of each particle, the counts of the cells and their cumulative sums, the memory of their scan (given back,
+    // but counted as kept), then the positions, the positions on the sphere and the values of the particles
+    return nparticles * sizeof(size_t) + 2 * (ncells + 1) * sizeof(size_t) + exclusive_scan_scratch_size(ncells + 1)
+           + (2 * NDIM + index_value.size) * nparticles * sizeof(FLOAT);
+}

@@ -22,5 +22,8 @@ void count3close(
     DeviceMemoryBuffer *buffer,
     cudaStream_t stream);
 
+// The device memory (bytes) count3close takes from a buffer of at most nblocks blocks, beyond the meshes.
+size_t count3close_scratch_size(const Count3Attrs &attrs, size_t nblocks);
+
 
 #endif

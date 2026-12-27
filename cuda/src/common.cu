@@ -172,6 +172,29 @@ void free_device_weight_attrs(WeightAttrs *device_attrs, DeviceMemoryBuffer *buf
 }
 
 
+size_t bin_attrs_scratch_size(const BinAttrs &battrs)
+{
+    size_t nbytes = 0;
+    for (size_t idim = 0; idim < battrs.ndim; idim++) nbytes += battrs.asize[idim] * sizeof(FLOAT);
+    return nbytes;
+}
+
+
+size_t weight_attrs_scratch_size(const WeightAttrs &wattrs)
+{
+    size_t nbytes = 0;
+    if (wattrs.bitwise.p_nbits > 0 && wattrs.bitwise.p_correction_nbits)
+        nbytes += wattrs.bitwise.p_nbits * wattrs.bitwise.p_nbits * sizeof(FLOAT);
+    if (wattrs.angular.ndim == 0) return nbytes;
+    for (size_t idim = 0; idim < wattrs.angular.ndim; idim++) {
+        const size_t nsep = wattrs.angular.sep_is_edges[idim] ? wattrs.angular.shape[idim] + 1 : wattrs.angular.shape[idim];
+        if (wattrs.angular.sep[idim]) nbytes += nsep * sizeof(FLOAT);
+    }
+    if (wattrs.angular.size > 0 && wattrs.angular.weight) nbytes += wattrs.angular.size * sizeof(FLOAT);
+    return nbytes;
+}
+
+
 #define SCAN_BLOCK_SIZE 512  // threads per block, each block scanning 2 * SCAN_BLOCK_SIZE elements
 
 
@@ -265,4 +288,13 @@ void exclusive_scan_size_t_device(const size_t *input, size_t *output, size_t n,
         my_device_free(block_sums_scanned, buffer);
         if ((buffer) && (buffer->size > 0)) buffer->offset -= 2 * nblocks * sizeof(size_t);
     }
+}
+
+
+size_t exclusive_scan_scratch_size(size_t n)
+{
+    const size_t nblocks = (n + 2 * SCAN_BLOCK_SIZE - 1) / (2 * SCAN_BLOCK_SIZE);
+    if (nblocks <= 1) return 0;
+    // The totals of the blocks and their scan, then the scan of the totals
+    return 2 * nblocks * sizeof(size_t) + exclusive_scan_scratch_size(nblocks);
 }

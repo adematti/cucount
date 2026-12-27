@@ -32,9 +32,6 @@ from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_position
 from cucount import numpy
 
 
-MAX_NBLOCKS = 256
-
-
 BACKENDS = ('cuda', 'cpu')
 """Backend selection, via a backend= keyword or the CUCOUNT_BACKEND variable.
 
@@ -72,12 +69,11 @@ for _name in ('count2', 'count3', 'count3close'):
 del _name, _mode, _module, _platform
 
 
-def _dispatch(backend, name, particles, args, kwargs, meshes, wattrs, nedges):
+def _dispatch(backend, name, args, kwargs, *particles):
     """Run the count ``name`` on ``particles`` with the FFI module of ``backend``, and return its named counts.
 
-    ``args`` and ``kwargs`` go to the request builder of the count (count2_request, else count3_request), with the layouts
-    of the particles and the weights ``wattrs``. The meshes the CUDA handler builds (``meshes``), ``wattrs`` and the number
-    of bin edges it copies to the device (``nedges``) size its scratch buffer.
+    ``args`` and ``kwargs`` go to the request builder of the count (count2_request, else count3_request), with the value
+    layouts of the particles.
     """
     mode = _resolve_backend(backend)
     if mode not in BACKENDS:
@@ -91,33 +87,11 @@ def _dispatch(backend, name, particles, args, kwargs, meshes, wattrs, nedges):
     ffi_module.setup_logging(logging.getLevelName(numpy.logger.getEffectiveLevel()).lower())
     # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
     build_request = ffi_module.count2_request if name == 'count2' else ffi_module.count3_request
-    request, names, shape = build_request(*args, [particle.index_value._to_c() for particle in particles], wattrs=wattrs._to_c(),
-                                          **kwargs, nthreads=get_cpu_nthreads() if mode == 'cpu' else 1)
-    shape = tuple(shape)
+    request, names, shape = build_request(*args, [particle.index_value._to_c() for particle in particles], **kwargs,
+                                          nthreads=get_cpu_nthreads() if mode == 'cpu' else 1)
     size = math.prod(shape)
-    # The scratch buffer is device memory the CUDA handler carves its allocations out of; the CPU handler allocates its
-    # own and ignores it
-    bufsize = 1
-    if mode == 'cuda':
-        bufsize = nedges
-        for mattrs in meshes:
-            ncells = int(np.prod(mattrs.meshsize))
-            # The particle counts of the cells and their cumulative sums, one entry more than the cells, and the totals of
-            # the blocks of 1024 cells the scan of the counts sums, with their own scan
-            bufsize += 2 * (ncells + 1) + 2 * ((ncells + 1 + 1024 - 1) // 1024)
-        # The cell of each particle, its positions twice (as given and sorted by cell) and its values
-        bufsize += sum(particle.positions.shape[0] * (1 + particle.index_value.size) + 2 * particle.positions.size
-                       for particle in particles)
-        if wattrs.angular is not None:
-            bufsize += 2 * wattrs.angular.weight.size + 1
-        if wattrs.bitwise is not None and wattrs.bitwise.p_correction_nbits is not None:
-            bufsize += wattrs.bitwise.p_correction_nbits.size
-        if name == 'count3':
-            # The list of primaries, the histograms of a batch of them and their products
-            bufsize += ffi_module.count3_scratch_size(request, particles[0].positions.shape[0])
-        else:
-            # The histograms of the blocks
-            bufsize += MAX_NBLOCKS * len(names) * size
+    # The scratch buffer is the device memory the CUDA handler carves its allocations out of
+    bufsize = getattr(ffi_module, f'{name}_scratch_size')(request, [particle.positions.shape[0] for particle in particles])
     call = jax.ffi.ffi_call(f'{name}_{mode}', (jax.ShapeDtypeStruct((len(names) * size,), jnp.float64),
                                                jax.ShapeDtypeStruct((bufsize,), jnp.float64)))
     counts = call(*sum(([particle.positions, _stack_values(particle.values, np=jnp)] for particle in particles), start=[]),
@@ -299,15 +273,6 @@ class Particles(numpy.Particles):
 symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)
 
 
-
-
-def _count2_no_shard(*particles: Particles, mattrs: MeshAttrs, battrs: BinAttrs, wattrs: WeightAttrs = None,
-                     sattrs: SelectionAttrs = None, spattrs: SplitAttrs = None, symmetric=False, backend=None):
-    return _dispatch(backend, 'count2', particles, (mattrs._to_c(), battrs),
-                     dict(sattrs=sattrs, spattrs=spattrs, symmetric=symmetric),
-                     meshes=[mattrs, mattrs], wattrs=wattrs, nedges=sum(size + 1 for size in battrs.shape))
-
-
 @default_sharding_mesh
 def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, sattrs: SelectionAttrs = None,
            spattrs: SplitAttrs = None, mattrs: MeshAttrs = None, backend=None, sharding_mesh=None):
@@ -362,50 +327,12 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
         mattrs = MeshAttrs(*particles, sattrs=sattrs, battrs=battrs, backend=backend)
     wattrs.check(*particles)
     spattrs.check(*particles)
-    count2 = _count2 = partial(
-        _count2_no_shard, mattrs=mattrs, battrs=battrs, wattrs=wattrs, sattrs=sattrs,
-        spattrs=spattrs, symmetric=particles[0] is particles[1], backend=backend
-    )
-    if sharding_mesh.axis_names:
-        count2 = shard_map(
-            lambda *particles: jax.lax.psum(_count2(*particles), sharding_mesh.axis_names),
-            mesh=sharding_mesh,
-            in_specs=(P(sharding_mesh.axis_names), P(None)),
-            out_specs=P(None),
-        )
-    return count2(*particles)
-
-
-
-
-def _count3close_no_shard(
-    *particles: Particles,
-    mattrs1: MeshAttrs,
-    mattrs2: MeshAttrs,
-    mattrs3: MeshAttrs,
-    battrs12: BinAttrs,
-    battrs13: BinAttrs,
-    battrs23: BinAttrs = None,
-    wattrs: WeightAttrs = None,
-    sattrs12: SelectionAttrs = None,
-    sattrs13: SelectionAttrs = None,
-    sattrs23: SelectionAttrs = None,
-    veto12: SelectionAttrs = None,
-    veto13: SelectionAttrs = None,
-    veto23: SelectionAttrs = None,
-    close_pair: tuple[int, int] = (1, 2),
-    nearer: bool = False,
-    ells: list = None,
-    backend=None,
-):
-    assert len(particles) == 3
-    # The edges of a theta leg go to the device with their cosines
-    nedges = sum((1 + ('theta' in battrs.varnames)) * sum(size + 1 for size in battrs.shape)
-                 for battrs in (battrs12, battrs13, battrs23) if battrs is not None)
-    return _dispatch(backend, 'count3close', particles, (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
-                     dict(battrs23=battrs23, sattrs12=sattrs12, sattrs13=sattrs13, sattrs23=sattrs23, veto12=veto12, veto13=veto13,
-                          veto23=veto23, close_pair=close_pair, nearer=nearer, ells=[] if ells is None else ells),
-                     meshes=[mattrs1, mattrs2, mattrs3], wattrs=wattrs, nedges=nedges)
+    count = partial(_dispatch, backend, 'count2', (mattrs._to_c(), battrs),
+                    dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs, symmetric=particles[0] is particles[1]))
+    if not sharding_mesh.axis_names:
+        return count(*particles)
+    return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
+                     in_specs=(P(sharding_mesh.axis_names), P(None)), out_specs=P(None))(*particles)
 
 
 @default_sharding_mesh
@@ -462,70 +389,16 @@ def count3close(
     mattrs1, mattrs2, mattrs3 = numpy._close_meshes(particles, (mattrs1, mattrs2, mattrs3), (sattrs12, sattrs13, sattrs23),
                                                     (battrs12, battrs13, battrs23), close_pair, backend=_resolve_backend(backend))
 
-    _count3close = partial(
-        _count3close_no_shard,
-        mattrs1=mattrs1,
-        mattrs2=mattrs2,
-        mattrs3=mattrs3,
-        battrs12=battrs12,
-        battrs23=battrs23,
-        battrs13=battrs13,
-        wattrs=wattrs,
-        sattrs12=sattrs12,
-        sattrs13=sattrs13,
-        sattrs23=sattrs23,
-        veto12=veto12,
-        veto13=veto13,
-        veto23=veto23,
-        close_pair=close_pair,
-        nearer=nearer,
-        ells=ells,
-        backend=backend,
-    )
-
-    count3close_fn = _count3close
-
-    if sharding_mesh.axis_names:
-        in_specs = [P(None), P(None), P(None)]
-        in_specs[shard_particle - 1] = P(sharding_mesh.axis_names)
-
-        count3close_fn = shard_map(
-            lambda *particles: jax.lax.psum(
-                _count3close(*particles),
-                sharding_mesh.axis_names,
-            ),
-            mesh=sharding_mesh,
-            in_specs=tuple(in_specs),
-            out_specs=P(None),
-        )
-
-    return count3close_fn(*particles)
-
-
-
-
-def _count3_no_shard(
-    *particles: Particles,
-    mattrs1: MeshAttrs,
-    mattrs2: MeshAttrs,
-    mattrs3: MeshAttrs,
-    battrs12: BinAttrs,
-    battrs13: BinAttrs,
-    wattrs: WeightAttrs = None,
-    sattrs12: SelectionAttrs = None,
-    sattrs13: SelectionAttrs = None,
-    veto12: SelectionAttrs = None,
-    veto13: SelectionAttrs = None,
-    ells: list = None,
-    symmetric: bool = False,
-    backend=None,
-):
-    assert len(particles) == 3
-    return _dispatch(backend, 'count3', particles, (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
-                     dict(sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13, ells=[] if ells is None else ells,
-                          symmetric=symmetric),
-                     meshes=[mattrs1, mattrs2, mattrs3], wattrs=wattrs,
-                     nedges=sum(size + 1 for battrs in (battrs12, battrs13) for size in battrs.shape))
+    count = partial(_dispatch, backend, 'count3close', (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
+                    dict(battrs23=battrs23, wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, sattrs23=sattrs23,
+                         veto12=veto12, veto13=veto13, veto23=veto23, close_pair=close_pair, nearer=nearer,
+                         ells=[] if ells is None else ells))
+    if not sharding_mesh.axis_names:
+        return count(*particles)
+    in_specs = [P(None)] * 3
+    in_specs[shard_particle - 1] = P(sharding_mesh.axis_names)
+    return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
+                     in_specs=tuple(in_specs), out_specs=P(None))(*particles)
 
 
 @default_sharding_mesh
@@ -626,38 +499,14 @@ def count3(
     if mattrs2 is None: mattrs2 = MeshAttrs(particles[1], sattrs=sattrs12, battrs=battrs12, backend=backend)
     if mattrs3 is None: mattrs3 = MeshAttrs(particles[2], sattrs=sattrs13, battrs=battrs13, backend=backend)
 
-    _count3 = partial(
-        _count3_no_shard,
-        mattrs1=mattrs1,
-        mattrs2=mattrs2,
-        mattrs3=mattrs3,
-        battrs12=battrs12,
-        battrs13=battrs13,
-        wattrs=wattrs,
-        sattrs12=sattrs12,
-        sattrs13=sattrs13,
-        veto12=veto12,
-        veto13=veto13,
-        ells=ells,
-        # A shard of D2 or D3 is no longer the other catalog.
-        symmetric=particles[1] is particles[2] and (not sharding_mesh.axis_names or shard_particle == 1),
-        backend=backend,
-    )
-
-    count3_fn = _count3
-
-    if sharding_mesh.axis_names:
-        in_specs = [P(None), P(None), P(None)]
-        in_specs[shard_particle - 1] = P(sharding_mesh.axis_names)
-
-        count3_fn = shard_map(
-            lambda *particles: jax.lax.psum(
-                _count3(*particles),
-                sharding_mesh.axis_names,
-            ),
-            mesh=sharding_mesh,
-            in_specs=tuple(in_specs),
-            out_specs=P(None),
-        )
-
-    return count3_fn(*particles)
+    # A shard of D2 or D3 is no longer the other catalog
+    count = partial(_dispatch, backend, 'count3', (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
+                    dict(wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13,
+                         ells=[] if ells is None else ells,
+                         symmetric=particles[1] is particles[2] and (not sharding_mesh.axis_names or shard_particle == 1)))
+    if not sharding_mesh.axis_names:
+        return count(*particles)
+    in_specs = [P(None)] * 3
+    in_specs[shard_particle - 1] = P(sharding_mesh.axis_names)
+    return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
+                     in_specs=tuple(in_specs), out_specs=P(None))(*particles)

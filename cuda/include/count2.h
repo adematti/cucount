@@ -11,6 +11,10 @@
 void count2(FLOAT* counts, const Mesh *list_mesh, const Count2Attrs &attrs,
     DeviceMemoryBuffer *buffer, cudaStream_t stream);
 
+// The device memory (bytes) count2 takes from a buffer of at most nblocks blocks, beyond the meshes.
+size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_value1, const IndexValue &index_value2,
+                           size_t nblocks);
+
 
 // Adds the per-block histograms block_counts (nblocks x csize) to counts.
 // Defined in count2.cu, launched by count2 and count3close.

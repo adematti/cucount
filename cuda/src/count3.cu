@@ -478,7 +478,10 @@ size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1)
     size_t ntiles;
     const std::vector<Count3GemmProblem> problems = make_count3_gemm_problems(plan, &ntiles);
     const size_t nparts = count3_gemm_nparts(ntiles, nrows);
-    size_t nbytes = round_up_even(nchunks) * sizeof(unsigned int) + round_up_even(nparticles1) * sizeof(unsigned int);
+    // The edges of the legs, the counts of the chunks and the list of primaries, then the GEMM problems, the histograms of
+    // a batch of primaries and their products
+    size_t nbytes = bin_attrs_scratch_size(attrs.battrs12) + bin_attrs_scratch_size(attrs.battrs13);
+    nbytes += round_up_even(nchunks) * sizeof(unsigned int) + round_up_even(nparticles1) * sizeof(unsigned int);
     nbytes += problems.size() * sizeof(Count3GemmProblem);
     nbytes += nrows * (batch.ncols[0] + batch.ncols[1]) * sizeof(FLOAT);
     nbytes += plan.size * sizeof(FLOAT) * (1 + (nparts > 1 ? nparts : 0));
