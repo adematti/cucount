@@ -2,6 +2,7 @@
 from collections.abc import Callable
 import functools
 from functools import partial
+import logging
 import os
 
 import numpy as np
@@ -26,7 +27,7 @@ try:
     from cucountlib import ffi_cpu as ffi_cpulib
 except ImportError:
     ffi_cpulib = None
-from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _stack_values, count2_analytic, setup_logging, _setup_cucount_logging
+from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _stack_values, count2_analytic, setup_logging
 from cucount import numpy
 
 
@@ -71,7 +72,7 @@ del _name, _mode, _module, _platform
 
 
 def _resolve_ffi_backend(backend=None):
-    """Return (mode, ffi module) for the selected backend."""
+    """Return (mode, ffi module) for the selected backend, the module set to the level of the cucount logger."""
     mode = _resolve_backend(backend)
     if mode not in BACKENDS:
         raise ValueError(f'backend must be one of {BACKENDS}, got {mode!r}')
@@ -80,6 +81,8 @@ def _resolve_ffi_backend(backend=None):
         raise NotImplementedError(
             f'the {mode} JAX FFI module is not built; it needs the matching backend '
             f'(-DCUCOUNT_BUILD_{mode.upper()}=ON) and jax\'s FFI headers at build time')
+    # Each FFI module keeps its own copy of the log level, so the one that runs takes that of the cucount logger
+    module.setup_logging(logging.getLevelName(numpy.logger.getEffectiveLevel()).lower())
     return mode, module
 
 
@@ -378,7 +381,6 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
     assert jax.config.read("jax_enable_x64"), "for cucount you have to enable float64"
     assert len(particles) == 2
     numpy._check_count2(particles, battrs, wattrs, spattrs)
-    _setup_cucount_logging(ffi_cudalib, ffi_cpulib)
     if wattrs is None:
         wattrs = WeightAttrs()
     if sattrs is None:
@@ -548,7 +550,6 @@ def count3close(
     assert shard_particle in (1, 2, 3)
     assert close_pair in [(1, 2), (1, 3), (2, 3)]
     numpy._check_count3(particles, battrs12, battrs13, battrs23, wattrs, close=True)
-    _setup_cucount_logging(ffi_cudalib, ffi_cpulib)
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
@@ -780,7 +781,6 @@ def count3(
     assert len(particles) == 3
     assert shard_particle in (1, 2, 3)
     numpy._check_count3(particles, battrs12, battrs13, None, wattrs, close=False)
-    _setup_cucount_logging(ffi_cudalib, ffi_cpulib)
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)

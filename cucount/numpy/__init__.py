@@ -221,6 +221,8 @@ def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None
     # A backend that is not built is refused rather than replaced by the other one
     if lib is None:
         raise NotImplementedError(f'{mode.upper()} backend: not built (-DCUCOUNT_BUILD_{mode.upper()}=ON)')
+    # Each extension keeps its own copy of the log level, so the one that runs takes that of the cucount logger
+    lib.setup_logging(logging.getLevelName(logger.getEffectiveLevel()).lower())
     if mode == 'cuda':
         # nthreads counts GPUs on the CUDA backend
         tuning, backend_kwargs = cuda_tuning, dict(nthreads=cuda_tuning.get('nthreads', 1))
@@ -241,13 +243,6 @@ def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None
     # On CUDA the devices run concurrently, so the timings are those of the slowest
     logger.debug(f'{mode} backend: mesh {timings[0] * 1e3:.1f} ms, count {timings[1] * 1e3:.1f} ms')
     return result
-
-
-def _setup_cucount_logging(*libs):
-    level = logging.getLevelName(logger.getEffectiveLevel()).lower()
-    # Each extension holds its own copy of the log level, so every one that is built is synced
-    for lib in (cucount_attrs, cudalib, cpulib, *libs):
-        if lib is not None: lib.setup_logging(level)
 
 
 def setup_logging(level=logging.INFO, stream=sys.stdout, **kwargs):
@@ -277,7 +272,6 @@ def setup_logging(level=logging.INFO, stream=sys.stdout, **kwargs):
     handler.setFormatter(MyFormatter(datefmt='%m-%d %H:%M '))
     # force=True removes and closes the existing root handlers
     logging.basicConfig(level=level, handlers=[handler], force=True, **kwargs)
-    _setup_cucount_logging()
 
 
 @dataclass
@@ -1245,7 +1239,6 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
     result : dict
         Output of the native count2 call. A dict of named arrays (e.g. weight, weight_plus, weight_cross, etc.).
     """
-    _setup_cucount_logging()
     assert len(particles) == 2
     if wattrs is None: wattrs = WeightAttrs()
     if sattrs is None: sattrs = SelectionAttrs()
@@ -1445,7 +1438,6 @@ def count3close(*particles: Particles,
     assert close_pair in [(1, 2), (1, 3), (2, 3)]
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
-    _setup_cucount_logging()
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
@@ -1538,7 +1530,6 @@ def count3(*particles: Particles,
     assert len(particles) == 3
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
-    _setup_cucount_logging()
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
