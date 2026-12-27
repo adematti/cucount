@@ -53,13 +53,8 @@ size_t count3_scratch_size_py(RequestBytes request_bytes, const std::array<size_
 // The device allocations of a handler, carved out of its scratch buffer.
 DeviceMemoryBuffer scratch_buffer(ffi::ResultBuffer<ffi::F64> buffer, const size_t nthreads_per_block)
 {
-    DeviceMemoryBuffer membuffer;
-    membuffer.ptr = (void *) buffer->typed_data();
-    membuffer.size = buffer->dimensions().front() * sizeof(double);
-    membuffer.offset = 0;
-    membuffer.nblocks = MAX_NBLOCKS;
-    membuffer.nthreads_per_block = nthreads_per_block;
-    return membuffer;
+    return DeviceMemoryBuffer(buffer->typed_data(), buffer->dimensions().front() * sizeof(double), MAX_NBLOCKS,
+                              nthreads_per_block);
 }
 
 ffi::Error cuda_status()

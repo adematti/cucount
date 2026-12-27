@@ -517,7 +517,7 @@ static void launch_count3close_kernel(
     int blocks_per_sm = 1;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, nthreads_per_block, shared_bytes));
     int nblocks = nsm * MAX(blocks_per_sm, 1);
-    if (buffer) nblocks = MIN(buffer->nblocks, nblocks);
+    if (buffer->nblocks) nblocks = MIN(buffer->nblocks, nblocks);
     log_message(LOG_LEVEL_DEBUG, "count3close: %d blocks of %d threads (%d registers each), %zu bytes of shared memory.\n",
                 nblocks, nthreads_per_block, attributes.numRegs, shared_bytes);
 

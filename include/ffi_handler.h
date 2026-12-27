@@ -43,16 +43,19 @@ auto bind_count(Binding binding) {
     }
 }
 
-// Decodes the request and runs body(request). An exception (a malformed
-// request, an allocation failure) becomes an FFI error instead of escaping
-// into XLA.
+// Decodes the request and runs body(request). An exception becomes an FFI
+// error instead of escaping into XLA: std::invalid_argument (a malformed
+// request, a setting the backend cannot run) an invalid argument, any other
+// (an allocation or CUDA failure) an internal error.
 template <typename Request, typename Body>
 ffi::Error run_request(ffi::Span<const uint8_t> request_bytes, Body body) {
     try {
         const DecodedRequest<Request> decoded(request_bytes.begin(), request_bytes.size());
         return body(decoded.request);
-    } catch (const std::exception& error) {
+    } catch (const std::invalid_argument& error) {
         return ffi::Error::InvalidArgument(error.what());
+    } catch (const std::exception& error) {
+        return ffi::Error::Internal(error.what());
     }
 }
 

@@ -1,57 +1,59 @@
+#include <algorithm>
+#include <stdexcept>
 #include <stdlib.h>
+#include <string>
+
 #include "common.h"
 
 
-// Returns nbytes of device memory, taken from buffer when it has a size and
-// from cudaMalloc otherwise; exits when either runs out.
+DeviceMemoryBuffer::~DeviceMemoryBuffer() {
+    // A destructor must not throw, so a failure to free is ignored
+    for (void* allocation : allocations) cudaFree(allocation);
+}
+
+// Returns nbytes of device memory: the next slice of buffer if it has a size,
+// else a cudaMalloc allocation that buffer keeps until it is freed.
 void* my_device_malloc(size_t nbytes, DeviceMemoryBuffer* buffer) {
-    if ((buffer) && (buffer->size > 0)) {
-        if (buffer->offset + nbytes > buffer->size) {
-            log_message(LOG_LEVEL_ERROR, "DeviceMemoryBuffer at %s:%d: not enough space for allocation (%zu requested, %zu available)\n", __FILE__, __LINE__, nbytes, buffer->size - buffer->offset);
-            exit(EXIT_FAILURE);
-        }
-        char* p = (char*)buffer->ptr + buffer->offset;
+    if (buffer->size > 0) {
+        if (buffer->offset + nbytes > buffer->size)
+            throw std::runtime_error("DeviceMemoryBuffer: no space for " + std::to_string(nbytes) + " bytes, "
+                                     + std::to_string(buffer->size - buffer->offset) + " left");
+        char* slice = static_cast<char*>(buffer->ptr) + buffer->offset;
         buffer->offset += nbytes;
-        return (void*)p;
-    } else {
-        // Fallback to cudaMalloc
-        void* ptr = NULL;
-        CUDA_CHECK(cudaMalloc((void **)&ptr, nbytes));
-        return ptr;
+        return slice;
     }
+    void* allocation = nullptr;
+    CUDA_CHECK(cudaMalloc(&allocation, nbytes));
+    buffer->allocations.push_back(allocation);
+    return allocation;
 }
 
-// Frees an allocation that my_device_malloc took from cudaMalloc; those taken
-// from buffer stay with the buffer.
+// Frees an allocation that my_device_malloc took from cudaMalloc; the slices
+// of a buffer with a size stay with the buffer.
 void my_device_free(void* ptr, DeviceMemoryBuffer* buffer) {
-    if (!buffer || buffer->size == 0) CUDA_CHECK(cudaFree(ptr));
+    if (buffer->size > 0) return;
+    const auto allocation = std::find(buffer->allocations.begin(), buffer->allocations.end(), ptr);
+    if (allocation != buffer->allocations.end()) buffer->allocations.erase(allocation);
+    CUDA_CHECK(cudaFree(ptr));
 }
 
 
-// A copy of particles whose positions and values are in device memory.
-Particles copy_particles_to_device(const Particles &particles) {
+// A copy of particles whose positions and values are in device memory, taken from buffer.
+Particles copy_particles_to_device(const Particles &particles, DeviceMemoryBuffer *buffer) {
     Particles device_particles = particles;
     const size_t positions_nbytes = NDIM * particles.size * sizeof(FLOAT);
     const size_t values_nbytes = particles.index_value.size * particles.size * sizeof(FLOAT);
-    CUDA_CHECK(cudaMalloc((void **) &device_particles.positions, positions_nbytes));
+    device_particles.positions = static_cast<FLOAT*>(my_device_malloc(positions_nbytes, buffer));
     CUDA_CHECK(cudaMemcpy(device_particles.positions, particles.positions, positions_nbytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc((void **) &device_particles.values, values_nbytes));
+    device_particles.values = static_cast<FLOAT*>(my_device_malloc(values_nbytes, buffer));
     CUDA_CHECK(cudaMemcpy(device_particles.values, particles.values, values_nbytes, cudaMemcpyHostToDevice));
     return device_particles;
 }
 
 
-void free_device_particles(Particles *particles) {
-    CUDA_CHECK(cudaFree(particles->positions));
-    CUDA_CHECK(cudaFree(particles->values));
-}
-
-
-void free_device_mesh(Mesh *mesh) {
-    CUDA_CHECK(cudaFree(mesh->cumnparticles));
-    CUDA_CHECK(cudaFree(mesh->spositions));
-    CUDA_CHECK(cudaFree(mesh->positions));
-    CUDA_CHECK(cudaFree(mesh->values));
+void free_device_particles(Particles *particles, DeviceMemoryBuffer *buffer) {
+    my_device_free(particles->positions, buffer);
+    my_device_free(particles->values, buffer);
 }
 
 
@@ -286,7 +288,7 @@ void exclusive_scan_size_t_device(const size_t *input, size_t *output, size_t n,
 
         my_device_free(block_sums, buffer);
         my_device_free(block_sums_scanned, buffer);
-        if ((buffer) && (buffer->size > 0)) buffer->offset -= 2 * nblocks * sizeof(size_t);
+        if (buffer->size > 0) buffer->offset -= 2 * nblocks * sizeof(size_t);
     }
 }
 

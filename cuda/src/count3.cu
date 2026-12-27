@@ -508,10 +508,7 @@ void count3(
 
     CUDA_CHECK(cudaMemsetAsync(counts, 0, csize * sizeof(FLOAT), stream));
     if (batch.norders == 0 || nparticles1 == 0) return;
-    if (nparticles1 > (size_t)0xffffffffu) {
-        log_message(LOG_LEVEL_ERROR, "count3: more than 2^32 - 1 particles 1 on a device.\n");
-        exit(EXIT_FAILURE);
-    }
+    if (nparticles1 > 0xffffffffu) throw std::invalid_argument("count3: more than 2^32 - 1 particles 1 on a device");
 
     Count3Legs legs;
     legs.mesh1 = mesh1;

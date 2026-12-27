@@ -2,6 +2,9 @@
 #define _CUCOUNT_COMMON_
 
 #include <stdlib.h>
+#include <stdexcept>
+#include <string>
+#include <vector>
 // CUCOUNT_NO_CUDA: CUDA-free consumers (the CPU backend, the cucount_attrs
 // extension, the logger) use only the type definitions and declarations
 // below; the CUDA helper macros are harmless as long as they are never
@@ -59,21 +62,23 @@ enum class ScatterKind { Scalar, BinMajor };
       : atomicAdd((unsigned long long*)(address), (unsigned long long)(val)))
 
 
-// Helper function for error checking
-#define CUDA_CHECK(call)                                                      \
-    do {                                                                      \
-        cudaError_t err = call;                                               \
-        if (err != cudaSuccess) {                                             \
-            log_message(LOG_LEVEL_ERROR, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,  \
-                    cudaGetErrorString(err));                                 \
-            exit(EXIT_FAILURE);                                               \
-        }                                                                     \
+// Throws std::runtime_error for a CUDA call that fails, so that the count
+// raises in Python, or returns an FFI error, instead of ending the process.
+// The error is cleared first, so that the next CUDA call does not see it.
+#define CUDA_CHECK(call)                                                                        \
+    do {                                                                                        \
+        cudaError_t err = call;                                                                 \
+        if (err != cudaSuccess) {                                                               \
+            cudaGetLastError();                                                                 \
+            throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" +           \
+                                     std::to_string(__LINE__) + ": " + cudaGetErrorString(err)); \
+        }                                                                                       \
     } while (0)
 
 #define CONFIGURE_KERNEL_LAUNCH(kernel, nblocks_var, nthreads_var, buffer) \
     do { \
         cudaOccupancyMaxPotentialBlockSize(&(nblocks_var), &(nthreads_var), kernel, 0, 0); \
-        if (buffer) {nblocks_var = MIN(buffer->nblocks, nblocks_var); nthreads_var = MIN(buffer->nthreads_per_block, nthreads_var);}; \
+        if (buffer->nblocks) {nblocks_var = MIN(buffer->nblocks, nblocks_var); nthreads_var = MIN(buffer->nthreads_per_block, nthreads_var);}; \
         log_message(LOG_LEVEL_DEBUG, "Configured kernel with %d blocks and %d threads per block.\n", (nblocks_var), (nthreads_var)); \
     } while (0)
 
@@ -177,13 +182,28 @@ typedef struct {
 } WeightAttrs;
 
 
-// Device memory buffer struct
+// Where the device memory of a count comes from. A buffer with a size (the
+// JAX FFI handlers, whose scratch buffer XLA owns, sized by the
+// *_scratch_size functions) hands out consecutive slices of it and takes none
+// back. A buffer without one (the numpy bindings) takes each allocation from
+// cudaMalloc, and frees those still held when it goes out of scope, as when a
+// count throws.
 struct DeviceMemoryBuffer {
-    void* ptr;
-    size_t size;
-    size_t offset;
-    size_t nblocks;
-    size_t nthreads_per_block;
+    void* ptr = nullptr;
+    size_t size = 0;
+    size_t offset = 0;
+    // The largest kernel launch, 0 for no limit.
+    size_t nblocks = 0;
+    size_t nthreads_per_block = 0;
+    // Without a size: the cudaMalloc allocations not freed yet.
+    std::vector<void*> allocations;
+
+    DeviceMemoryBuffer() = default;
+    DeviceMemoryBuffer(void* ptr, size_t size, size_t nblocks, size_t nthreads_per_block)
+        : ptr(ptr), size(size), nblocks(nblocks), nthreads_per_block(nthreads_per_block) {}
+    DeviceMemoryBuffer(const DeviceMemoryBuffer&) = delete;
+    DeviceMemoryBuffer& operator=(const DeviceMemoryBuffer&) = delete;
+    ~DeviceMemoryBuffer();
 };
 
 
@@ -224,11 +244,9 @@ void* my_device_malloc(size_t nbytes, DeviceMemoryBuffer* buffer);
 
 void my_device_free(void* ptr, DeviceMemoryBuffer* buffer);
 
-Particles copy_particles_to_device(const Particles &particles);
+Particles copy_particles_to_device(const Particles &particles, DeviceMemoryBuffer *buffer);
 
-void free_device_particles(Particles *particles);
-
-void free_device_mesh(Mesh *mesh);
+void free_device_particles(Particles *particles, DeviceMemoryBuffer *buffer);
 
 void copy_bin_attrs_to_device(BinAttrs *device_battrs, const BinAttrs *host_battrs, DeviceMemoryBuffer *buffer);
 

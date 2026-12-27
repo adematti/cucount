@@ -401,6 +401,23 @@ def test_many_bins_match_cpu(case):
     assert_matches(cuda, cpu)
 
 
+@needs_cuda
+def test_cuda_out_of_memory_raises_and_frees():
+    """A count3close whose block histograms do not fit on the GPU raises, and the counts after it run.
+
+    count3close keeps one histogram per block, with at least one block per multiprocessor: 500^3 bins take 1 GB on the
+    host, and more than 80 GB on any GPU of 80 multiprocessors or more. The CUDA extension used to end the process there.
+    """
+    particles = [Particles(*box_catalog(seed, 20, 50.)) for seed in (44, 45, 46)]
+    edges = np.linspace(1., 50., 501)
+    with pytest.raises(RuntimeError, match='out of memory'):
+        count3close(*particles, battrs12=BinAttrs(s=edges), battrs13=BinAttrs(s=edges), battrs23=BinAttrs(s=edges),
+                    backend='cuda')
+    edges = np.linspace(1., 50., 6)
+    kw = dict(battrs12=BinAttrs(s=edges), battrs13=BinAttrs(s=edges), battrs23=BinAttrs(s=edges))
+    assert_matches(count3close(*particles, backend='cuda', **kw)['weight'], count3close(*particles, backend='cpu', **kw)['weight'])
+
+
 def test_thread_count_invariance():
     particles, kw, _ = _setup(n=80, ells=([0, 2], [0, 2]))
     one = count3(*particles, backend='cpu', tuning={'nthreads': 1}, **kw)['weight']

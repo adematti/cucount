@@ -6,6 +6,7 @@
 #include <pybind11/stl.h>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -18,13 +19,24 @@
 namespace py = pybind11;
 
 
+// A CUDA stream of the current device, destroyed with this object.
+struct CudaStream {
+    cudaStream_t stream = nullptr;
+    CudaStream() { CUDA_CHECK(cudaStreamCreate(&stream)); }
+    ~CudaStream() { cudaStreamDestroy(stream); }
+    CudaStream(const CudaStream&) = delete;
+    CudaStream& operator=(const CudaStream&) = delete;
+};
+
+
 // Runs a count on min(nthreads, device count) GPUs, one host thread each.
 // Catalogue 1 is split into contiguous slices, one per GPU; the other
 // catalogues are copied whole. Each GPU builds one mesh per catalogue,
 // catalogue i with mattrs[i], then count(device_counts, meshes, membuffer,
 // stream) fills its zeroed histogram, and the histograms are summed into
 // output.counts. The GPUs run concurrently, so the timings are those of the
-// slowest.
+// slowest. An exception on a GPU, its device memory freed, is rethrown here
+// once every GPU is done.
 template <typename Count>
 void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const size_t ncatalogues,
                    const int nthreads, const CountOutput& output, Count count)
@@ -35,6 +47,7 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
     const size_t size = output.size, nparticles1 = catalogues[0].size;
     std::vector<std::vector<FLOAT>> device_counts_host(ngpus);
     std::vector<std::array<double, 2>> device_timings(ngpus, {0., 0.});
+    std::vector<std::exception_ptr> errors(ngpus);
     std::vector<std::thread> workers;
 
     for (int device = 0; device < ngpus; ++device) {
@@ -43,42 +56,50 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
         workers.emplace_back([&, device, start, end]() {
             using Clock = std::chrono::steady_clock;
             using Seconds = std::chrono::duration<double>;
-            CUDA_CHECK(cudaSetDevice(device));
-            cudaStream_t stream;
-            CUDA_CHECK(cudaStreamCreate(&stream));
-            DeviceMemoryBuffer* membuffer = NULL;  // No buffer: every allocation goes to cudaMalloc.
+            // An exception cannot leave its thread: it is kept for the caller
+            try {
+                CUDA_CHECK(cudaSetDevice(device));
+                const CudaStream owner;
+                const cudaStream_t stream = owner.stream;
+                // Without a size, every allocation goes to cudaMalloc, and those still held are freed with membuffer
+                DeviceMemoryBuffer membuffer;
 
-            Particles host_particles[MAX_NMESH] = {}, device_particles[MAX_NMESH] = {};
-            for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) host_particles[icatalogue] = catalogues[icatalogue];
-            Particles& slice = host_particles[0];
-            slice.size = end - start;
-            slice.positions += start * NDIM;
-            if (slice.values != nullptr) slice.values += start * slice.index_value.size;
-            for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
-                device_particles[icatalogue] = copy_particles_to_device(host_particles[icatalogue]);
+                Particles host_particles[MAX_NMESH] = {}, device_particles[MAX_NMESH] = {};
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) host_particles[icatalogue] = catalogues[icatalogue];
+                Particles& slice = host_particles[0];
+                slice.size = end - start;
+                slice.positions += start * NDIM;
+                if (slice.values != nullptr) slice.values += start * slice.index_value.size;
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+                    device_particles[icatalogue] = copy_particles_to_device(host_particles[icatalogue], &membuffer);
 
-            // set_mesh and the counts synchronize internally, so the host
-            // clock needs no barrier of its own.
-            const auto mesh_start = Clock::now();
-            Mesh meshes[MAX_NMESH];
-            set_meshes(device_particles, mattrs, ncatalogues, meshes, membuffer, stream);
-            const auto count_start = Clock::now();
-            for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) free_device_particles(&device_particles[icatalogue]);
+                // set_mesh and the counts synchronize internally, so the host
+                // clock needs no barrier of its own.
+                const auto mesh_start = Clock::now();
+                Mesh meshes[MAX_NMESH];
+                set_meshes(device_particles, mattrs, ncatalogues, meshes, &membuffer, stream);
+                const auto count_start = Clock::now();
+                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
+                    free_device_particles(&device_particles[icatalogue], &membuffer);
 
-            FLOAT* device_counts = (FLOAT*) my_device_malloc(size * sizeof(FLOAT), membuffer);
-            CUDA_CHECK(cudaMemsetAsync(device_counts, 0, size * sizeof(FLOAT), stream));
-            count(device_counts, meshes, membuffer, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            device_timings[device] = {Seconds(count_start - mesh_start).count(), Seconds(Clock::now() - count_start).count()};
+                FLOAT* device_counts = static_cast<FLOAT*>(my_device_malloc(size * sizeof(FLOAT), &membuffer));
+                CUDA_CHECK(cudaMemsetAsync(device_counts, 0, size * sizeof(FLOAT), stream));
+                count(device_counts, meshes, &membuffer, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                device_timings[device] = {Seconds(count_start - mesh_start).count(), Seconds(Clock::now() - count_start).count()};
 
-            device_counts_host[device].resize(size);
-            CUDA_CHECK(cudaMemcpy(device_counts_host[device].data(), device_counts, size * sizeof(FLOAT), cudaMemcpyDeviceToHost));
-            my_device_free(device_counts, membuffer);
-            for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) free_device_mesh(&meshes[icatalogue]);
-            CUDA_CHECK(cudaStreamDestroy(stream));
+                device_counts_host[device].resize(size);
+                CUDA_CHECK(cudaMemcpy(device_counts_host[device].data(), device_counts, size * sizeof(FLOAT), cudaMemcpyDeviceToHost));
+                // The meshes and the counts are freed with membuffer
+            } catch (...) {
+                errors[device] = std::current_exception();
+            }
         });
     }
     for (auto& worker : workers) worker.join();
+    for (const std::exception_ptr& error : errors) {
+        if (error) std::rethrow_exception(error);
+    }
 
     for (int device = 0; device < ngpus; ++device) {
         for (size_t i = 0; i < device_counts_host[device].size(); ++i) output.counts[i] += device_counts_host[device][i];
