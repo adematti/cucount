@@ -69,11 +69,11 @@ for _name in ('count2', 'count3', 'count3close'):
 del _name, _mode, _module, _platform
 
 
-def _dispatch(backend, name, args, kwargs, *particles):
+def _dispatch(backend, name, args, kwargs, tuning, *particles):
     """Run the count ``name`` on ``particles`` with the FFI module of ``backend``, and return its named counts.
 
     ``args`` and ``kwargs`` go to the request builder of the count (count2_request, else count3_request), with the value
-    layouts of the particles.
+    layouts of the particles and the keys of ``tuning``, checked as by :mod:`cucount.numpy`.
     """
     mode = _resolve_backend(backend)
     if mode not in BACKENDS:
@@ -83,12 +83,17 @@ def _dispatch(backend, name, args, kwargs, *particles):
         raise NotImplementedError(
             f'the {mode} JAX FFI module is not built; it needs the matching backend '
             f'(-DCUCOUNT_BUILD_{mode.upper()}=ON) and jax\'s FFI headers at build time')
+    cuda_tuning, cpu_tuning = numpy._resolve_tuning(mode, tuning, count2=name == 'count2')
+    if cuda_tuning.get('nthreads', 1) != 1:
+        raise ValueError("CUDA backend tuning: an FFI call runs on one GPU; shard the particles over several "
+                         "with sharding_mesh instead of tuning={'nthreads': ...}")
     # Each FFI module keeps its own copy of the log level, so the one that runs takes that of the cucount logger
     ffi_module.setup_logging(logging.getLevelName(numpy.logger.getEffectiveLevel()).lower())
     # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
     build_request = ffi_module.count2_request if name == 'count2' else ffi_module.count3_request
+    nthreads = (cpu_tuning.get('nthreads') or get_cpu_nthreads()) if mode == 'cpu' else 1
     request, names, shape = build_request(*args, [particle.index_value._to_c() for particle in particles], **kwargs,
-                                          nthreads=get_cpu_nthreads() if mode == 'cpu' else 1)
+                                          **{**cpu_tuning, 'nthreads': nthreads})
     size = math.prod(shape)
     # The scratch buffer is the device memory the CUDA handler carves its allocations out of
     bufsize = getattr(ffi_module, f'{name}_scratch_size')(request, [particle.positions.shape[0] for particle in particles])
@@ -119,7 +124,8 @@ def set_cpu_nthreads(nthreads: int = None):
 
 
 def get_cpu_nthreads():
-    """CPU threads each FFI call will use: the value set by :func:`set_cpu_nthreads`, else the default."""
+    """CPU threads each FFI call uses without ``tuning={'nthreads': ...}``: the value set by :func:`set_cpu_nthreads`,
+    else the default."""
     if _cpu_nthreads is not None:
         return _cpu_nthreads
     return max(numpy.cpu_nthreads() // len(jax.local_devices(backend='cpu')), 1)
@@ -275,7 +281,7 @@ symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)
 
 @default_sharding_mesh
 def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, sattrs: SelectionAttrs = None,
-           spattrs: SplitAttrs = None, mattrs: MeshAttrs = None, backend=None, sharding_mesh=None):
+           spattrs: SplitAttrs = None, mattrs: MeshAttrs = None, backend=None, tuning: dict = None, sharding_mesh=None):
     """
     Perform two-point pair counts with the CUDA or CPU FFI backend, following jax's platform.
 
@@ -298,6 +304,10 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
         Mesh attributes (periodic, cellsize). If None, defaults to MeshAttrs().
     backend : str, optional
         'cuda' or 'cpu' (default: the CUCOUNT_BACKEND variable, else the backend of jax's platform).
+    tuning : dict, optional
+        Tuning options for the selected backend, as for :func:`cucount.numpy.count2`, except that an FFI call runs on
+        one GPU: the CUDA backend takes ``nthreads`` 1 only, and several GPUs are reached by sharding.
+        The CPU threads default to :func:`get_cpu_nthreads`.
 
     Returns
     -------
@@ -328,7 +338,7 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
     wattrs.check(*particles)
     spattrs.check(*particles)
     count = partial(_dispatch, backend, 'count2', (mattrs._to_c(), battrs),
-                    dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs, symmetric=particles[0] is particles[1]))
+                    dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs, symmetric=particles[0] is particles[1]), tuning)
     if not sharding_mesh.axis_names:
         return count(*particles)
     return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
@@ -355,13 +365,15 @@ def count3close(
     mattrs2: MeshAttrs = None,
     mattrs3: MeshAttrs = None,
     backend=None,
+    tuning: dict = None,
     sharding_mesh=None,
     shard_particle: int = 1,
 ):
     """
     Perform close-triplet counts with the CUDA or CPU FFI backend, following jax's platform.
 
-    The arguments are those of :func:`cucount.numpy.count3close`, without ``nthreads`` and ``tuning``.
+    The arguments are those of :func:`cucount.numpy.count3close`, without ``nthreads``; ``tuning`` is as for
+    :func:`count2`.
 
     Parameters
     ----------
@@ -392,7 +404,7 @@ def count3close(
     count = partial(_dispatch, backend, 'count3close', (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
                     dict(battrs23=battrs23, wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, sattrs23=sattrs23,
                          veto12=veto12, veto13=veto13, veto23=veto23, close_pair=close_pair, nearer=nearer,
-                         ells=[] if ells is None else ells))
+                         ells=[] if ells is None else ells), tuning)
     if not sharding_mesh.axis_names:
         return count(*particles)
     in_specs = [P(None)] * 3
@@ -416,6 +428,7 @@ def count3(
     mattrs3: MeshAttrs = None,
     ells: list = None,
     backend=None,
+    tuning: dict = None,
     sharding_mesh=None,
     shard_particle: int = 1,
 ):
@@ -476,6 +489,10 @@ def count3(
     ells : list of tuples, optional
         Projections :math:`(\\ell_1, \\ell_2, m)` to compute, as in :func:`cucount.numpy.count3`.
         If ``None``, all the projections.
+    backend : str, optional
+        'cuda' or 'cpu' (default: the CUCOUNT_BACKEND variable, else the backend of jax's platform).
+    tuning : dict, optional
+        Tuning options for the selected backend, as for :func:`count2`.
     sharding_mesh : optional
         JAX sharding mesh used for distributed execution.
     shard_particle : int, default=1
@@ -503,7 +520,8 @@ def count3(
     count = partial(_dispatch, backend, 'count3', (mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
                     dict(wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13,
                          ells=[] if ells is None else ells,
-                         symmetric=particles[1] is particles[2] and (not sharding_mesh.axis_names or shard_particle == 1)))
+                         symmetric=particles[1] is particles[2] and (not sharding_mesh.axis_names or shard_particle == 1)),
+                    tuning)
     if not sharding_mesh.axis_names:
         return count(*particles)
     in_specs = [P(None)] * 3

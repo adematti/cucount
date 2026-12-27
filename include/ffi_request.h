@@ -19,6 +19,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -40,14 +41,30 @@ namespace cucount_ffi {
 
 namespace py = pybind11;
 
+// The name of a Highway target ("AVX2", ...) as a request carries it, all
+// zeros for the automatic choice: a fixed array, so that it encodes as its bytes.
+using TargetName = std::array<char, 16>;
+
+inline TargetName get_target_name(const std::string& isa) {
+    TargetName name{};
+    if (isa.size() >= name.size()) throw std::invalid_argument("isa: longer than any Highway target name");
+    std::copy(isa.begin(), isa.end(), name.begin());
+    return name;
+}
+
 // The settings of a count2 call.
 struct Count2Request {
     Count2Attrs attrs;
     IndexValue index_value[2];
     // The same particles on both sides (CPU kernel only).
     bool symmetric = false;
-    // CPU threads (CPU backend only).
+    // The tuning keys of the CPU backend, which the CUDA handlers ignore: the
+    // CPU threads, the Highway target, and for the vectorised kernel the
+    // geometry in single precision and the scatter of the histogram.
     int nthreads = 1;
+    TargetName isa{};
+    bool float32 = false;
+    ScatterKind scatter = ScatterKind::Scalar;
 };
 
 // The settings of a count3 or count3close call.
@@ -56,8 +73,10 @@ struct Count3Request {
     IndexValue index_value[3];
     // count3close only: the close pair, 12, 13 or 23.
     int close_pair = 12;
-    // CPU threads (CPU backend only).
+    // The tuning keys of the CPU backend, which the CUDA handlers ignore: the
+    // CPU threads and the Highway target.
     int nthreads = 1;
+    TargetName isa{};
 };
 
 // The arrays a struct points to, with their lengths, read from the struct
@@ -95,6 +114,9 @@ inline void encode_fields(Codec& codec, Count2Request& request) {
     for (IndexValue& index_value : request.index_value) codec(index_value);
     codec(request.symmetric);
     codec(request.nthreads);
+    codec(request.isa);
+    codec(request.float32);
+    codec(request.scatter);
 }
 
 template <class Codec>
@@ -112,6 +134,7 @@ inline void encode_fields(Codec& codec, Count3Request& request) {
     for (IndexValue& index_value : request.index_value) codec(index_value);
     codec(request.close_pair);
     codec(request.nthreads);
+    codec(request.isa);
 }
 
 // Tells a count2 request from a count3 one, and both from stray bytes.
@@ -244,7 +267,8 @@ inline py::array_t<uint8_t> bytes_array(const std::vector<uint8_t>& bytes) {
 inline py::tuple count2_request_py(MeshAttrs_py mattrs, BinAttrs_py battrs,
                                    const std::vector<py::dict>& index_values, WeightAttrs_py wattrs,
                                    const SelectionAttrs_py sattrs, const SplitAttrs_py spattrs,
-                                   const bool symmetric, const int nthreads) {
+                                   const bool symmetric, const int nthreads, const std::string& isa,
+                                   const bool float32, const std::string& scatter) {
     if (index_values.size() != 2) throw std::invalid_argument("count2: index_values must hold two particle layouts");
     Count2Request request;
     request.attrs.mattrs = mattrs.data();
@@ -255,6 +279,9 @@ inline py::tuple count2_request_py(MeshAttrs_py mattrs, BinAttrs_py battrs,
     for (size_t i = 0; i < 2; i++) request.index_value[i] = index_value_from_dict(index_values[i]);
     request.symmetric = symmetric;
     request.nthreads = nthreads;
+    request.isa = get_target_name(isa);
+    request.float32 = float32;
+    request.scatter = get_scatter_kind(scatter);
     validate_count2(request.attrs, request.index_value[0], request.index_value[1]);
     const CountLayout layout = get_count2_layout(request.index_value[0], request.index_value[1],
                                                   request.attrs.battrs, request.attrs.spattrs);
@@ -272,7 +299,7 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
                                    const SelectionAttrs_py veto13, const SelectionAttrs_py veto23,
                                    py::tuple close_pair, const bool nearer,
                                    const std::vector<std::array<int, 3>>& ells, const bool symmetric,
-                                   const int nthreads) {
+                                   const int nthreads, const std::string& isa) {
     if (index_values.size() != 3) throw std::invalid_argument("count3: index_values must hold three particle layouts");
 
     // Held until the request is encoded, so that the (2, 3) edges stay valid.
@@ -285,6 +312,7 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
     for (size_t i = 0; i < 3; i++) request.index_value[i] = index_value_from_dict(index_values[i]);
     request.close_pair = close_pair_code(close_pair);
     request.nthreads = nthreads;
+    request.isa = get_target_name(isa);
     validate_count3(attrs, !battrs23.is_none());
     const CountLayout layout = get_count3_layout(attrs.battrs12, attrs.battrs13, attrs.battrs23, attrs.ells);
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
@@ -299,7 +327,10 @@ inline void register_requests(py::module_& m) {
           py::arg("sattrs") = SelectionAttrs_py(),
           py::arg("spattrs") = SplitAttrs_py(),
           py::arg("symmetric") = false,
-          py::arg("nthreads") = 1);
+          py::arg("nthreads") = 1,
+          py::arg("isa") = "",
+          py::arg("float32") = false,
+          py::arg("scatter") = "scalar");
     m.def("count3_request", &count3_request_py,
           "(request, names, shape) of a count3close call (battrs23 given) or a count3 call (battrs23 None).",
           py::arg("mattrs1"), py::arg("mattrs2"), py::arg("mattrs3"),
@@ -316,7 +347,8 @@ inline void register_requests(py::module_& m) {
           py::arg("nearer") = false,
           py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("symmetric") = false,
-          py::arg("nthreads") = 1);
+          py::arg("nthreads") = 1,
+          py::arg("isa") = "");
 }
 
 }  // namespace cucount_ffi

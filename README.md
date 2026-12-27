@@ -74,6 +74,10 @@ counts = count2(particles1, particles2, battrs=battrs, backend='cpu',
                 tuning={'nthreads': 32, 'isa': 'AVX2'})
 ```
 
+The counts of `cucount.jax` take the same `tuning=` keys, carried by each FFI
+call, with one difference: an FFI call runs on one GPU, so the CUDA backend
+takes `nthreads` 1 only, and several GPUs are reached by sharding.
+
 ### CPU Backend
 Every count of the NumPy and JAX APIs also runs on an experimental CPU backend:
 
@@ -151,8 +155,9 @@ before jax starts:
 XLA_FLAGS=--xla_force_host_platform_device_count=8 python run.py
 ```
 
-`cucount.jax.set_cpu_nthreads(n)` sets the threads each CPU FFI call uses.
-It is per device, so N devices at M threads occupy N * M cores.
+`cucount.jax.set_cpu_nthreads(n)` sets the threads each CPU FFI call uses,
+unless the call gives `tuning={'nthreads': ...}`. It is per device, so N
+devices at M threads occupy N * M cores.
 
 ---
 

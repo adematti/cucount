@@ -18,6 +18,14 @@
 #include "common.h"
 #include "args.h"
 
+// The scatter of the CPU count2 kernel, from its name, the value of the
+// tuning key of the Python frontends.
+inline ScatterKind get_scatter_kind(const std::string& scatter) {
+    if (scatter == "scalar") return ScatterKind::Scalar;
+    if (scatter == "binmajor") return ScatterKind::BinMajor;
+    throw std::invalid_argument("scatter must be one of: scalar, binmajor");
+}
+
 // The pair counts. The ell list rides a buffer of MAX_POLE + 2, and the
 // Legendre cache of MAX_POLE + 1 entries is indexed by ell, so both the
 // number of multipoles and the largest ell are bounded.

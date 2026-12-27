@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -35,12 +36,15 @@ struct CountOutput {
 };
 
 // The catalogues and settings of a triplet count. count3 leaves the (2, 3)
-// members of attrs default and ignores close_pair.
+// members of attrs default and ignores close_pair. isa names the Highway
+// target of the CPU kernels, empty for the automatic choice; the CUDA backend
+// ignores it.
 struct Count3Call {
     Particles particles[3];
     Count3Attrs attrs;
     int close_pair = 12;
     int nthreads = 1;
+    std::string isa;
 };
 
 // Runs count(output) on the zeroed histogram of the layout, without the GIL
@@ -75,11 +79,12 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2, Particl
                      const SelectionAttrs_py sattrs12, const SelectionAttrs_py sattrs13,
                      const SelectionAttrs_py veto12, const SelectionAttrs_py veto13,
                      const std::vector<std::array<int, 3>>& ells, const bool symmetric,
-                     const int nthreads, const bool return_timings) {
+                     const int nthreads, const std::string& isa, const bool return_timings) {
     Count3Call call{{particles1.data(), particles2.data(), particles3.data()},
                     get_count3_attrs(mattrs1, mattrs2, mattrs3, battrs12, battrs13, nullptr, wattrs, sattrs12, sattrs13,
                                      nullptr, veto12, veto13, nullptr, false, ells, symmetric)};
     call.nthreads = nthreads;
+    call.isa = isa;
     // Before any device call, so that a malformed request is refused the same
     // way on a machine without a GPU.
     validate_count3(call.attrs, false);
@@ -97,7 +102,7 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2, Pa
                           const SelectionAttrs_py sattrs23, const SelectionAttrs_py veto12,
                           const SelectionAttrs_py veto13, const SelectionAttrs_py veto23,
                           py::tuple close_pair, const bool nearer, const std::vector<std::array<int, 3>>& ells,
-                          const int nthreads, const bool return_timings) {
+                          const int nthreads, const std::string& isa, const bool return_timings) {
     // Held for the call, so that the (2, 3) edges stay valid.
     std::optional<BinAttrs_py> battrs23_held;
     if (!battrs23.is_none()) battrs23_held = battrs23.cast<BinAttrs_py>();
@@ -106,6 +111,7 @@ py::object count3close_py(Particles_py& particles1, Particles_py& particles2, Pa
                                      wattrs, sattrs12, sattrs13, &sattrs23, veto12, veto13, &veto23, nearer, ells, false)};
     call.close_pair = close_pair_code(close_pair);
     call.nthreads = nthreads;
+    call.isa = isa;
     validate_count3(call.attrs, true);
     const CountLayout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
                                                   call.attrs.ells);
@@ -127,6 +133,7 @@ void def_triplet_counts(py::module_& m, const char* count3_doc, const char* coun
           py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("symmetric") = false,
           py::arg("nthreads") = 1,
+          py::arg("isa") = "",
           py::arg("return_timings") = false);
 
     m.def("count3close", &count3close_py<Backend>, count3close_doc,
@@ -145,6 +152,7 @@ void def_triplet_counts(py::module_& m, const char* count3_doc, const char* coun
           py::arg("nearer") = false,
           py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("nthreads") = 1,
+          py::arg("isa") = "",
           py::arg("return_timings") = false);
 }
 

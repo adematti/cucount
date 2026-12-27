@@ -6,6 +6,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 #include "cucount.h"
 
@@ -66,6 +68,27 @@ const char* set_target(const char* name) {
         }
     }
     return nullptr;
+}
+
+// Held shared by the unpinned counts, and exclusively by a pin.
+static std::shared_mutex target_mutex;
+
+TargetPin::TargetPin(const char* isa) {
+    if (isa == nullptr || isa[0] == '\0') {
+        shared_lock = std::shared_lock<std::shared_mutex>(target_mutex);
+        return;
+    }
+    unique_lock = std::unique_lock<std::shared_mutex>(target_mutex);
+    // A failed set_target leaves the automatic choice, and the lock is released with the members
+    if (set_target(isa) == nullptr) {
+        std::string available;
+        for (const char* name : available_targets()) available += std::string(available.empty() ? "" : ", ") + name;
+        throw std::invalid_argument(std::string("CPU backend tuning: ISA '") + isa + "' unknown or unavailable; available: " + available);
+    }
+}
+
+TargetPin::~TargetPin() {
+    if (unique_lock.owns_lock()) set_target("");
 }
 
 }  // namespace cpu

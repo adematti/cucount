@@ -24,8 +24,9 @@ import pytest
 jax = pytest.importorskip('jax')
 jax.config.update('jax_enable_x64', True)
 
+import cucount.numpy  # noqa: E402
 from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs,  # noqa: E402
-                           WeightAttrs, count2, count3, count3close, cpu_available)
+                           WeightAttrs, count2, count3, count3close, cpu_available, cpulib)
 
 try:
     import cucount.jax as cj
@@ -465,4 +466,93 @@ def test_count3_sharded_over_cpu_devices(same_catalogue):
                         mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
                         mattrs3=cj.MeshAttrs(*jparticles, battrs=b13),
                         sharding_mesh=mesh)['weight']
+    close(got, want)
+
+
+def narrowest_isa():
+    """The narrowest attainable Highway target: always compiled in, so a safe pin."""
+    return cpulib.available_targets()[-1]
+
+
+@pytest.mark.parametrize('key', ['nthreads', 'isa', 'scatter', 'float32'])
+def test_count2_ffi_tuning_matches_numpy(key):
+    """Each tuning key of the CPU backend gives the counts of the numpy frontend with the same key."""
+    tuning = {key: {'nthreads': 2, 'isa': narrowest_isa(), 'scatter': 'binmajor', 'float32': True}[key]}
+    pos1, w1 = catalog(41)
+    pos2, w2 = catalog(42)
+    battrs = BinAttrs(s=SEDGES, mu=(np.linspace(-1., 1., 5), 'midpoint'))
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    want = count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu',
+                  tuning=tuning)['weight']
+
+    with on_cpu():
+        jparticles = (cj.Particles(pos1, w1), cj.Particles(pos2, w2))
+        got = cj.count2(*jparticles, battrs=battrs, mattrs=cj.MeshAttrs(*jparticles, battrs=battrs), backend='cpu',
+                        tuning=tuning)['weight']
+    close(got, want)
+
+
+@pytest.mark.parametrize('name', ['count3', 'count3close'])
+def test_triplet_ffi_tuning_matches_numpy(name):
+    """The tuning keys of the triplet counts, the threads and the Highway target, as for count2."""
+    tuning = {'nthreads': 2, 'isa': narrowest_isa()}
+    cats = [sky_catalog(seed, n=60) for seed in (43, 44, 45)]
+    b12 = b13 = BinAttrs(s=np.linspace(10., 400., 5))
+    nparticles = [Particles(*cat) for cat in cats]
+    want = getattr(cucount.numpy, name)(*nparticles, battrs12=b12, battrs13=b13, backend='cpu', tuning=tuning,
+                                        mattrs1=MeshAttrs(*nparticles, battrs=b12), mattrs2=MeshAttrs(*nparticles, battrs=b12),
+                                        mattrs3=MeshAttrs(*nparticles, battrs=b13))['weight']
+
+    with on_cpu():
+        jparticles = [cj.Particles(*cat) for cat in cats]
+        got = getattr(cj, name)(*jparticles, battrs12=b12, battrs13=b13, backend='cpu', tuning=tuning,
+                                mattrs1=cj.MeshAttrs(*jparticles, battrs=b12), mattrs2=cj.MeshAttrs(*jparticles, battrs=b12),
+                                mattrs3=cj.MeshAttrs(*jparticles, battrs=b13))['weight']
+    close(got, want)
+
+
+def test_ffi_tuning_is_refused_as_by_numpy():
+    """An unknown key, a count2 key on a triplet count and an unknown ISA are refused before the call."""
+    pos, w = catalog(46, n=100)
+    battrs = BinAttrs(s=SEDGES)
+    with on_cpu():
+        particles = (cj.Particles(pos, w), cj.Particles(pos, w))
+        kw = dict(battrs=battrs, mattrs=cj.MeshAttrs(*particles, battrs=battrs), backend='cpu')
+        with pytest.raises(ValueError, match='unknown keys'):
+            cj.count2(*particles, tuning={'nblocks': 4}, **kw)
+        with pytest.raises(ValueError, match='unknown or unavailable'):
+            cj.count2(*particles, tuning={'isa': 'NOT_AN_ISA'}, **kw)
+        with pytest.raises(ValueError, match='unknown keys'):
+            cj.count3(*particles, particles[0], battrs12=battrs, battrs13=battrs, backend='cpu',
+                      tuning={'scatter': 'binmajor'})
+
+
+def test_ffi_handler_refuses_an_unknown_isa(monkeypatch):
+    """With the frontend check stepped over, the handler refuses the ISA it cannot pin, as the numpy binding does."""
+    monkeypatch.setattr(cucount.numpy.cpulib, 'available_targets', lambda: ['NOT_AN_ISA'])
+    pos, w = catalog(47, n=100)
+    battrs = BinAttrs(s=SEDGES)
+    with on_cpu():
+        particles = (cj.Particles(pos, w), cj.Particles(pos, w))
+        with pytest.raises(Exception, match='unknown or unavailable'):
+            counts = cj.count2(*particles, battrs=battrs, mattrs=cj.MeshAttrs(*particles, battrs=battrs), backend='cpu',
+                               tuning={'isa': 'NOT_AN_ISA'})
+            counts['weight'].block_until_ready()
+
+
+@pytest.mark.skipif(NDEVICES < 2, reason='needs at least 2 jax CPU devices')
+def test_count2_sharded_with_a_pinned_isa():
+    """One FFI call per device, each pinning the Highway target: the pins take turns."""
+    pos1, w1 = catalog(48)
+    pos2, w2 = catalog(49)
+    battrs = BinAttrs(s=SEDGES)
+    nparticles = (Particles(pos1, w1), Particles(pos2, w2))
+    want = count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight']
+
+    mesh = cpu_mesh()
+    with mesh:
+        jparticles = (cj.Particles(place(mesh, pos1), place(mesh, w1), sharding_mesh=mesh),
+                      cj.Particles(place(mesh, pos2, shard=False), place(mesh, w2, shard=False), sharding_mesh=mesh))
+        got = cj.count2(*jparticles, battrs=battrs, mattrs=cj.MeshAttrs(*jparticles, battrs=battrs), backend='cpu',
+                        tuning={'isa': narrowest_isa()}, sharding_mesh=mesh)['weight']
     close(got, want)

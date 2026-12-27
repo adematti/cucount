@@ -12,6 +12,7 @@ The few axes the public API does not expose (scatter strategy, single
 precision) are tested against cucountlib.cpu directly at the end.
 """
 
+import concurrent.futures
 import itertools
 
 import numpy as np
@@ -493,6 +494,25 @@ def test_tuning_isa_pins_and_restores():
     assert cpulib.current_target() == before
     with pytest.raises(ValueError, match='unknown or unavailable'):
         count2(*particles, tuning={'isa': 'NOT_AN_ISA'}, **kw)
+    assert cpulib.current_target() == before
+    # The extension refuses it too, when called directly
+    with pytest.raises(ValueError, match='unknown or unavailable'):
+        cpulib.count2(*[_to_c_particles(particle) for particle in particles], mattrs._to_c(), battrs, isa='NOT_AN_ISA')
+    assert cpulib.current_target() == before
+
+
+def test_tuning_isa_pins_among_concurrent_counts():
+    """Counts with and without a pinned target, from several threads at once, each give the counts of the automatic
+    target, and the automatic choice comes back after them."""
+    particles, battrs, mattrs, _, _ = setup('lin', 2, 'midpoint', True)
+    kw = dict(battrs=battrs, mattrs=mattrs, backend='cpu')
+    before = cpulib.current_target()
+    want = count2(*particles, **kw)['weight']
+    tunings = [{'nthreads': 2, 'isa': cpulib.available_targets()[-1]}, {'nthreads': 2}] * 4
+    with concurrent.futures.ThreadPoolExecutor(4) as executor:
+        results = list(executor.map(lambda tuning: count2(*particles, tuning=tuning, **kw)['weight'], tunings))
+    for result in results:
+        assert np.allclose(result, want, rtol=1e-9, atol=0)
     assert cpulib.current_target() == before
 
 

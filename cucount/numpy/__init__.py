@@ -51,13 +51,19 @@ def cpu_nthreads():
 
 
 CUDA_TUNING_KEYS = ('nthreads',)
-"""Tuning keys the CUDA backend accepts through the tuning= keyword: ``nthreads``, the number of GPUs of the node to run on."""
+"""Tuning keys the CUDA backend accepts through the tuning= keyword: ``nthreads``, the number of GPUs of the node to run on.
+
+A JAX FFI call runs on one GPU, so :mod:`cucount.jax` takes ``nthreads`` 1 only: there, several GPUs are reached by
+sharding.
+"""
 
 CPU_TUNING_KEYS = ('nthreads', 'isa', 'scatter', 'float32')
-"""Tuning keys the CPU backend accepts through the tuning= keyword.
+"""Tuning keys the CPU backend accepts through the tuning= keyword, of :mod:`cucount.numpy` and :mod:`cucount.jax` alike.
 
-``nthreads`` sets the number of CPU threads (default: CUCOUNT_CPU_NTHREADS, else the affinity mask).
-``isa`` pins a Highway target for the call, e.g. 'AVX2' (default: automatic).
+``nthreads`` sets the number of CPU threads (default: CUCOUNT_CPU_NTHREADS, else the affinity mask; in
+:mod:`cucount.jax`, :func:`cucount.jax.get_cpu_nthreads`).
+``isa`` pins a Highway target for the call, e.g. 'AVX2' (default: automatic). The target is process-wide, so a pinned
+count waits for the counts in flight and holds back the next ones until it ends.
 ``scatter`` picks the accumulation strategy of count2, 'scalar' (default) or 'binmajor'.
 ``float32`` runs the count2 geometry in single precision (default: False), for twice the lanes per vector, while the
 accumulators stay double. Pairs near a bin edge can then land in the neighbouring bin, so results differ at roughly
@@ -107,7 +113,8 @@ def _resolve_tuning(mode, tuning, nthreads=1, count2=True):
     """Return (cuda_tuning, cpu_tuning) for the resolved backend mode.
 
     ``tuning`` is a flat dict addressed to the selected backend. Each backend rejects the keys it does not know by
-    name, before any kernel runs; ``scatter`` and ``float32`` are count2 keys only.
+    name, and the CPU one an ISA it cannot run, before any kernel runs; ``scatter`` and ``float32`` are count2 keys
+    only. A key set to None takes its default.
     """
     tuning = dict(tuning or {})
     if mode == 'cuda':
@@ -124,7 +131,10 @@ def _resolve_tuning(mode, tuning, nthreads=1, count2=True):
         unknown = set(backend_tuning) - set(accepted)
         if unknown:
             raise ValueError(f'{backend.upper()} backend tuning: unknown keys {sorted(unknown)}; accepted: {accepted}')
-    return cuda, cpu
+    isa = cpu.get('isa')
+    if isa is not None and cpulib is not None and isa not in cpulib.available_targets():
+        raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; available: {cpulib.available_targets()}')
+    return tuple({key: value for key, value in backend_tuning.items() if value is not None} for backend_tuning in (cuda, cpu))
 
 
 MAX_POLE = 8
@@ -225,21 +235,11 @@ def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None
     lib.setup_logging(logging.getLevelName(logger.getEffectiveLevel()).lower())
     if mode == 'cuda':
         # nthreads counts GPUs on the CUDA backend
-        tuning, backend_kwargs = cuda_tuning, dict(nthreads=cuda_tuning.get('nthreads', 1))
+        backend_kwargs = dict(nthreads=cuda_tuning.get('nthreads', 1))
     else:
-        tuning = cpu_tuning
-        backend_kwargs = dict(cpu_kwargs or {}, nthreads=cpu_tuning.get('nthreads') or cpu_nthreads())
-        backend_kwargs.update({key: cpu_tuning[key] for key in ('scatter', 'float32') if key in cpu_tuning})
-    # The Highway target is process-global state of the extension, so it is restored even if the call raises
-    isa = tuning.get('isa')
-    if isa is not None and cpulib.set_target(isa) is None:
-        cpulib.set_target('')
-        raise ValueError(f'CPU backend tuning: ISA {isa!r} unknown or unavailable; '
-                         f'available: {cpulib.available_targets()}')
-    try:
-        result, timings = getattr(lib, name)(*args, **kwargs, **backend_kwargs, return_timings=True)
-    finally:
-        if isa is not None: cpulib.set_target('')
+        # The extension takes every tuning key, and pins the Highway target for the count itself
+        backend_kwargs = {**(cpu_kwargs or {}), **cpu_tuning, 'nthreads': cpu_tuning.get('nthreads') or cpu_nthreads()}
+    result, timings = getattr(lib, name)(*args, **kwargs, **backend_kwargs, return_timings=True)
     # On CUDA the devices run concurrently, so the timings are those of the slowest
     logger.debug(f'{mode} backend: mesh {timings[0] * 1e3:.1f} ms, count {timings[1] * 1e3:.1f} ms')
     return result

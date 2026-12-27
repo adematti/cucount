@@ -48,6 +48,7 @@ in `count2` (`src/count2.cpp`):
 from cucountlib import cpu
 counts = cpu.count2(particles1, particles2, mattrs, battrs,
                          nthreads=16,           # CPU threads
+                         isa='',                # Highway target, '' for automatic
                          float32=False,
                          scatter='scalar',      # 'scalar' | 'binmajor'
                          symmetric=False)       # True if particles1 and particles2 are the same
@@ -99,13 +100,17 @@ Enable with `cucount.numpy.setup_logging(logging.DEBUG)`. Note the first CUDA
 call of a process includes context creation, which can add ~100 ms; warm it up
 before comparing timings.
 
-Per-call tuning goes through `count2(..., tuning={...})`, addressed to the
-selected backend: the CPU backend accepts `nthreads` (CPU threads), `isa`
-(pin one Highway target for the call), `scatter`, and `float32` (run the
-geometry in single precision, for twice the lanes per vector; the
-accumulators stay double, and count2 alone serves it). Defaults remain
-`CUCOUNT_CPU_NTHREADS` (else the affinity mask), automatic ISA selection,
-`'scalar'` and double precision.
+Per-call tuning goes through the `tuning={...}` keyword of every count, of
+`cucount.numpy` and `cucount.jax` alike, addressed to the selected backend:
+the CPU backend accepts `nthreads` (CPU threads), `isa` (pin one Highway
+target for the call), `scatter`, and `float32` (run the geometry in single
+precision, for twice the lanes per vector; the accumulators stay double, and
+count2 alone serves it). Defaults remain `CUCOUNT_CPU_NTHREADS` (else the
+affinity mask), automatic ISA selection, `'scalar'` and double precision.
+Both extensions take these keys, `cpu.count2(..., isa=, scatter=, float32=)`
+and the FFI request builders alike, and pin the target in C++ for the count
+only: the target is process-wide, so a pinned count waits for the counts in
+flight and holds back the next ones until it ends.
 
 This backend declines nothing the other serves. What cannot be served --
 N-dimensional angular weights for `count2`, spin with other than two
@@ -234,8 +239,8 @@ across devices and the counts are `psum`ed, so it is the device count that
 changes, not the code. Run jax with several CPU devices
 (`XLA_FLAGS=--xla_force_host_platform_device_count=N`) and pass a
 `sharding_mesh`. `cucount.jax.set_cpu_nthreads` sets the threads each FFI call
-uses, which is per device -- N devices at M threads occupy N * M cores. Left
-unset, each call gets what `cucount.numpy.cpu_nthreads()` gives
+uses without `tuning={'nthreads': ...}`, which is per device -- N devices at M
+threads occupy N * M cores. Left unset, each call gets what `cucount.numpy.cpu_nthreads()` gives
 (`CUCOUNT_CPU_NTHREADS`, else the affinity mask) divided by the number of local
 jax CPU devices, so `srun -n 4 -c 64` runs every rank on its own 64 CPUs.
 

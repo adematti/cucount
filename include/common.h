@@ -45,6 +45,13 @@ typedef enum {LOS_NONE, LOS_FIRSTPOINT, LOS_ENDPOINT, LOS_MIDPOINT, LOS_X, LOS_Y
 typedef enum {SPLIT_NONE, SPLIT_JACKKNIFE} SPLIT_TYPE;
 typedef enum {BIN_CUSTOM, BIN_LIN, BIN_LOG} BIN_TYPE;
 
+// How the CPU count2 kernel writes its histogram back; the CUDA backend has no
+// counterpart, as this is a CPU tuning knob, not part of what a request asks
+// for. Scalar adds the pairs in range one by one, through the pair buffer;
+// BinMajor accumulates a per-lane replicated histogram, flushed once per
+// primary cell.
+enum class ScatterKind { Scalar, BinMajor };
+
 
 #define atomicAddSizet(address, val)                            \
     (sizeof(size_t) == 4 ?                                      \

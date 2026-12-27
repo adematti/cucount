@@ -16,11 +16,11 @@ using namespace cucount::cpu;
 namespace {
 
 // The attrs-based entry point, mirroring cucountlib.cuda.count2, plus the
-// tuning of the vectorised kernel.
+// Highway target and the tuning of the vectorised kernel.
 py::object count2_py(Particles_py& particles1, Particles_py& particles2,
                      MeshAttrs_py mattrs, BinAttrs_py battrs, WeightAttrs_py wattrs,
                      const SelectionAttrs_py sattrs, const SplitAttrs_py spattrs,
-                     const int nthreads, const bool float32,
+                     const int nthreads, const std::string& isa, const bool float32,
                      const std::string& scatter, const bool symmetric,
                      const bool return_timings) {
     Count2Args args;
@@ -29,13 +29,13 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     args.attrs = Count2Attrs{mattrs.data(), battrs.data(), wattrs.data(), sattrs.data(), spattrs.data()};
     args.nthreads = nthreads;
     validate_count2(args.attrs, args.particles1.index_value, args.particles2.index_value);
-    if (scatter != "scalar" && scatter != "binmajor") throw std::invalid_argument("scatter must be one of: scalar, binmajor");
-    const Count2Tuning tuning{symmetric, float32, (scatter == "binmajor") ? ScatterKind::BinMajor : ScatterKind::Scalar};
+    const Count2Tuning tuning{symmetric, float32, get_scatter_kind(scatter)};
     const CountLayout layout = get_count2_layout(args.particles1.index_value, args.particles2.index_value,
                                                   args.attrs.battrs, args.attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         args.out = output.counts;
         args.timings = output.timings;
+        const TargetPin pin(isa.c_str());
         count2(args, tuning);
     });
 }
@@ -54,8 +54,14 @@ struct CpuBackend {
         args.timings = output.timings;
         return args;
     }
-    static void count3(const Count3Call& call, const CountOutput& output) { cucount::cpu::count3(args(call, output)); }
-    static void count3close(const Count3Call& call, const CountOutput& output) { cucount::cpu::count3close(args(call, output)); }
+    static void count3(const Count3Call& call, const CountOutput& output) {
+        const TargetPin pin(call.isa.c_str());
+        cucount::cpu::count3(args(call, output));
+    }
+    static void count3close(const Count3Call& call, const CountOutput& output) {
+        const TargetPin pin(call.isa.c_str());
+        cucount::cpu::count3close(args(call, output));
+    }
 };
 
 }  // namespace
@@ -77,12 +83,14 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           py::arg("sattrs") = SelectionAttrs_py(),
           py::arg("spattrs") = SplitAttrs_py(),
           py::arg("nthreads") = 1,
+          py::arg("isa") = "",
           py::arg("float32") = false,
           py::arg("scatter") = "scalar",
           py::arg("symmetric") = false,
           py::arg("return_timings") = false,
           "Pair counts on the CPU with the same signature and named-channel\n"
-          "output as cucountlib.cuda.count2; nthreads means CPU threads.\n"
+          "output as cucountlib.cuda.count2; nthreads means CPU threads,\n"
+          "isa pins a Highway target for the call ('' for the automatic one).\n"
           "Every ordered pair is counted, matching the CUDA backend, so an\n"
           "autocorrelation counts each pair twice and includes self-pairs.\n"
           "symmetric declares such an autocorrelation (the same particles\n"
@@ -90,13 +98,15 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
 
     def_triplet_counts<CpuBackend>(m,
           "Factorized triplet counts on the CPU, with the same signature and\n"
-          "output as cucountlib.cuda.count3; nthreads means CPU threads.\n"
+          "output as cucountlib.cuda.count3; nthreads means CPU threads and\n"
+          "isa pins a Highway target for the call ('' for the automatic one).\n"
           "ells lists the projections (ell1, ell2, m) to accumulate, as\n"
           "count3close takes them. symmetric declares catalogues 2 and 3 the\n"
           "same particles: with the same binning, selection and mesh on both\n"
           "legs, the histograms of the leg (1, 3) then serve both.",
           "Close triplet counts on the CPU, with the same signature and output\n"
-          "as cucountlib.cuda.count3close; nthreads means CPU threads and\n"
+          "as cucountlib.cuda.count3close; nthreads means CPU threads, isa\n"
+          "pins a Highway target for the call ('' for the automatic one) and\n"
           "close_pair picks the search strategy, as on CUDA.");
 
     m.def("set_target", &set_target, py::arg("name") = "",

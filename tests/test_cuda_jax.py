@@ -159,3 +159,20 @@ def test_count2_ffi_keeps_its_settings_under_jit():
     assert_matches(both[0], wants[0])
     assert_matches(both[1], wants[1])
     assert_matches(cached, wants[0])
+
+
+def test_ffi_tuning_on_cuda():
+    """The CUDA backend takes nthreads 1, the one GPU of an FFI call, and refuses more GPUs and the CPU keys."""
+    cats = [box_catalog(seed, 1000) for seed in (63, 64)]
+    battrs = BinAttrs(s=np.linspace(1., 100., 11))
+    nparticles = [Particles(*cat) for cat in cats]
+    want = count2(*nparticles, battrs=battrs, mattrs=MeshAttrs(*nparticles, battrs=battrs), backend='cpu')['weight']
+
+    with jax.default_device(GPUS[0]):
+        jparticles = [cj.Particles(*cat) for cat in cats]
+        kw = dict(battrs=battrs, mattrs=cj.MeshAttrs(*jparticles, battrs=battrs), backend='cuda')
+        assert_matches(cj.count2(*jparticles, tuning={'nthreads': 1}, **kw)['weight'], want)
+        with pytest.raises(ValueError, match='one GPU'):
+            cj.count2(*jparticles, tuning={'nthreads': 2}, **kw)
+        with pytest.raises(ValueError, match='unknown keys'):
+            cj.count2(*jparticles, tuning={'isa': 'AVX2'}, **kw)

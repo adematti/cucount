@@ -46,12 +46,6 @@ namespace cpu {
 // The entry point
 // ---------------------------------------------------------------------------
 
-// How the histogram is written back. No CUDA counterpart: it is a CPU tuning
-// knob, not part of what a request asks for. Scalar adds the pairs in range
-// one by one, through the pair buffer; BinMajor accumulates a per-lane
-// replicated histogram, flushed once per primary cell.
-enum class ScatterKind { Scalar, BinMajor };
-
 // What count2 needs: the shared request bundle, plus what this backend runs
 // it with. Plain descriptors holding borrowed pointers into
 // buffers the caller keeps alive for the duration of the call.

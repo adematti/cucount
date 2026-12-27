@@ -168,6 +168,8 @@ PYBIND11_MODULE(cuda, m) {
         py::arg("return_timings") = false);
 
     def_triplet_counts<CudaBackend>(m,
-        "Take three particle catalogs, run factorized 3-point counts on the GPU and return numpy arrays",
-        "Take three particle catalogs, run 3-point close counts on the GPU and return numpy arrays");
+        "Take three particle catalogs, run factorized 3-point counts on the GPU and return numpy arrays; "
+        "nthreads means GPUs, and isa, a CPU tuning key, is ignored",
+        "Take three particle catalogs, run 3-point close counts on the GPU and return numpy arrays; "
+        "nthreads means GPUs, and isa, a CPU tuning key, is ignored");
 }

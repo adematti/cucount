@@ -11,7 +11,9 @@
 // device allocations out of is accepted and ignored: the CPU paths allocate
 // their own per-thread buffers. Keeping it in the signature, its size given by
 // the same *_scratch_size functions, means the jax frontend can call either
-// module through one code path.
+// module through one code path. In turn, these handlers alone read the CPU
+// tuning of a request: its threads, its Highway target, and for count2 the
+// precision of the geometry and the scatter of the histogram.
 
 #include <algorithm>
 
@@ -40,8 +42,8 @@ ffi::Error count2Impl(F64Buffer positions1, F64Buffer values1, F64Buffer positio
         const CountLayout layout = get_count2_layout(request.index_value[0], request.index_value[1],
                                                       request.attrs.battrs, request.attrs.spattrs);
         std::fill_n(args.out, layout.names.size() * layout.size, 0.);
-        Count2Tuning tuning;
-        tuning.symmetric = request.symmetric;
+        const Count2Tuning tuning{request.symmetric, request.float32, request.scatter};
+        const TargetPin pin(request.isa.data());
         if (layout.size) count2(args, tuning);
         return ffi::Error::Success();
     });
@@ -69,6 +71,7 @@ ffi::Error count3_handler(F64Buffer positions1, F64Buffer values1, F64Buffer pos
         const CountLayout layout = get_count3_layout(request.attrs.battrs12, request.attrs.battrs13,
                                                       request.attrs.battrs23, request.attrs.ells);
         std::fill_n(args.out, layout.names.size() * layout.size, 0.);
+        const TargetPin pin(request.isa.data());
         if (layout.size) Run(args);
         return ffi::Error::Success();
     });
