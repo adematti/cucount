@@ -1028,7 +1028,7 @@ void SphericalBessels(int ell, double s, const double* k, size_t nk, double* out
             closed = hn::Set(d, 5.) * (hn::Set(d, 2.) * invx2 - hn::Set(d, 21.) * invx4) * cos +
                      (invx - hn::Set(d, 45.) * invx3 + hn::Set(d, 105.) * invx2 * invx3) * sin;
         }
-        hn::StoreN(hn::IfThenElse(hn::Lt(x, hn::Set(d, BESSEL_XMIN)), series, closed), d, out + ik, nactive);
+        hn::StoreN(hn::IfThenElse(hn::Lt(x, hn::Set(d, pairmath::BESSEL_XMIN)), series, closed), d, out + ik, nactive);
     }
 }
 

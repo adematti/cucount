@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_COUNT3_BATCH_
-#define _CUCOUNT_COUNT3_BATCH_
+#pragma once
 
 // Triplet counts as matrix products, shared by the CPU and CUDA backends, and
 // the Pbar recursion, which serves count3close too.
@@ -39,7 +38,7 @@
 
 
 // The blocks (ell1, part1) x (ell2, part2) of order m, part 0 for cos, 1 for sin.
-#define COUNT3_NBLOCKS (4 * MMAX_SIZE * MMAX_SIZE * MMAX_SIZE)
+constexpr int COUNT3_NBLOCKS = 4 * MMAX_SIZE * MMAX_SIZE * MMAX_SIZE;
 
 inline size_t count3_block_index(int m, int ell1, int part1, int ell2, int part2) {
     return ((static_cast<size_t>(m) * MMAX_SIZE + static_cast<size_t>(ell1)) * 2 + static_cast<size_t>(part1)) * MMAX_SIZE * 2
@@ -448,5 +447,3 @@ inline void count3_contract(const Count3Batch& batch, const Count3PoleLayout& la
         }
     }
 }
-
-#endif  // _CUCOUNT_COUNT3_BATCH_

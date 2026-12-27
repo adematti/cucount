@@ -1,8 +1,7 @@
 // What the CUDA extensions share (cuda/src/bind.cu, cuda/src/ffi_bind.cu) on
 // top of the kernels.
 
-#ifndef _CUCOUNT_CUCOUNT_
-#define _CUCOUNT_CUCOUNT_
+#pragma once
 
 #include "common.h"
 #include "mesh.h"
@@ -26,5 +25,3 @@ inline void set_meshes(const Particles* particles, const MeshAttrs* mattrs, cons
 
 }  // namespace cuda
 }  // namespace cucount
-
-#endif

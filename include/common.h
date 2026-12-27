@@ -1,36 +1,35 @@
-#ifndef _CUCOUNT_COMMON_
-#define _CUCOUNT_COMMON_
+#pragma once
 
 #include <stdlib.h>
 
 // The floating-point type of positions, weights and counts.
-typedef double FLOAT;
+using FLOAT = double;
 
 
-#define NDIM 3
-#define MAX_NMESH 3  // 3-pt correlation function at maximum
-#define MAX_NBIN 3  // maximum number of binning dimensions
-#define MAX_POLE 8
-#define DTORAD 0.017453292519943295 // x deg = x*DTORAD rad
+constexpr int NDIM = 3;
+constexpr int MAX_NMESH = 3;  // 3-pt correlation function at maximum
+constexpr int MAX_NBIN = 3;  // maximum number of binning dimensions
+constexpr int MAX_POLE = 8;
+constexpr double DTORAD = 0.017453292519943295;  // x deg = x*DTORAD rad
 // The highest multipole of a leg of a triplet count, and the number of
 // multipoles (or azimuthal orders) up to it.
-#define ELLMAX 7
-#define MMAX_SIZE (ELLMAX + 1)
+constexpr int ELLMAX = 7;
+constexpr int MMAX_SIZE = ELLMAX + 1;
 
 
 // Logging levels
-typedef enum {LOG_LEVEL_DEBUG, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LOG_LEVEL_ERROR} LogLevel;
+enum LogLevel {LOG_LEVEL_DEBUG, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LOG_LEVEL_ERROR};
 
 // Declare the global logging level as extern
 extern LogLevel global_log_level;
 
 void log_message(LogLevel level, const char *format, ...);
 
-typedef enum {MESH_NONE, MESH_CARTESIAN, MESH_ANGULAR} MESH_TYPE;
-typedef enum {VAR_NONE, VAR_S, VAR_MU, VAR_RP, VAR_PI, VAR_THETA, VAR_POLE, VAR_K} VAR_TYPE;
-typedef enum {LOS_NONE, LOS_FIRSTPOINT, LOS_ENDPOINT, LOS_MIDPOINT, LOS_X, LOS_Y, LOS_Z} LOS_TYPE;
-typedef enum {SPLIT_NONE, SPLIT_JACKKNIFE} SPLIT_TYPE;
-typedef enum {BIN_CUSTOM, BIN_LIN, BIN_LOG} BIN_TYPE;
+enum MESH_TYPE {MESH_NONE, MESH_CARTESIAN, MESH_ANGULAR};
+enum VAR_TYPE {VAR_NONE, VAR_S, VAR_MU, VAR_RP, VAR_PI, VAR_THETA, VAR_POLE, VAR_K};
+enum LOS_TYPE {LOS_NONE, LOS_FIRSTPOINT, LOS_ENDPOINT, LOS_MIDPOINT, LOS_X, LOS_Y, LOS_Z};
+enum SPLIT_TYPE {SPLIT_NONE, SPLIT_JACKKNIFE};
+enum BIN_TYPE {BIN_CUSTOM, BIN_LIN, BIN_LOG};
 
 // How the CPU count2 kernel writes its histogram back; the CUDA backend has no
 // counterpart, as this is a CPU tuning knob, not part of what a request asks
@@ -40,20 +39,20 @@ typedef enum {BIN_CUSTOM, BIN_LIN, BIN_LOG} BIN_TYPE;
 enum class ScatterKind { Scalar, BinMajor };
 
 
-typedef struct {
+struct IndexValue {
     // To check/modify when adding new weighting scheme
     size_t start_split, size_split, start_spin, size_spin, start_individual_weight, size_individual_weight, start_bitwise_weight, size_bitwise_weight,
     start_negative_weight, size_negative_weight, size;
-} IndexValue;
+};
 
 
-#define MAX_NWEIGHT 4
+constexpr int MAX_NWEIGHT = 4;
 
 // The particles of one catalogue in the cells of a mesh, on either backend
 // (set_mesh of cuda/src/mesh.cu and cpu/include/mesh.h): those of cell icell
 // are cumnparticles[icell] to cumnparticles[icell + 1], each with its
 // position, its position on the unit sphere and index_value.size values.
-typedef struct {
+struct Mesh {
     size_t size;  // cells
     size_t total_nparticles;
     size_t *cumnparticles;  // size + 1 offsets
@@ -61,20 +60,20 @@ typedef struct {
     FLOAT *positions;
     FLOAT *values;  // split labels, spin components, individual, bitwise and negative weights, in this order
     IndexValue index_value;
-} Mesh;
+};
 
 
 // Particles
-typedef struct {
+struct Particles {
     size_t size;
     FLOAT *spositions;  // positions on the sphere
     FLOAT *positions;
     FLOAT *values;  // split labels, spin components, individual, bitwise and negative weights, in this order
     IndexValue index_value;
-} Particles; // Particles
+};
 
 
-typedef struct {
+struct BinAttrs {
     VAR_TYPE var[MAX_NBIN];
     LOS_TYPE los[MAX_NBIN];
     BIN_TYPE bin[MAX_NBIN];
@@ -83,44 +82,44 @@ typedef struct {
     size_t shape[MAX_NBIN], asize[MAX_NBIN];
     size_t size;
     size_t ndim;  // binning dimensionality (e.g. 1D or 2D)
-} BinAttrs;
+};
 
 
-typedef struct {
+struct SelectionAttrs {
     VAR_TYPE var[MAX_NBIN];
     FLOAT min[MAX_NBIN], max[MAX_NBIN];
     FLOAT smin[MAX_NBIN], smax[MAX_NBIN];
     size_t ndim;
-} SelectionAttrs;
+};
 
 
-typedef struct {
+struct SplitAttrs {
     SPLIT_TYPE mode;
     size_t nsplits;
     size_t size;
-} SplitAttrs;
+};
 
 
-typedef struct {
+struct MeshAttrs {
     size_t meshsize[NDIM];
     FLOAT boxsize[NDIM];
     FLOAT boxcenter[NDIM];
     FLOAT smax;
     MESH_TYPE type;
     bool periodic;
-} MeshAttrs;
+};
 
 
-typedef struct {
+struct BitwiseWeight {
     FLOAT default_value;
     FLOAT nrealizations;
     int noffset;
     size_t p_nbits;
     FLOAT *p_correction_nbits;
-} BitwiseWeight;
+};
 
 
-typedef struct {
+struct AngularWeight {
     FLOAT *sep[MAX_NBIN];        // points if !sep_is_edges; edges if sep_is_edges
     bool sep_is_edges[MAX_NBIN]; // false: length shape[i]; true: length shape[i] + 1
     BIN_TYPE bin[MAX_NBIN];
@@ -128,15 +127,15 @@ typedef struct {
     size_t shape[MAX_NBIN];      // interpolation: nsep; binned: nbins
     size_t size;
     size_t ndim;
-} AngularWeight;
+};
 
 
 // To check/modify when adding new weighting scheme
-typedef struct {
+struct WeightAttrs {
     size_t spin[MAX_NMESH];
     BitwiseWeight bitwise;
     AngularWeight angular;
-} WeightAttrs;
+};
 
 
 // Inline (rather than defined in a CUDA-linked TU) so the CUDA-free
@@ -171,6 +170,3 @@ inline IndexValue get_index_value(int size_split, int size_spin, int size_indivi
     }
     return index_value;
 }
-
-
-#endif //_CUCOUNT_COMMON_

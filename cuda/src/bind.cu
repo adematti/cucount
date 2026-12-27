@@ -4,6 +4,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <exception>
@@ -45,7 +46,7 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
 {
     int ngpus = 1;
     CUDA_CHECK(cudaGetDeviceCount(&ngpus));
-    ngpus = MIN(nthreads, ngpus);
+    ngpus = std::min(nthreads, ngpus);
     const size_t size = output.size, nparticles1 = catalogues[0].size;
     std::vector<std::vector<FLOAT>> device_counts_host(ngpus);
     std::vector<std::array<double, 2>> device_timings(ngpus, {0., 0.});
@@ -84,7 +85,7 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
                 for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
                     free_device_particles(&device_particles[icatalogue], &membuffer);
 
-                FLOAT* device_counts = static_cast<FLOAT*>(my_device_malloc(size * sizeof(FLOAT), &membuffer));
+                FLOAT* device_counts = static_cast<FLOAT *>(my_device_malloc(size * sizeof(FLOAT), &membuffer));
                 CUDA_CHECK(cudaMemsetAsync(device_counts, 0, size * sizeof(FLOAT), stream));
                 count(device_counts, meshes, &membuffer, stream);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -108,8 +109,8 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
     }
     if (output.timings) {
         for (int device = 0; device < ngpus; ++device) {
-            output.timings[0] = MAX(output.timings[0], device_timings[device][0]);
-            output.timings[1] = MAX(output.timings[1], device_timings[device][1]);
+            output.timings[0] = std::max(output.timings[0], device_timings[device][0]);
+            output.timings[1] = std::max(output.timings[1], device_timings[device][1]);
         }
     }
 }

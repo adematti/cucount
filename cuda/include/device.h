@@ -3,9 +3,9 @@
 // count, with the copies of the particles and attrs to it (cuda/src/common.cu).
 // include/common.h holds the types both backends share.
 
-#ifndef _CUCOUNT_DEVICE_
-#define _CUCOUNT_DEVICE_
+#pragma once
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,15 +13,6 @@
 #include <cuda_runtime.h>
 
 #include "common.h"
-
-#define MAX(a, b) (((a) > (b)) ? (a) : (b))
-#define MIN(a, b) (((a) < (b)) ? (a) : (b))
-
-
-#define atomicAddSizet(address, val)                            \
-    (sizeof(size_t) == 4 ?                                      \
-        atomicAdd((unsigned int*)(address), (unsigned int)(val)) \
-      : atomicAdd((unsigned long long*)(address), (unsigned long long)(val)))
 
 
 // Throws std::runtime_error for a CUDA call that fails, so that the count
@@ -35,13 +26,6 @@
             throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" +           \
                                      std::to_string(__LINE__) + ": " + cudaGetErrorString(err)); \
         }                                                                                       \
-    } while (0)
-
-#define CONFIGURE_KERNEL_LAUNCH(kernel, nblocks_var, nthreads_var, buffer) \
-    do { \
-        cudaOccupancyMaxPotentialBlockSize(&(nblocks_var), &(nthreads_var), kernel, 0, 0); \
-        if (buffer->nblocks) {nblocks_var = MIN(buffer->nblocks, nblocks_var); nthreads_var = MIN(buffer->nthreads_per_block, nthreads_var);}; \
-        log_message(LOG_LEVEL_DEBUG, "Configured kernel with %d blocks and %d threads per block.\n", (nblocks_var), (nthreads_var)); \
     } while (0)
 
 
@@ -72,6 +56,27 @@ struct DeviceMemoryBuffer {
     ~DeviceMemoryBuffer();
 };
 
+// The launch of kernel: the blocks and threads per block of the largest
+// occupancy, at most those of the buffer.
+template <typename Kernel>
+void configure_kernel_launch(Kernel kernel, int &nblocks, int &nthreads_per_block, const DeviceMemoryBuffer *buffer)
+{
+    cudaOccupancyMaxPotentialBlockSize(&nblocks, &nthreads_per_block, kernel, 0, 0);
+    if (buffer->nblocks) {
+        nblocks = static_cast<int>(std::min<size_t>(buffer->nblocks, nblocks));
+        nthreads_per_block = static_cast<int>(std::min<size_t>(buffer->nthreads_per_block, nthreads_per_block));
+    }
+    log_message(LOG_LEVEL_DEBUG, "Configured kernel with %d blocks and %d threads per block.\n", nblocks, nthreads_per_block);
+}
+
+// atomicAdd on a size_t, which CUDA has no overload for, through the
+// unsigned long long of the same size: returns the value before the addition.
+__device__ inline size_t atomic_add_size(size_t *address, size_t value)
+{
+    static_assert(sizeof(size_t) == sizeof(unsigned long long), "size_t is not 64-bit");
+    return atomicAdd(reinterpret_cast<unsigned long long *>(address), static_cast<unsigned long long>(value));
+}
+
 
 void* my_device_malloc(size_t nbytes, DeviceMemoryBuffer* buffer);
 
@@ -96,5 +101,3 @@ size_t weight_attrs_scratch_size(const WeightAttrs &wattrs);
 
 }  // namespace cuda
 }  // namespace cucount
-
-#endif

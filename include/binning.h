@@ -3,8 +3,7 @@
 // small log grids attrs.h leaves BIN_CUSTOM. No pybind11 here, so that the
 // CPU kernels can include it.
 
-#ifndef _CUCOUNT_BINNING_
-#define _CUCOUNT_BINNING_
+#pragma once
 
 #include <cmath>
 #include <cstddef>
@@ -28,5 +27,3 @@ inline bool is_log(const double* array, const size_t size) {
     }
     return true;
 }
-
-#endif  // _CUCOUNT_BINNING_

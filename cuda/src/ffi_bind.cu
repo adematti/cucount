@@ -21,8 +21,8 @@ using namespace cucount_ffi;
 
 namespace {
 
-#define MAX_NBLOCKS 256
-#define MAX_NTHREADS_PER_BLOCK 512
+constexpr int MAX_NBLOCKS = 256;
+constexpr int MAX_NTHREADS_PER_BLOCK = 512;
 
 using RequestBytes = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
 

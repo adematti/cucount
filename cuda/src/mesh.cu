@@ -18,7 +18,7 @@ __global__ void count_particles_kernel(const MeshAttrs mattrs, const Particles p
         if ((index_value.size_individual_weight) && (particles.values[i * index_value.size + index_value.start_individual_weight] == 0.)) continue;
         const FLOAT *position = &(particles.positions[NDIM * i]);
         particle_cell[i] = cucount::meshmath::cell_index(mattrs, position);
-        atomicAddSizet(&(counts[particle_cell[i]]), 1);
+        atomic_add_size(&counts[particle_cell[i]], 1);
     }
 }
 
@@ -41,7 +41,7 @@ __global__ void fill_particles_kernel(const Particles particles, const size_t *p
         for (size_t axis = 0; axis < NDIM; axis++) sposition[axis] = position[axis] / r;
 
         const size_t icell = particle_cell[i];
-        const size_t local_index = atomicAddSizet(&(counts[icell]), 1);
+        const size_t local_index = atomic_add_size(&counts[icell], 1);
         const size_t offset = mesh.cumnparticles[icell] + local_index;
 
         for (size_t axis = 0; axis < NDIM; axis++) {
@@ -62,18 +62,18 @@ __global__ void fill_particles_kernel(const Particles particles, const size_t *p
 Mesh set_mesh(const Particles &particles, const MeshAttrs &mattrs, DeviceMemoryBuffer *buffer, cudaStream_t stream) {
 
     int nblocks, nthreads_per_block;
-    CONFIGURE_KERNEL_LAUNCH(count_particles_kernel, nblocks, nthreads_per_block, buffer);
+    configure_kernel_launch(count_particles_kernel, nblocks, nthreads_per_block, buffer);
 
     Mesh mesh = {};
     mesh.index_value = particles.index_value;
     mesh.size = cucount::meshmath::mesh_ncells(mattrs);
-    size_t *particle_cell = (size_t*) my_device_malloc(particles.size * sizeof(size_t), buffer);
-    size_t *counts = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
+    size_t *particle_cell = static_cast<size_t *>(my_device_malloc(particles.size * sizeof(size_t), buffer));
+    size_t *counts = static_cast<size_t *>(my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer));
     CUDA_CHECK(cudaMemsetAsync(counts, 0, (mesh.size + 1) * sizeof(size_t), stream));
-    mesh.cumnparticles = (size_t*) my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer);
-    mesh.positions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
-    mesh.spositions = (FLOAT*) my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer);
-    mesh.values = (FLOAT*) my_device_malloc(particles.index_value.size * particles.size * sizeof(FLOAT), buffer);
+    mesh.cumnparticles = static_cast<size_t *>(my_device_malloc((mesh.size + 1) * sizeof(size_t), buffer));
+    mesh.positions = static_cast<FLOAT *>(my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer));
+    mesh.spositions = static_cast<FLOAT *>(my_device_malloc(NDIM * particles.size * sizeof(FLOAT), buffer));
+    mesh.values = static_cast<FLOAT *>(my_device_malloc(particles.index_value.size * particles.size * sizeof(FLOAT), buffer));
     count_particles_kernel<<<nblocks, nthreads_per_block, 0, stream>>>(mattrs, particles, particle_cell, counts);
     exclusive_scan_size_t_device(counts, mesh.cumnparticles, mesh.size + 1, buffer, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_LAYOUT_
-#define _CUCOUNT_LAYOUT_
+#pragma once
 
 // The output layouts shared by the CUDA and CPU bindings, which give the
 // named weight channels a count produces and the shape of its result, and the
@@ -157,7 +156,7 @@ inline Count2PoleLayout make_count2_pole_layout(const IndexValue index_value1,
 // ---------------------------------------------------------------------------
 
 // The layout has at most MMAX_SIZE multipoles per leg, which bounds its number of projections.
-#define COUNT3_MAX_NPROJS (MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1))
+constexpr int COUNT3_MAX_NPROJS = MMAX_SIZE * MMAX_SIZE * (2 * ELLMAX + 1);
 
 // Which multipoles each leg of a triplet count projects onto, how many real
 // spherical-harmonic coefficients that is per leg, and how many survive the
@@ -281,5 +280,3 @@ inline CountLayout get_count3_layout(const BinAttrs& battrs12,
 
     return {{"weight"}, std::move(shape), size};
 }
-
-#endif  // _CUCOUNT_LAYOUT_

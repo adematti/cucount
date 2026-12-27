@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_ARGS_
-#define _CUCOUNT_ARGS_
+#pragma once
 
 // What an entry point is asked to count, bundled: the mesh, the binning, the
 // weighting, the selections and the splits. Shared by both backends, so the
@@ -63,5 +62,3 @@ struct Count3Attrs {
     // leg (1, 3) then serve the leg (1, 2) too (count3_same_legs).
     bool symmetric = false;
 };
-
-#endif  // _CUCOUNT_ARGS_

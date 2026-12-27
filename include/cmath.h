@@ -6,8 +6,7 @@
 // one-source home for the math where correctness bugs hide; each backend keeps
 // its own parallelization idiom around it.
 
-#ifndef _CUCOUNT_CMATH_
-#define _CUCOUNT_CMATH_
+#pragma once
 
 // CUCOUNT_EXEC_CHECK_DISABLE, before a __host__ __device__ template that a
 // kernel instantiates with device-only callables, silences nvcc's warning that
@@ -28,7 +27,7 @@
 #if defined(__CUDA_ARCH__)
 #define CUCOUNT_POPCOUNT(x) __popcll(x)
 #else
-#define CUCOUNT_POPCOUNT(x) __builtin_popcountll((unsigned long long)(x))
+#define CUCOUNT_POPCOUNT(x) __builtin_popcountll(static_cast<unsigned long long>(x))
 #endif
 
 // Loop unrolling hint: meaningful under nvcc, silently absent on the host.
@@ -98,9 +97,7 @@ CUCOUNT_HOST_DEVICE inline void set_legendre(Float *legendre_cache, int ellmin, 
 }
 
 
-#ifndef BESSEL_XMIN
-#define BESSEL_XMIN 0.1
-#endif
+constexpr double BESSEL_XMIN = 0.1;
 
 // Spherical Bessel j_ell(x), even ell up to 4; series expansion below
 // BESSEL_XMIN where the closed forms lose precision to cancellation.
@@ -205,7 +202,7 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
 
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float dot3(const Float *position1, const Float *position2) {
-    Float dot = (Float)0.;
+    Float dot = static_cast<Float>(0.);
     for (size_t axis = 0; axis < 3; axis++) {
         dot += position1[axis] * position2[axis];
     }
@@ -217,7 +214,7 @@ CUCOUNT_HOST_DEVICE inline Float dot3(const Float *position1, const Float *posit
 // reinterpreted, copied rather than cast on the host to respect aliasing.
 CUCOUNT_HOST_DEVICE inline long get_packed_long(const double *value) {
 #if defined(__CUDA_ARCH__)
-    return *((const long *)value);
+    return *reinterpret_cast<const long *>(value);
 #else
     long packed;
     memcpy(&packed, value, sizeof(long));
@@ -325,14 +322,14 @@ CUCOUNT_HOST_DEVICE inline int get_sep_bin_index(
 
     if (bin == BIN_LIN) {
         const double step = sep[1] - sep[0];
-        int ibin = (int)floor((value - min) / step);
+        int ibin = static_cast<int>(floor((value - min) / step));
         return (ibin >= 0 && ibin < nbins) ? ibin : -1;
     }
 
     if (bin == BIN_LOG) {
         if (value <= 0.) return -1;
         const double logstep = log(sep[1] / sep[0]);
-        int ibin = (int)floor(log(value / min) / logstep);
+        int ibin = static_cast<int>(floor(log(value / min) / logstep));
         return (ibin >= 0 && ibin < nbins) ? ibin : -1;
     }
 
@@ -407,14 +404,14 @@ CUCOUNT_HOST_DEVICE inline int angular_weight_index(
         return get_sep_bin_index(
             costheta,
             angular.sep[idim],
-            (int) angular.shape[idim],
+            static_cast<int>(angular.shape[idim]),
             angular.bin[idim],
             true);
     }
     return get_interp_sep_index(
         costheta,
         angular.sep[idim],
-        (int) angular.shape[idim],
+        static_cast<int>(angular.shape[idim]),
         angular.bin[idim],
         frac);
 }
@@ -446,7 +443,7 @@ CUCOUNT_HOST_DEVICE inline double angular_weight_at(
 
         CUCOUNT_UNROLL
         for (int idim = 0; idim < ND; idim++) {
-            idx = idx * (size_t) angular.shape[idim] + (size_t) i0[idim];
+            idx = idx * static_cast<size_t>(angular.shape[idim]) + static_cast<size_t>(i0[idim]);
         }
 
         return angular.weight[idx];
@@ -471,7 +468,7 @@ CUCOUNT_HOST_DEVICE inline double angular_weight_at(
                     : (1. - frac[idim]);
             }
 
-            idx = idx * (size_t) angular.shape[idim] + (size_t) ibin;
+            idx = idx * static_cast<size_t>(angular.shape[idim]) + static_cast<size_t>(ibin);
         }
 
         result += wcorner * angular.weight[idx];
@@ -509,29 +506,29 @@ CUCOUNT_HOST_DEVICE inline double lookup_angular_weight(
 // spherical-harmonic basis the factorized triplet counts project onto.
 // ---------------------------------------------------------------------------
 
-// Written out as common.h's MIN(1, MAX(-1, x)), which the CPU side does not
-// see.
+// x clamped to [-1, 1], written out so that the host and the device run the
+// same comparisons.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline Float clamp_unit(Float x) {
-    Float lower = ((Float)-1. > x) ? (Float)-1. : x;
-    return ((Float)1. < lower) ? (Float)1. : lower;
+    Float lower = (static_cast<Float>(-1.) > x) ? static_cast<Float>(-1.) : x;
+    return (static_cast<Float>(1.) < lower) ? static_cast<Float>(1.) : lower;
 }
 
 
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline void normalize3(Float *out, const Float *x) {
-    Float norm = (Float)0.;
+    Float norm = static_cast<Float>(0.);
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) norm += x[icoord] * x[icoord];
     norm = sqrt(norm);
 
-    if (norm > (Float)0.) {
+    if (norm > static_cast<Float>(0.)) {
         CUCOUNT_UNROLL
         for (int icoord = 0; icoord < 3; icoord++) out[icoord] = x[icoord] / norm;
     }
     else {
         CUCOUNT_UNROLL
-        for (int icoord = 0; icoord < 3; icoord++) out[icoord] = (Float)0.;
+        for (int icoord = 0; icoord < 3; icoord++) out[icoord] = static_cast<Float>(0.);
     }
 }
 
@@ -551,17 +548,17 @@ CUCOUNT_HOST_DEVICE inline void build_local_frame(const Float *ez_in,
                                                   Float local_frame[3][3]) {
     Float ref[3];
 
-    if (fabs((double)ez_in[2]) < 0.9) {
-        ref[0] = (Float)0.; ref[1] = (Float)0.; ref[2] = (Float)1.;
+    if (fabs(static_cast<double>(ez_in[2])) < 0.9) {
+        ref[0] = static_cast<Float>(0.); ref[1] = static_cast<Float>(0.); ref[2] = static_cast<Float>(1.);
     }
     else {
-        ref[0] = (Float)1.; ref[1] = (Float)0.; ref[2] = (Float)0.;
+        ref[0] = static_cast<Float>(1.); ref[1] = static_cast<Float>(0.); ref[2] = static_cast<Float>(0.);
     }
 
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) local_frame[0][icoord] = ez_in[icoord];
 
-    Float projection = (Float)0.;
+    Float projection = static_cast<Float>(0.);
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) projection += ref[icoord] * local_frame[0][icoord];
 
@@ -594,23 +591,23 @@ CUCOUNT_HOST_DEVICE inline void build_los_frame(const Float *sposition1, LOS_TYP
     CUCOUNT_UNROLL
     for (int i = 0; i < 3; i++) {
         CUCOUNT_UNROLL
-        for (int j = 0; j < 3; j++) local_frame[i][j] = (Float)0.;
+        for (int j = 0; j < 3; j++) local_frame[i][j] = static_cast<Float>(0.);
     }
 
     if (los == LOS_X) {
-        local_frame[0][0] = (Float)1.;
-        local_frame[1][1] = (Float)1.;
-        local_frame[2][2] = (Float)1.;
+        local_frame[0][0] = static_cast<Float>(1.);
+        local_frame[1][1] = static_cast<Float>(1.);
+        local_frame[2][2] = static_cast<Float>(1.);
     }
     else if (los == LOS_Y) {
-        local_frame[0][1] = (Float)1.;
-        local_frame[1][2] = (Float)1.;
-        local_frame[2][0] = (Float)1.;
+        local_frame[0][1] = static_cast<Float>(1.);
+        local_frame[1][2] = static_cast<Float>(1.);
+        local_frame[2][0] = static_cast<Float>(1.);
     }
     else if (los == LOS_Z) {
-        local_frame[0][2] = (Float)1.;
-        local_frame[1][0] = (Float)1.;
-        local_frame[2][1] = (Float)1.;
+        local_frame[0][2] = static_cast<Float>(1.);
+        local_frame[1][0] = static_cast<Float>(1.);
+        local_frame[2][1] = static_cast<Float>(1.);
     }
     else {
         build_local_frame(sposition1, local_frame);
@@ -627,12 +624,12 @@ CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, 
                                                   Float *mu, Float *x, Float *y, Float *rho) {
     Float rhat[3];
     CUCOUNT_UNROLL
-    for (int icoord = 0; icoord < 3; icoord++) rhat[icoord] = (r == (Float)0.) ? local_frame[0][icoord] : diff[icoord] / r;
-    Float cosine = (Float)0.;
+    for (int icoord = 0; icoord < 3; icoord++) rhat[icoord] = (r == static_cast<Float>(0.)) ? local_frame[0][icoord] : diff[icoord] / r;
+    Float cosine = static_cast<Float>(0.);
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) cosine += rhat[icoord] * local_frame[0][icoord];
     *mu = clamp_unit(cosine);
-    Float transverse_x = (Float)0., transverse_y = (Float)0.;
+    Float transverse_x = static_cast<Float>(0.), transverse_y = static_cast<Float>(0.);
     CUCOUNT_UNROLL
     for (int icoord = 0; icoord < 3; icoord++) {
         transverse_x += rhat[icoord] * local_frame[1][icoord];
@@ -640,8 +637,8 @@ CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, 
     }
     *x = transverse_x;
     *y = transverse_y;
-    const Float sin2 = (Float)1. - (*mu) * (*mu);
-    *rho = sqrt((sin2 > (Float)0.) ? sin2 : (Float)0.);
+    const Float sin2 = static_cast<Float>(1.) - (*mu) * (*mu);
+    *rho = sqrt((sin2 > static_cast<Float>(0.)) ? sin2 : static_cast<Float>(0.));
 }
 
 
@@ -718,5 +715,3 @@ CUCOUNT_HOST_DEVICE inline double get_triplet_weight(const double *value1, const
 
 }  // namespace pairmath
 }  // namespace cucount
-
-#endif  // _CUCOUNT_CMATH_

@@ -5,8 +5,7 @@
 //
 // Written with the ternaries of common.h's MIN and MAX, which only the CUDA
 // sources see (the compiler turns them into integer min / max instructions).
-#ifndef _CUCOUNT_MESH_MATH_
-#define _CUCOUNT_MESH_MATH_
+#pragma once
 
 #include "cmath.h"
 
@@ -55,8 +54,8 @@ CUCOUNT_HOST_DEVICE inline double wrap_angle(double phi) {
 // The cell of a position along one axis of a cartesian mesh.
 CUCOUNT_HOST_DEVICE inline int cartesian_axis_index(const MeshAttrs &mattrs, int axis, const double *position) {
     double offset = mattrs.boxcenter[axis] - mattrs.boxsize[axis] / 2;
-    int index = (int)floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]);
-    return mesh_axis_index(index, (int)mattrs.meshsize[axis], mattrs.periodic);
+    int index = static_cast<int>(floor((position[axis] - offset) * mattrs.meshsize[axis] / mattrs.boxsize[axis]));
+    return mesh_axis_index(index, static_cast<int>(mattrs.meshsize[axis]), mattrs.periodic);
 }
 
 
@@ -71,8 +70,8 @@ CUCOUNT_HOST_DEVICE inline size_t cartesian_cell_index(const MeshAttrs &mattrs, 
 // The cell of (cos theta, phi) on an angular mesh, meshsize[0] cells in
 // cos theta by meshsize[1] in phi.
 CUCOUNT_HOST_DEVICE inline size_t angular_cell_index(const MeshAttrs &mattrs, double cth, double phi) {
-    int icth = (cth == 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
-    int iphi = (int)(0.5 * wrap_angle(phi) / M_PI * mattrs.meshsize[1]);
+    int icth = (cth == 1) ? (static_cast<int>(mattrs.meshsize[0]) - 1) : static_cast<int>(0.5 * (1 + cth) * mattrs.meshsize[0]);
+    int iphi = static_cast<int>(0.5 * wrap_angle(phi) / M_PI * mattrs.meshsize[1]);
     return iphi + icth * mattrs.meshsize[1];
 }
 
@@ -107,8 +106,8 @@ CUCOUNT_HOST_DEVICE inline size_t cell_index(const MeshAttrs &mattrs, const doub
 // periodic axis that the window wraps all the way round is swept once, else
 // a cell would be visited twice.
 CUCOUNT_HOST_DEVICE inline void set_cartesian_axis_bounds(int axis, int index, const MeshAttrs &mattrs, int *bounds) {
-    int meshsize = (int)mattrs.meshsize[axis];
-    int delta = (int)ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize);
+    int meshsize = static_cast<int>(mattrs.meshsize[axis]);
+    int delta = static_cast<int>(ceil(mattrs.smax / mattrs.boxsize[axis] * meshsize));
 
     bounds[2 * axis] = index - delta;
     bounds[2 * axis + 1] = index + delta;
@@ -134,11 +133,11 @@ CUCOUNT_HOST_DEVICE inline void set_cartesian_bounds(const double *position, con
 // particle of the cell (icth, iphi): bounds[0..1] in cos theta, bounds[2..3]
 // in phi (before wrapping). On an angular mesh, smax is cos(theta_max).
 CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, const MeshAttrs &mattrs, int *bounds) {
-    double theta = acos(-1.0 + 2.0 * ((double)(icth + 0.5)) / mattrs.meshsize[0]);
-    double th_hi = acos(-1.0 + 2.0 * ((double)(icth + 0.0)) / mattrs.meshsize[0]);
-    double th_lo = acos(-1.0 + 2.0 * ((double)(icth + 1.0)) / mattrs.meshsize[0]);
-    double phi_hi = 2 * M_PI * ((double)(iphi + 1.0) / mattrs.meshsize[1]);
-    double phi_lo = 2 * M_PI * ((double)(iphi + 0.0) / mattrs.meshsize[1]);
+    double theta = acos(-1.0 + 2.0 * (icth + 0.5) / mattrs.meshsize[0]);
+    double th_hi = acos(-1.0 + 2.0 * (icth + 0.0) / mattrs.meshsize[0]);
+    double th_lo = acos(-1.0 + 2.0 * (icth + 1.0) / mattrs.meshsize[0]);
+    double phi_hi = 2 * M_PI * ((iphi + 1.0) / mattrs.meshsize[1]);
+    double phi_lo = 2 * M_PI * ((iphi + 0.0) / mattrs.meshsize[1]);
     double theta_max = acos(mattrs.smax);
 
     double cth_max, cth_min;
@@ -149,13 +148,13 @@ CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, cons
         // its argument and would describe a spurious southern cap instead.
         cth_max = (th_lo < theta_max) ? 1. : cos(th_lo - theta_max);
         bounds[2] = 0;
-        bounds[3] = (int)mattrs.meshsize[1] - 1;
+        bounds[3] = static_cast<int>(mattrs.meshsize[1]) - 1;
     }
     else if (th_lo < theta_max) {
         cth_min = (th_hi + theta_max > M_PI) ? -1. : cos(th_hi + theta_max);
         cth_max = 1;
         bounds[2] = 0;
-        bounds[3] = (int)mattrs.meshsize[1] - 1;
+        bounds[3] = static_cast<int>(mattrs.meshsize[1]) - 1;
     }
     else {
         double dphi;
@@ -175,12 +174,12 @@ CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, cons
         if (dphi < M_PI) {
             double phi_min = phi_lo - dphi;
             double phi_max = phi_hi + dphi;
-            bounds[2] = (int)floor(0.5 * phi_min / M_PI * mattrs.meshsize[1]);
-            bounds[3] = (int)floor(0.5 * phi_max / M_PI * mattrs.meshsize[1]);
+            bounds[2] = static_cast<int>(floor(0.5 * phi_min / M_PI * mattrs.meshsize[1]));
+            bounds[3] = static_cast<int>(floor(0.5 * phi_max / M_PI * mattrs.meshsize[1]));
         }
         else {
             bounds[2] = 0;
-            bounds[3] = (int)mattrs.meshsize[1] - 1;
+            bounds[3] = static_cast<int>(mattrs.meshsize[1]) - 1;
         }
     }
 
@@ -189,11 +188,11 @@ CUCOUNT_HOST_DEVICE inline void set_angular_cell_bounds(int icth, int iphi, cons
     cth_min = (cth_min > cth_box_min) ? cth_min : cth_box_min;
     cth_max = (cth_max < cth_box_max) ? cth_max : cth_box_max;
 
-    bounds[0] = (int)(0.5 * (1 + cth_min) * mattrs.meshsize[0]);
-    bounds[1] = (int)(0.5 * (1 + cth_max) * mattrs.meshsize[0]);
+    bounds[0] = static_cast<int>(0.5 * (1 + cth_min) * mattrs.meshsize[0]);
+    bounds[1] = static_cast<int>(0.5 * (1 + cth_max) * mattrs.meshsize[0]);
 
     if (bounds[0] < 0) bounds[0] = 0;
-    if (bounds[1] >= (int)mattrs.meshsize[0]) bounds[1] = (int)mattrs.meshsize[0] - 1;
+    if (bounds[1] >= static_cast<int>(mattrs.meshsize[0])) bounds[1] = static_cast<int>(mattrs.meshsize[0]) - 1;
 }
 
 
@@ -204,8 +203,8 @@ CUCOUNT_HOST_DEVICE inline void set_angular_bounds(const double *sposition, cons
     double phi = atan2(sposition[1], sposition[0]);
     if (phi < 0) phi += 2 * M_PI;
 
-    int icth = (cth >= 1) ? ((int)mattrs.meshsize[0] - 1) : (int)(0.5 * (1 + cth) * mattrs.meshsize[0]);
-    int iphi = (int)(0.5 * phi / M_PI * mattrs.meshsize[1]);
+    int icth = (cth >= 1) ? (static_cast<int>(mattrs.meshsize[0]) - 1) : static_cast<int>(0.5 * (1 + cth) * mattrs.meshsize[0]);
+    int iphi = static_cast<int>(0.5 * phi / M_PI * mattrs.meshsize[1]);
     set_angular_cell_bounds(icth, iphi, mattrs, bounds);
 }
 
@@ -270,11 +269,11 @@ CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, s
     CellWindow window;
     window.bounds[4] = window.bounds[5] = 0;
     if (mattrs.type == MESH_ANGULAR) {
-        set_angular_cell_bounds((int)(icell / mattrs.meshsize[1]), (int)(icell % mattrs.meshsize[1]), mattrs, window.bounds);
+        set_angular_cell_bounds(static_cast<int>(icell / mattrs.meshsize[1]), static_cast<int>(icell % mattrs.meshsize[1]), mattrs, window.bounds);
     }
     else {
         for (int axis = NDIM - 1; axis >= 0; axis--) {
-            set_cartesian_axis_bounds(axis, (int)(icell % mattrs.meshsize[axis]), mattrs, window.bounds);
+            set_cartesian_axis_bounds(axis, static_cast<int>(icell % mattrs.meshsize[axis]), mattrs, window.bounds);
             icell /= mattrs.meshsize[axis];
         }
     }
@@ -289,13 +288,13 @@ CUCOUNT_HOST_DEVICE inline CellWindow get_cell_window(const MeshAttrs &mattrs, s
 // run faster.
 CUCOUNT_HOST_DEVICE inline size_t get_cell_offset(const MeshAttrs &mattrs, int axis, int index) {
     if (mattrs.type == MESH_ANGULAR) {
-        if (axis == 0) return (size_t)index * mattrs.meshsize[1];
-        if (axis == 1) return (size_t)wrap_periodic_int(index, (int)mattrs.meshsize[1]);
+        if (axis == 0) return static_cast<size_t>(index) * mattrs.meshsize[1];
+        if (axis == 1) return static_cast<size_t>(wrap_periodic_int(index, static_cast<int>(mattrs.meshsize[1])));
         return 0;
     }
     size_t stride = 1;
     for (int faster = axis + 1; faster < NDIM; faster++) stride *= mattrs.meshsize[faster];
-    return (size_t)wrap_periodic_int(index, (int)mattrs.meshsize[axis]) * stride;
+    return static_cast<size_t>(wrap_periodic_int(index, static_cast<int>(mattrs.meshsize[axis]))) * stride;
 }
 
 
@@ -364,5 +363,3 @@ CUCOUNT_HOST_DEVICE inline bool is_selected_pair(const double *sposition1, const
 
 }  // namespace meshmath
 }  // namespace cucount
-
-#endif  // _CUCOUNT_MESH_MATH_

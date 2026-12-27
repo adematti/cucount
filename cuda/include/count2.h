@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_COUNT2_
-#define _CUCOUNT_COUNT2_
+#pragma once
 
 #include "device.h"
 #include "cmath.h"
@@ -83,5 +82,3 @@ __device__ inline void for_each_candidate(
 
 }  // namespace cuda
 }  // namespace cucount
-
-#endif

@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_COUNT3_
-#define _CUCOUNT_COUNT3_
+#pragma once
 
 #include "device.h"
 #include "args.h"
@@ -33,5 +32,3 @@ size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1);
 
 }  // namespace cuda
 }  // namespace cucount
-
-#endif

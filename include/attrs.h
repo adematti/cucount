@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_ATTRS_
-#define _CUCOUNT_ATTRS_
+#pragma once
 
 // The Python-facing attribute classes (BinAttrs, SelectionAttrs, WeightAttrs,
 // MeshAttrs, SplitAttrs, Particles) and their helpers, in host C++ over the
@@ -284,7 +283,7 @@ struct BinAttrs_py {
             battrs.bin[i] = BIN_CUSTOM;
             if (is_linear(battrs.array[i], battrs.asize[i], step[i])) {
                 battrs.bin[i] = BIN_LIN;
-            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > (FLOAT)0.) && is_log(battrs.array[i], battrs.asize[i])) {
+            } else if ((sizes[i] > 1000) && (battrs.array[i][0] > static_cast<FLOAT>(0.)) && is_log(battrs.array[i], battrs.asize[i])) {
                 battrs.bin[i] = BIN_LOG;
             }
         }
@@ -418,7 +417,7 @@ struct WeightAttrs_py {
                 }
 
                 py::buffer_info weight_info = angular_weight.request();
-                if (weight_info.ndim < 1 || weight_info.ndim > (int) MAX_NBIN) {
+                if (weight_info.ndim < 1 || weight_info.ndim > MAX_NBIN) {
                     throw std::invalid_argument(
                         "'angular.weight' must have ndim between 1 and MAX_NBIN");
                 }
@@ -449,7 +448,7 @@ struct WeightAttrs_py {
                     angular_sep_is_edges.push_back(sep_is_edges);
                 }
 
-                if ((ssize_t) angular_sep.size() != weight_info.ndim) {
+                if (static_cast<ssize_t>(angular_sep.size()) != weight_info.ndim) {
                     throw std::invalid_argument(
                         has_sep
                             ? "'angular.sep' must contain one 1D array per weight dimension"
@@ -460,7 +459,7 @@ struct WeightAttrs_py {
                     const ssize_t expected =
                         sep_is_edges ? weight_info.shape[i] + 1 : weight_info.shape[i];
 
-                    if ((ssize_t) angular_sep[i].size() != expected) {
+                    if (static_cast<ssize_t>(angular_sep[i].size()) != expected) {
                         throw std::invalid_argument(
                             sep_is_edges
                                 ? "Each 'angular.edges[i]' must have length weight.shape(i) + 1"
@@ -542,7 +541,7 @@ struct WeightAttrs_py {
                 if (sep && nbins >= 1) {
                     if (is_linear(sep, nbins + 1, sep[1] - sep[0])) {
                         wattrs.angular.bin[i] = BIN_LIN;
-                    } else if ((nbins > 1000) && (sep[0] > (FLOAT)0.) && is_log(sep, nbins + 1)) {
+                    } else if ((nbins > 1000) && (sep[0] > static_cast<FLOAT>(0.)) && is_log(sep, nbins + 1)) {
                         wattrs.angular.bin[i] = BIN_LOG;
                     }
                 }
@@ -845,5 +844,3 @@ inline void register_attrs(py::module_ &m) {
 
     m.def("setup_logging", &setup_logging, "Set the global logging level (debug, info, warn, error)");
 }
-
-#endif  // _CUCOUNT_ATTRS_

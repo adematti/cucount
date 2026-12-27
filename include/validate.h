@@ -9,8 +9,7 @@
 // request (a selection on another variable, a multipole axis on one triplet
 // leg only).
 
-#ifndef _CUCOUNT_VALIDATE_
-#define _CUCOUNT_VALIDATE_
+#pragma once
 
 #include <stdexcept>
 #include <string>
@@ -112,5 +111,3 @@ inline void validate_count3(const Count3Attrs& attrs, const bool close) {
             throw std::invalid_argument("count3close: the (2, 3) triplet axis bins in s or theta only");
     }
 }
-
-#endif  // _CUCOUNT_VALIDATE_

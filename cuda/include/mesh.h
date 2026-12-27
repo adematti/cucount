@@ -1,5 +1,4 @@
-#ifndef _CUCOUNT_MESH_
-#define _CUCOUNT_MESH_
+#pragma once
 
 #include "device.h"
 
@@ -19,5 +18,3 @@ size_t exclusive_scan_scratch_size(size_t n);
 
 }  // namespace cuda
 }  // namespace cucount
-
-#endif

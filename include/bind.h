@@ -7,8 +7,7 @@
 //     static void count3close(const Count3Call& call, const CountOutput& output);
 // def_triplet_counts<Backend> then defines count3 and count3close in its module.
 
-#ifndef _CUCOUNT_BIND_
-#define _CUCOUNT_BIND_
+#pragma once
 
 #include <algorithm>
 #include <array>
@@ -64,7 +63,7 @@ py::object run_counts(const CountLayout& layout, const bool return_timings, Coun
     }
     py::dict result;
     for (size_t iweight = 0; iweight < layout.names.size(); ++iweight) {
-        py::array_t<double> channel({(ssize_t)layout.size}, {(ssize_t)sizeof(double)},
+        py::array_t<double> channel({static_cast<ssize_t>(layout.size)}, {static_cast<ssize_t>(sizeof(double))},
                                     counts.data() + iweight * layout.size, counts);
         result[layout.names[iweight].c_str()] = channel.attr("reshape")(layout.shape);
     }
@@ -155,5 +154,3 @@ void def_triplet_counts(py::module_& m, const char* count3_doc, const char* coun
           py::arg("isa") = "",
           py::arg("return_timings") = false);
 }
-
-#endif  // _CUCOUNT_BIND_

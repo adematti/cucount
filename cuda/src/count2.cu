@@ -173,7 +173,7 @@ __global__ void reduce_add_kernel(
     size_t stride = gridDim.x * blockDim.x;
 
     for (; i < csize; i += stride) {
-        FLOAT sum = (FLOAT)0.;
+        FLOAT sum = static_cast<FLOAT>(0.);
         for (size_t iblock = 0; iblock < nblocks; iblock++) {
             sum += block_counts[iblock * csize + i];
         }
@@ -187,17 +187,13 @@ __global__ void reduce_add_kernel(
 // ============================================================================
 
 // The largest histograms per block count2 keeps, those that fit in the L2 cache.
-static const size_t BLOCK_HISTOGRAMS_MAX_BYTES = (size_t)8 << 20;
+constexpr size_t BLOCK_HISTOGRAMS_MAX_BYTES = 8 << 20;
 
 void count2(const Count2Args& args)
 {
     int nblocks, nthreads_per_block;
 
-    CONFIGURE_KERNEL_LAUNCH(
-        count2_kernel,
-        nblocks,
-        nthreads_per_block,
-        args.buffer);
+    configure_kernel_launch(count2_kernel, nblocks, nthreads_per_block, args.buffer);
 
     Count2PoleLayout layout = make_count2_pole_layout(
         args.mesh1.index_value,
@@ -229,7 +225,7 @@ void count2(const Count2Args& args)
     // cache, where the atomics are resolved; beyond, the blocks add to the
     // args.out directly, rather than to histograms in memory.
     const bool block_histograms = nblocks * csize * sizeof(FLOAT) <= BLOCK_HISTOGRAMS_MAX_BYTES;
-    FLOAT *block_counts = block_histograms ? (FLOAT *)my_device_malloc(nblocks * csize * sizeof(FLOAT), args.buffer) : NULL;
+    FLOAT *block_counts = block_histograms ? static_cast<FLOAT *>(my_device_malloc(nblocks * csize * sizeof(FLOAT), args.buffer)) : nullptr;
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -274,7 +270,7 @@ size_t count2_scratch_size(const Count2Attrs &attrs, const IndexValue &index_val
     const size_t csize = make_count2_pole_layout(index_value1, index_value2, attrs.battrs, attrs.spattrs).csize;
     // The histograms per block, whatever number of blocks up to nblocks the launch settles on
     return bin_attrs_scratch_size(attrs.battrs) + weight_attrs_scratch_size(attrs.wattrs)
-           + MIN(nblocks * csize * sizeof(FLOAT), BLOCK_HISTOGRAMS_MAX_BYTES);
+           + std::min(nblocks * csize * sizeof(FLOAT), BLOCK_HISTOGRAMS_MAX_BYTES);
 }
 
 }  // namespace cuda

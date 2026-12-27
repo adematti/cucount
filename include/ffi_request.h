@@ -13,8 +13,7 @@
 // attrs.h zero their structs before filling them: padding and unused slots
 // then encode to zeros.
 
-#ifndef _CUCOUNT_FFI_REQUEST_
-#define _CUCOUNT_FFI_REQUEST_
+#pragma once
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -170,7 +169,7 @@ public:
     }
 
     void append(const void* data, size_t size) {
-        const uint8_t* begin = static_cast<const uint8_t*>(data);
+        const uint8_t* begin = static_cast<const uint8_t *>(data);
         bytes.insert(bytes.end(), begin, begin + size);
     }
 };
@@ -352,5 +351,3 @@ inline void register_requests(py::module_& m) {
 }
 
 }  // namespace cucount_ffi
-
-#endif  // _CUCOUNT_FFI_REQUEST_

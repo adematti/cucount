@@ -2,8 +2,7 @@
 // cuda/src/ffi_bind.cu): the catalogue buffers as Particles, the handler
 // signatures, the decoding of a call's request and the capsules.
 
-#ifndef _CUCOUNT_FFI_HANDLER_
-#define _CUCOUNT_FFI_HANDLER_
+#pragma once
 
 #include <exception>
 #include <type_traits>
@@ -63,9 +62,7 @@ template <typename Handler>
 py::capsule encapsulate(Handler* handler) {
     static_assert(std::is_invocable_r_v<XLA_FFI_Error*, Handler, XLA_FFI_CallFrame*>,
                   "an FFI call must have the signature XLA_FFI_Error*(XLA_FFI_CallFrame*)");
-    return py::capsule(reinterpret_cast<void*>(handler));
+    return py::capsule(reinterpret_cast<void *>(handler));
 }
 
 }  // namespace cucount_ffi
-
-#endif  // _CUCOUNT_FFI_HANDLER_

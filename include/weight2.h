@@ -8,8 +8,7 @@
 // histogram on the CPU, and its own spherical Bessel functions of k s:
 // bessel.set(ell, s) before the ik = 0..nk-1 calls bessel(ik).
 
-#ifndef _CUCOUNT_WEIGHT2_
-#define _CUCOUNT_WEIGHT2_
+#pragma once
 
 #include <string.h>
 
@@ -41,11 +40,11 @@ CUCOUNT_HOST_DEVICE inline int get_split_targets(const double *value1, const dou
     const long split1 = get_split_label(value1, index_value1);
     const long split2 = get_split_label(value2, index_value2);
     if (split2 == split1) {
-        split_targets[0] = (size_t)split1;
+        split_targets[0] = static_cast<size_t>(split1);
         return 1;
     }
-    split_targets[0] = (size_t)spattrs.nsplits + (size_t)split1;
-    split_targets[1] = (size_t)spattrs.nsplits * 2 + (size_t)split2;
+    split_targets[0] = static_cast<size_t>(spattrs.nsplits) + static_cast<size_t>(split1);
+    split_targets[1] = static_cast<size_t>(spattrs.nsplits) * 2 + static_cast<size_t>(split2);
     return 2;
 }
 
@@ -116,8 +115,8 @@ CUCOUNT_HOST_DEVICE inline void accumulate_pair(Add &&add, Bessel &&bessel, size
     const double pair_weight = get_pair_weight(sposition1, sposition2, value1, value2, index_value1, index_value2, wattrs);
     double weight[MAX_NWEIGHT];
     const size_t wsize = set_spin_weights(pair_weight, sposition1, sposition2,
-                                          index_value1.size_spin ? &value1[index_value1.start_spin] : (const double *)NULL, (int)wattrs.spin[0],
-                                          index_value2.size_spin ? &value2[index_value2.start_spin] : (const double *)NULL, (int)wattrs.spin[1],
+                                          index_value1.size_spin ? &value1[index_value1.start_spin] : nullptr, static_cast<int>(wattrs.spin[0]),
+                                          index_value2.size_spin ? &value2[index_value2.start_spin] : nullptr, static_cast<int>(wattrs.spin[1]),
                                           weight);
 
     if (layout.tail == Count2Tail::Plain) {
@@ -125,7 +124,7 @@ CUCOUNT_HOST_DEVICE inline void accumulate_pair(Add &&add, Bessel &&bessel, size
         return;
     }
     double legendre_cache[MAX_POLE + 1];
-    set_legendre(legendre_cache, (int)layout.ells[0], (int)layout.ells[layout.nells - 1], layout.ells_even ? 2 : 1, mu, mu2);
+    set_legendre(legendre_cache, static_cast<int>(layout.ells[0]), static_cast<int>(layout.ells[layout.nells - 1]), layout.ells_even ? 2 : 1, mu, mu2);
     if (layout.tail == Count2Tail::Pole) {
         for (size_t ill = 0; ill < layout.nells; ill++) {
             const size_t ell = layout.ells[ill];
@@ -135,7 +134,7 @@ CUCOUNT_HOST_DEVICE inline void accumulate_pair(Add &&add, Bessel &&bessel, size
     }
     else if (layout.tail == Count2Tail::KPole) {
         for (size_t ill = 0; ill < layout.nells; ill++) {
-            const int ell = (int)layout.ells[ill];
+            const int ell = static_cast<int>(layout.ells[ill]);
             // (-1)^(ell / 2), the i^ell of the plane-wave expansion.
             const double legendre_factor = (((ell / 2) & 1) ? -1.0 : 1.0) * (2 * ell + 1) * legendre_cache[ell];
             bessel.set(ell, s);
@@ -201,9 +200,9 @@ CUCOUNT_HOST_DEVICE inline void add_weight2(Add &&add, Bessel &&bessel,
         else if (var == VAR_THETA) value = acos(clamp_unit(dot3(sposition1, sposition2))) / DTORAD;
         else if (var == VAR_PI) value = mu * s;
         else if (var == VAR_RP) value = (s2 <= 0.) ? 0. : sqrt(s2 - s2 * mu2);
-        const int ibin_loc = get_sep_bin_index(value, battrs.array[idim], (int)battrs.shape[idim], battrs.bin[idim], true, var == VAR_MU);
+        const int ibin_loc = get_sep_bin_index(value, battrs.array[idim], static_cast<int>(battrs.shape[idim]), battrs.bin[idim], true, var == VAR_MU);
         if (ibin_loc < 0) return;
-        ibin = ibin * (size_t)battrs.shape[idim] + (size_t)ibin_loc;
+        ibin = ibin * static_cast<size_t>(battrs.shape[idim]) + static_cast<size_t>(ibin_loc);
     }
     accumulate_pair(add, bessel, ibin, s, mu, mu2, sposition1, sposition2, value1, value2,
                     index_value1, index_value2, wattrs, spattrs, layout);
@@ -211,5 +210,3 @@ CUCOUNT_HOST_DEVICE inline void add_weight2(Add &&add, Bessel &&bessel,
 
 }  // namespace pairmath
 }  // namespace cucount
-
-#endif  // _CUCOUNT_WEIGHT2_
