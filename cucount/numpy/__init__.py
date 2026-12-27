@@ -701,7 +701,7 @@ def _mesh_reach(sattrs=None, battrs=None):
     return mesh_type, mesh_smax
 
 
-def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, mesh_cls, backend=None):
+def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, backend=None):
     """
     Return the meshes of the three catalogues of a close-triplet count, building those not given.
 
@@ -723,10 +723,8 @@ def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, mesh_cls, backe
         Binnings of the legs (1, 2), (1, 3) and (2, 3); the last may be None.
     close_pair : tuple
         Close pair of the search, (1, 2), (1, 3) or (2, 3).
-    mesh_cls : type
-        Class of the meshes to build.
     backend : str, optional
-        Backend the built meshes are sized for.
+        Backend the built meshes are sized for, 'cuda' or 'cpu'.
     """
     legs = [(1, 2), (1, 3), (2, 3)]
     own = {}
@@ -769,7 +767,7 @@ def _close_meshes(particles, mattrs, sattrs, battrs, close_pair, mesh_cls, backe
         if _mesh_reach(leg_sattrs, leg_battrs)[1] is None and (reach['s'] is not None or reach['theta'] is not None):
             name = 's' if reach['s'] is not None else 'theta'
             leg_sattrs, leg_battrs = SelectionAttrs(**{name: (0., reach[name])}), None
-        meshes[icatalogue] = mesh_cls(particles[icatalogue], sattrs=leg_sattrs, battrs=leg_battrs, backend=backend)
+        meshes[icatalogue] = MeshAttrs(particles[icatalogue], sattrs=leg_sattrs, battrs=leg_battrs, backend=backend)
 
     # A mesh narrower than the leg it is walked over drops pairs rather than rejecting them, so the count would come
     # back quietly low. This catches a mesh given by hand, as the ones built above are wide enough.
@@ -803,7 +801,6 @@ class MeshAttrs(object):
     type: str
     periodic: bool
     smax: float
-    _np = np
 
     def __init__(self, *positions, boxsize=None, boxcenter=None, meshsize=None, refine=1., backend=None, battrs=None, sattrs=None, periodic=False):
         """
@@ -857,13 +854,15 @@ class MeshAttrs(object):
             if not nonempty_positions:
                 raise ValueError('<= 1 particles found; cannot infer boxsize')
             axis = tuple(range(len(nonempty_positions[0].shape[:-1])))
+            # The positions are reduced with their own array module, jax.numpy for jax arrays, so that device arrays,
+            # sharded ones included, are reduced where they are; arrays of numpy < 2 have no __array_namespace__
+            xp = getattr(nonempty_positions[0], '__array_namespace__', lambda: np)()
             if mesh_type == 'angular':
-                xp = self._np
                 nonempty_positions = [pos / xp.sqrt((pos**2).sum(axis=-1, keepdims=True)) for pos in nonempty_positions]
                 nonempty_positions = [xp.column_stack((xp.clip(pos[..., 2], -1., 1.), xp.arctan2(pos[..., 1], pos[..., 0]) % (2. * np.pi)))
                                       for pos in nonempty_positions]
-            extent_min = np.array([self._np.min(pos, axis=axis) for pos in nonempty_positions]).min(axis=0)
-            extent_max = np.array([self._np.max(pos, axis=axis) for pos in nonempty_positions]).max(axis=0)
+            extent_min = np.array([xp.min(pos, axis=axis) for pos in nonempty_positions]).min(axis=0)
+            extent_max = np.array([xp.max(pos, axis=axis) for pos in nonempty_positions]).max(axis=0)
             if boxsize is None:
                 boxsize = 1.00001 * (extent_max - extent_min)
             if boxcenter is None:
@@ -900,7 +899,7 @@ class MeshAttrs(object):
                 theta_max = np.arccos(mesh_smax)
                 nside1 = cells_per_smax * (np.pi / theta_max)
                 fsky = boxsize.prod() / (4 * np.pi)
-                nside2 = np.minimum(self._np.sqrt(0.25 * nparticles / fsky), 2048) if nparticles is not None else 2048
+                nside2 = np.minimum(np.sqrt(0.25 * nparticles / fsky), 2048) if nparticles is not None else 2048
                 meshsize = np.maximum(np.minimum(nside1, nside2) * refine, 1).astype(int)
                 meshsize = [meshsize, 2 * meshsize]
             else:
@@ -1454,7 +1453,7 @@ def count3close(*particles: Particles,
     sattrs = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs12, sattrs13, sattrs23)]
     vetos = [SelectionAttrs() if attrs is None else attrs for attrs in (veto12, veto13, veto23)]
     battrs = (battrs12, battrs13, battrs23)
-    mattrs = _close_meshes(particles, (mattrs1, mattrs2, mattrs3), sattrs, battrs, close_pair, MeshAttrs, backend=mode)
+    mattrs = _close_meshes(particles, (mattrs1, mattrs2, mattrs3), sattrs, battrs, close_pair, backend=mode)
 
     cparticles = [_to_c_particles(particle) for particle in particles]
     return _dispatch(mode, 'count3close', (*cparticles, *[mesh._to_c() for mesh in mattrs], *battrs),

@@ -194,8 +194,6 @@ class WeightAttrs(numpy.WeightAttrs):
 @tree_util.register_pytree_node_class
 class MeshAttrs(numpy.MeshAttrs):
 
-    _np = jnp
-
     def __init__(self, *positions, backend=None, **kwargs):
         # Size the mesh for the kernel this frontend will run, which follows jax's platform
         super().__init__(*positions, backend=_resolve_backend(backend), **kwargs)
@@ -558,7 +556,7 @@ def count3close(
     sattrs12, sattrs13, sattrs23, veto12, veto13, veto23 = [SelectionAttrs() if attrs is None else attrs
                                                            for attrs in (sattrs12, sattrs13, sattrs23, veto12, veto13, veto23)]
     mattrs1, mattrs2, mattrs3 = numpy._close_meshes(particles, (mattrs1, mattrs2, mattrs3), (sattrs12, sattrs13, sattrs23),
-                                                    (battrs12, battrs13, battrs23), close_pair, MeshAttrs, backend=backend)
+                                                    (battrs12, battrs13, battrs23), close_pair, backend=_resolve_backend(backend))
 
     _count3close = partial(
         _count3close_no_shard,
