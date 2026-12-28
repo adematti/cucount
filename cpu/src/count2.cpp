@@ -181,7 +181,8 @@ struct PairBuffer {
 // spin projections, one weight per channel. All are computed in vectors.
 enum class PairWeighting { Product, Factors, Spin };
 
-// With RpPi, the two axes are rp and pi in place of s and mu.
+// With RpPi, the two axes are rp and pi in place of s and mu. With LOS_NONE, the
+// line of sight is that of args, chosen for each vector of pairs.
 template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS,
           bool Periodic, ScatterKind SC, PairWeighting Weighting>
 void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
@@ -209,16 +210,16 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
     constexpr bool Buffered = (SC == ScatterKind::Scalar);
     // Swapping the two particles turns mu into -mu, and pi into -pi, exactly, for these lines of
     // sight; the others point to one particle of the pair.
-    constexpr bool SwapFlipsMu = (LOS == LOS_X) || (LOS == LOS_Y) ||
-                                 (LOS == LOS_Z) || (LOS == LOS_MIDPOINT);
+    const LOS_TYPE los = (LOS == LOS_NONE) ? args.config.los : LOS;
+    const bool axis_los = (los == LOS_X) || (los == LOS_Y) || (los == LOS_Z);
+    const bool swap_flips_mu = axis_los || (los == LOS_MIDPOINT);
     // The spins are projected in the frame of the first particle of the pair.
-    bool symmetric = Buffered && SwapFlipsMu && Weighting != PairWeighting::Spin && args.symmetric;
+    bool symmetric = Buffered && swap_flips_mu && Weighting != PairWeighting::Spin && args.symmetric;
     const size_t nsplits = Buffered ? args.nsplits : 0;
     const size_t nhistograms = nsplits ? (args.split_matrix ? nsplits : 3) * nsplits : 1;
 
     // mu is needed for the mu axis and for the multipoles alike.
     constexpr bool NeedMu = ((NDim == 2) && !RpPi) || Poles;
-    constexpr bool AxisLos = (LOS == LOS_X) || (LOS == LOS_Y) || (LOS == LOS_Z);
 
     // Spin channels replace the plain weight, matching the CUDA layout:
     // (plus, cross) for one spinning side, (plus*plus, cross*plus,
@@ -268,13 +269,13 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 
     // Whether no pair of two boxes can be in a bin.
     const auto out_of_reach = [&](const Float lo1[3], const Float hi1[3], const Float lo2[3], const Float hi2[3]) {
-        if constexpr (RpPi && AxisLos) {
+        if (RpPi && axis_los) {
             Float gaps2[3];
             for (int axis = 0; axis < 3; ++axis) {
                 const Float gap = min_axis_separation(lo1, hi1, lo2, hi2, Periodic, boxsize, axis);
                 gaps2[axis] = gap * gap;
             }
-            const Float parallel2 = gaps2[(LOS == LOS_X) ? 0 : (LOS == LOS_Y) ? 1 : 2];
+            const Float parallel2 = gaps2[(los == LOS_X) ? 0 : (los == LOS_Y) ? 1 : 2];
             return parallel2 > pi2_max || gaps2[0] + gaps2[1] + gaps2[2] - parallel2 > rp2_max;
         } else {
             return min_squared_separation(lo1, hi1, lo2, hi2, Periodic, boxsize) > s2_max;
@@ -378,7 +379,7 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                             // across the j vector.
                             auto sx1 = hn::Zero(d), sy1 = hn::Zero(d),
                                  sz1 = hn::Zero(d);
-                            if (LOS == LOS_FIRSTPOINT || with_costheta) {
+                            if (los == LOS_FIRSTPOINT || with_costheta) {
                                 sx1 = hn::Set(d, mesh1.sx[i]);
                                 sy1 = hn::Set(d, mesh1.sy[i]);
                                 sz1 = hn::Set(d, mesh1.sz[i]);
@@ -426,19 +427,19 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 auto first2 = s2;
                                 auto pi = hn::Zero(d);
                                 if constexpr (RpPi) {
-                                    if constexpr (LOS == LOS_Z) {
+                                    if (los == LOS_Z) {
                                         pi = dz;
                                         first2 = dx * dx + dy * dy;
-                                    } else if constexpr (LOS == LOS_X) {
+                                    } else if (los == LOS_X) {
                                         pi = dx;
                                         first2 = dy * dy + dz * dz;
-                                    } else if constexpr (LOS == LOS_Y) {
+                                    } else if (los == LOS_Y) {
                                         pi = dy;
                                         first2 = dx * dx + dz * dz;
                                     } else {
-                                        if constexpr (LOS == LOS_FIRSTPOINT) {
+                                        if (los == LOS_FIRSTPOINT) {
                                             pi = dx * sx1 + dy * sy1 + dz * sz1;
-                                        } else if constexpr (LOS == LOS_ENDPOINT) {
+                                        } else if (los == LOS_ENDPOINT) {
                                             pi = dx * load(&mesh2.sx[j]) + dy * load(&mesh2.sy[j]) + dz * load(&mesh2.sz[j]);
                                         } else {
                                             const auto lx = x2 + x1, ly = y2 + y1, lz = z2 + z1;
@@ -498,12 +499,10 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                     return BinLinear::Index(d, value, value, mubins);
                                 };
                                 const auto bin_second = [&](auto value) HWY_ATTR {
-                                    if constexpr (Buffered && SwapFlipsMu) {
-                                        if (swap) {
-                                            const auto binned = index_second(hn::Neg(value));
-                                            in_bins_swapped = hn::And(in_bins, binned.in_bins);
-                                            ibin_swapped = ibin * hn::Set(di, static_cast<Index>(mubins.nbins)) + binned.ibin;
-                                        }
+                                    if (swap_flips_mu && swap) {
+                                        const auto binned = index_second(hn::Neg(value));
+                                        in_bins_swapped = hn::And(in_bins, binned.in_bins);
+                                        ibin_swapped = ibin * hn::Set(di, static_cast<Index>(mubins.nbins)) + binned.ibin;
                                     }
                                     const auto binned = index_second(value);
                                     in_bins = hn::And(in_bins, binned.in_bins);
@@ -520,19 +519,19 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 if constexpr (NeedMu) {
                                     hn::VFromD<decltype(d)> numerator;
                                     hn::VFromD<decltype(d)> denominator;
-                                    if constexpr (LOS == LOS_Z) {
+                                    if (los == LOS_Z) {
                                         numerator = dz;
                                         denominator = s;
-                                    } else if constexpr (LOS == LOS_X) {
+                                    } else if (los == LOS_X) {
                                         numerator = dx;
                                         denominator = s;
-                                    } else if constexpr (LOS == LOS_Y) {
+                                    } else if (los == LOS_Y) {
                                         numerator = dy;
                                         denominator = s;
-                                    } else if constexpr (LOS == LOS_FIRSTPOINT) {
+                                    } else if (los == LOS_FIRSTPOINT) {
                                         numerator = dx * sx1 + dy * sy1 + dz * sz1;
                                         denominator = s;
-                                    } else if constexpr (LOS == LOS_ENDPOINT) {
+                                    } else if (los == LOS_ENDPOINT) {
                                         const auto sx2 =
                                             load(&mesh2.sx[j]);
                                         const auto sy2 =
@@ -679,47 +678,32 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 // These turn the runtime configuration into template parameters; Highway's
 // own dispatch picks the SIMD target outside them.
 
-template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS,
-          bool Periodic>
-static void DispatchScatter(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
-                            const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
-                            const BinSpec<Float>& mubins) {
-    // BinMajor serves the product of the individual weights only: the other requests always take Scalar.
-    // Multipoles with the plain weighting go through the pair buffer, nells
-    // entries per pair; `if constexpr` keeps BinMajor out of the Poles build.
-    const bool with_factors = (args.bitwise_weights1 && args.bitwise_weights2) ||
-                              (args.negative_weights1 && args.negative_weights2) || args.angular_weight ||
-                              args.select_s || args.select_theta;
-    if (args.spin1 || args.spin2) {
-        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
-                   ScatterKind::Scalar, PairWeighting::Spin>(args, mesh1, mesh2, sbins, mubins);
-        return;
-    }
-    if (with_factors) {
-        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
-                   ScatterKind::Scalar, PairWeighting::Factors>(args, mesh1, mesh2, sbins, mubins);
-        return;
-    }
-    if constexpr (!Poles) {
-        if (args.config.scatter == ScatterKind::BinMajor && !args.nsplits) {
-            Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
-                       ScatterKind::BinMajor, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
-            return;
-        }
-    }
-    Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
-               ScatterKind::Scalar, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
-}
-
-template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS>
+template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS, ScatterKind SC, PairWeighting Weighting>
 static void DispatchPeriodic(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                              const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
                              const BinSpec<Float>& mubins) {
     if (args.mattrs.periodic) {
-        DispatchScatter<Float, NDim, Poles, RpPi, SBin, LOS, true>(args, mesh1, mesh2, sbins, mubins);
+        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, true, SC, Weighting>(args, mesh1, mesh2, sbins, mubins);
     } else {
-        DispatchScatter<Float, NDim, Poles, RpPi, SBin, LOS, false>(args, mesh1, mesh2, sbins, mubins);
+        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, false, SC, Weighting>(args, mesh1, mesh2, sbins, mubins);
     }
+}
+
+// The product of the individual weights. BinMajor serves it only, without
+// splits: the other requests always take Scalar. Multipoles go through the pair
+// buffer, nells entries per pair; `if constexpr` keeps BinMajor out of the
+// Poles build.
+template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS>
+static void DispatchScatter(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
+                            const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
+                            const BinSpec<Float>& mubins) {
+    if constexpr (!Poles) {
+        if (args.config.scatter == ScatterKind::BinMajor && !args.nsplits) {
+            DispatchPeriodic<Float, NDim, Poles, RpPi, SBin, LOS, ScatterKind::BinMajor, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
+            return;
+        }
+    }
+    DispatchPeriodic<Float, NDim, Poles, RpPi, SBin, LOS, ScatterKind::Scalar, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
 }
 
 // Internal: every part defines its own.
@@ -779,19 +763,30 @@ void Count2Part(const Count2KernelArgs& args) {
         args.bitwise_weights2, args.nbitwise, args.negative_weights2, args.split2, args.nthreads);
     timer.meshed();
 
+    const bool with_factors = (args.bitwise_weights1 && args.bitwise_weights2) ||
+                              (args.negative_weights1 && args.negative_weights2) || args.angular_weight ||
+                              args.select_s || args.select_theta;
+    // Next to the cost of these weights, that of choosing the line of sight for
+    // each vector is small, and one more template parameter doubles the time and
+    // memory to compile the kernel.
     // Without mu, LOS_Z stands in for every line of sight.
-    if (!kNeedMu || args.config.los == LOS_Z) {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
+    constexpr LOS_TYPE kAnyLos = kNeedMu ? LOS_NONE : LOS_Z;
+    if (args.spin1 || args.spin2) {
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, kAnyLos, ScatterKind::Scalar, PairWeighting::Spin>(args, mesh1, mesh2, sbins, mubins);
+    } else if (with_factors) {
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, kAnyLos, ScatterKind::Scalar, PairWeighting::Factors>(args, mesh1, mesh2, sbins, mubins);
+    } else if (!kNeedMu || args.config.los == LOS_Z) {
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_X) {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_Y) {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_FIRSTPOINT) {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_ENDPOINT) {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
     } else {
-        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, kNDim, kPoles, kRpPi, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
     }
 
     timer.write(args.timings);
