@@ -1521,7 +1521,7 @@ def count3(*particles: Particles,
         of each :math:`(\\ell_1, \\ell_2)` (:func:`poles_to_ells`).
     spattrs : SplitAttrs, optional
         With mode 'matrix', one histogram per triplet of split labels: the counts have three leading axes of size ``nsplits``,
-        for the labels of the particles of catalogs 1, 2 and 3. CPU backend only.
+        for the labels of the particles of catalogs 1, 2 and 3.
     nthreads : int, optional
         Deprecated: number of GPUs within the same node to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.

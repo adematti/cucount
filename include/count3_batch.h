@@ -115,6 +115,12 @@ inline bool count3_same_legs(const Count3Attrs& attrs) {
 }
 
 
+// The labels of the particles that have histograms of their own, 1 without splits.
+inline size_t get_count3_nsplits(const Count3Attrs& attrs) {
+    return (attrs.spattrs.mode == SPLIT_MATRIX) ? attrs.spattrs.nsplits : 1;
+}
+
+
 struct Count3Batch {
     // Per leg, 0 for (1, 2) and 1 for (1, 3): its bins, and the columns of a
     // primary's histogram row (every order). With splits, the separation bins

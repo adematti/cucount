@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from scipy.special import factorial, lpmv
 
-from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs, WeightAttrs,
+from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs, SplitAttrs, WeightAttrs,
                            cpu_available, cpulib, count3, count3close)
 
 from cuda_oracle import compare_backends, needs_cuda
@@ -369,6 +369,37 @@ def test_split_products_match_triplet_sum(same_catalogue, backend):
     particles, kw, cats = _setup(ells=ells, cats=cats, same_catalogue=same_catalogue)
     got = count3(*particles, backend=backend, **kw)['weight']
     assert_matches(got, triplet_reference(cats, E12, E13, ells=ells))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('same_catalogue', [False, True])
+@pytest.mark.parametrize('case', ['plain', 'poles', 'isotropic', 'theta'])
+def test_matrix_splits_match_counts_of_each_label(case, same_catalogue, backend):
+    """One histogram per triplet of labels: the counts of the particles of these labels alone.
+
+    A label that no particle 1 has, or only particles 1 of zero weight, gives zeros. There are enough
+    primaries of some label that the CUDA products are split along the batch.
+    """
+    nsplits, rng = 5, np.random.default_rng(51)
+    cats = [box_catalog(seed, n, 300., offset=(2000., 0., 0.)) for seed, n in [(52, 1500), (53, 80), (54, 70)]]
+    splits = [rng.choice([0, 1, 1, 1, 3, 4], cats[0][1].size)] + [rng.integers(0, nsplits, cat[1].size) for cat in cats[1:]]
+    cats[0][1][splits[0] == 3] = 0.
+    cats[0][1][rng.uniform(size=cats[0][1].size) < 0.2] = 0.
+    if same_catalogue: cats[2], splits[2] = cats[1], splits[1]
+    particles = [Particles(*cat, splits=split) for cat, split in zip(cats, splits)]
+    if same_catalogue: particles[2] = particles[1]
+    edges, projections = np.linspace(10., 200., 6), {'isotropic': [(ell, ell, m) for ell in range(3) for m in range(ell + 1)]}.get(case, None)
+    pole = {'pole': (np.array([0, 1, 2]), 'firstpoint')} if case in ['poles', 'isotropic'] else {}
+    battrs = BinAttrs(theta=np.linspace(0., 8., 6)) if case == 'theta' else BinAttrs(s=edges, **pole)
+    kw = dict(battrs12=battrs, battrs13=battrs, ells=projections, backend=backend, **{f'mattrs{i}': MeshAttrs(*particles, battrs=battrs) for i in [1, 2, 3]})
+    got = count3(*particles, spattrs=SplitAttrs(mode='matrix', nsplits=nsplits), **kw)['weight']
+    assert got.shape[:3] == (nsplits,) * 3
+    want = np.zeros_like(got)
+    for labels in np.ndindex(*got.shape[:3]):
+        selected = [Particles(positions[split == label], weights[split == label]) for (positions, weights), split, label in zip(cats, splits, labels)]
+        if selected[0].size: want[labels] = count3(*selected, **kw)['weight']
+    assert_matches(got, want)
+    assert not np.any(got[[2, 3]]) and all(np.any(got[label]) for label in [0, 1, 4])
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

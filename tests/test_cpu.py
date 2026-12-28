@@ -626,16 +626,17 @@ def test_spin_matches_brute_force(mode, ndim):
         assert np.allclose(got[name], ref, rtol=1e-9, atol=1e-12 * scale), name
 
 
+@pytest.mark.parametrize('backend', ['cpu', pytest.param('cuda', marks=needs_cuda)])
 @pytest.mark.parametrize('axis', ['s', 'theta'])
-def test_spin_of_self_pairs(axis):
-    """The pairs of a particle with itself, in the kernel (s) and the generic path (theta), have a position angle of 0."""
+def test_spin_of_self_pairs(axis, backend):
+    """The pairs of a particle with itself have a position angle of 0: on the CPU, in the kernel (s) and the generic path (theta)."""
     positions, weights, spins = _unit_catalog(3)
     particles = Particles(positions, weights, spin_values=spins)
     # On the sphere, s = 2 sin(theta / 2)
     theta = np.linspace(0., 60., 7)
     edges = 2. * np.sin(np.radians(theta) / 2.)
     battrs = BinAttrs(**({'s': edges} if axis == 's' else {'theta': theta}))
-    got = count2(particles, particles, battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)), backend='cpu')
+    got = count2(particles, particles, battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)), backend=backend)
     plus1, cross1 = _spin_projection(positions, positions, spins[:, None, 0], spins[:, None, 1], 2)
     plus2, cross2 = _spin_projection(positions, positions, spins[None, :, 0], spins[None, :, 1], 2)
     pair_weights = weights[:, None] * weights[None, :]
@@ -1315,9 +1316,10 @@ def test_non_linear_second_axis_matches_brute_force(names, same):
     assert np.allclose(got, want, rtol=1e-9, atol=0)
 
 
+@pytest.mark.parametrize('backend', ['cpu', pytest.param('cuda', marks=needs_cuda)])
 @pytest.mark.parametrize('same', [False, True])
 @pytest.mark.parametrize('ells', [[0, 2, 4], [0]])
-def test_k_pole_matches_brute_force(ells, same):
+def test_k_pole_matches_brute_force(ells, same, backend):
     """(k, pole) has no separation axis: every pair the mesh forms contributes, with same those of a particle with itself too."""
     pos1, w1 = catalog(29, n=200)
     pos2, w2 = (pos1, w1) if same else catalog(30, n=200)
@@ -1325,7 +1327,7 @@ def test_k_pole_matches_brute_force(ells, same):
     kvals = np.linspace(0.01, 0.2, 7)
     battrs = BinAttrs(k=kvals, pole=(np.array(ells), 'firstpoint'))
     mattrs = MeshAttrs(*particles, battrs=battrs)
-    got = count2(*particles, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
+    got = count2(*particles, battrs=battrs, mattrs=mattrs, backend=backend)['weight']
 
     s, mu, _ = pair_geometry(pos1, pos2, 'firstpoint')
     w = w1[:, None] * w2[None, :]

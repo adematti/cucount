@@ -167,10 +167,7 @@ struct CudaBackend {
                           count(args);
                       });
     }
-    static void count3(const Count3Call& call, const CountOutput& output) {
-        if (call.attrs.spattrs.nsplits) throw std::invalid_argument("count3: splits are implemented on the CPU only");
-        run_on_gpus(call, output, cucount::cuda::count3);
-    }
+    static void count3(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3); }
     static void count3close(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3close); }
 };
 

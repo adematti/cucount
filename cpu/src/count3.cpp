@@ -650,7 +650,7 @@ void count3(const Count3Args& args) {
 
     BinAttrs battrs23{};
     const bool with_splits = args.attrs.spattrs.mode == SPLIT_MATRIX;
-    const size_t nsplits = with_splits ? args.attrs.spattrs.nsplits : 1;
+    const size_t nsplits = get_count3_nsplits(args.attrs);
     const Count3PoleLayout layout =
         make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, battrs23, args.attrs.ells);
     const Count3Batch batch = make_count3_batch(layout, args.attrs.battrs12, args.attrs.battrs13, count3_same_legs(args.attrs), nsplits);
