@@ -484,8 +484,9 @@ namespace {
 using pairmath::clamp_unit;
 using pairmath::dot3;
 
-// What a vector store may write past the end of a column.
-constexpr size_t kColumnPadding = HWY_MAX_BYTES / sizeof(double);
+// What a vector store may write past the end of a column, for the longest vectors of any target (2048 bits). HWY_MAX_BYTES is
+// that of the lowest target here, as this part of the file is compiled only once.
+constexpr size_t kColumnPadding = 256 / sizeof(double);
 
 // The most cells of the tables that bin a separation in constant time.
 constexpr size_t kMaxTableCells = 1 << 16;
