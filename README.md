@@ -88,11 +88,11 @@ counts = count2(particles1, particles2, battrs=battrs, backend='cpu')
 `count2`, `count3` and `count3close` are all supported, through the numpy API
 and the JAX one alike. For `count2`: every binning variable (s, mu, rp, pi,
 theta, pole, k) in any combination, every line of sight, the cartesian and
-angular meshes, s and theta selections, jackknife splits, individual weights,
-spin/shear (galaxy-shear and shear-shear channels), and bitwise (PIP),
+angular meshes, s and theta selections, jackknife and matrix splits, individual
+weights, spin/shear (galaxy-shear and shear-shear channels), and bitwise (PIP),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
 theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
-vetoes, and the 3-dimensional angular upweight.
+vetoes, matrix splits (`count3` only), and the 3-dimensional angular upweight.
 
 The CPU backend declines nothing the CUDA one serves. What neither serves --
 multipoles above the kernels' cache, N-dimensional angular weights in `count2`,
@@ -277,6 +277,44 @@ counts = count3close(particles, particles, particles,
 
 For periodic boxes, `count3_analytic(battrs12, battrs13, mattrs)` gives the analytic (random) counts.
 As above, `cucount.jax` provides the same functions for device arrays.
+
+---
+
+## Counts per Pair or Triplet of Labels
+
+With `SplitAttrs(mode='matrix')`, one call returns a separate histogram for each combination of
+particle labels, for instance bins of halo mass. Labels are integers in `[0, nsplits)`, one per
+particle, passed as `splits`; every catalog of the count needs them.
+
+```python
+import numpy as np
+from cucount.numpy import count2, count3, Particles, BinAttrs, SplitAttrs
+
+particles = Particles(positions, weights, splits=labels)
+spattrs = SplitAttrs(mode='matrix', nsplits=nsplits)
+battrs = BinAttrs(s=np.linspace(0., 40., 11))
+
+# DD[i, j]: pairs of a particle 1 of label i and a particle 2 of label j; shape (nsplits, nsplits, 10)
+DD = count2(particles, particles, battrs=battrs, spattrs=spattrs)['weight']
+# DDD[i, j, k]: the same for triplets; shape (nsplits, nsplits, nsplits, 10, 10)
+DDD = count3(particles, particles, particles, battrs12=battrs, battrs13=battrs, spattrs=spattrs)['weight']
+```
+
+The sum over the labels is the count without splits. Weights that depend on the label only can
+therefore be changed after the count, e.g. to vary the parameters of a halo occupation model:
+
+```python
+# The counts of particles with weights multiplied by label_weights[labels]
+reweighted = np.einsum('i,j,ij...->...', label_weights, label_weights, DD)
+```
+
+The size of the output grows as `nsplits**2` for pairs and `nsplits**3` for triplets. For jackknife
+errors, `mode='jackknife'` is lighter: for each split, it only keeps the pairs within the split, and
+those with only the first or only the second particle in it.
+
+The matrix mode is available on both backends, for `count2` (`cucount.numpy` and `cucount.jax`) and
+`count3` (`cucount.numpy` only). `count3close` takes no splits, and the wrapper `cucount.types`,
+described below, only supports the jackknife mode, for `count2`.
 
 ---
 
