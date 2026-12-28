@@ -630,6 +630,7 @@ struct MeshAttrs_py {
 // Helper function for SPLIT_TYPE conversion
 inline SPLIT_TYPE string_to_split_type(const std::string& split_name) {
     if (split_name == "jackknife") return SPLIT_JACKKNIFE;
+    if (split_name == "matrix") return SPLIT_MATRIX;
     if (split_name == "none") return SPLIT_NONE;
     throw std::invalid_argument("Invalid SPLIT_TYPE string: " + split_name);
 }
@@ -671,6 +672,10 @@ struct SplitAttrs_py {
         // Calculate size
         if (mode == SPLIT_JACKKNIFE) {
             size = 3 * nsplits;
+        }
+        // One histogram per ordered pair of labels
+        if (mode == SPLIT_MATRIX) {
+            size = nsplits * nsplits;
         }
     }
 

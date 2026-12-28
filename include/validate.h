@@ -106,6 +106,8 @@ inline void validate_count3(const Count3Attrs& attrs, const bool close) {
             }
         }
     }
+    if (attrs.spattrs.mode != SPLIT_NONE && (close || attrs.spattrs.mode != SPLIT_MATRIX))
+        throw std::invalid_argument("count3: only matrix splits are implemented, and none for count3close");
     if (close && attrs.battrs23.ndim > 0) {
         if (attrs.battrs23.ndim != 1 || (attrs.battrs23.var[0] != VAR_S && attrs.battrs23.var[0] != VAR_THETA))
             throw std::invalid_argument("count3close: the (2, 3) triplet axis bins in s or theta only");

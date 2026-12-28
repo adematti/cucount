@@ -4,11 +4,11 @@
 // which the triplet counts take too.
 //
 // count2_kernel is the Highway kernel for the shapes worth a kernel of their
-// own -- s, (s, mu) and (s, pole) binning on a cartesian mesh. count2_generic
-// is the generic path serving everything else the CUDA backend accepts (theta /
-// rp / pi / k axes in any combination, the angular mesh): a vectorised sweep
-// bins the pairs, and the scalar weighting of the CUDA backend
-// (include/weight2.h) weights them. count2 says which one a request takes.
+// own -- s, (s, mu), (s, pole) and (rp, pi) binning on a cartesian mesh.
+// count2_generic is the generic path serving everything else the CUDA backend
+// accepts (the other combinations of the axes, the angular mesh): a vectorised sweep
+// bins and weights the pairs, and leaves those near the edge of a bin to the scalar
+// code of the CUDA backend (include/weight2.h). count2 says which one a request takes.
 //
 // The two are compiled apart, both from cpu/src/count2.cpp (cpu/CMakeLists.txt).
 // Folding the generic cases into the kernel would put runtime branches in its
@@ -19,8 +19,13 @@
 // cpu/src/count2.cpp and count2-inl.h.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -80,11 +85,13 @@ void count2(const Count2Args& args, const Count2Tuning& tuning = Count2Tuning())
 // ---------------------------------------------------------------------------
 
 struct Config {
-    int ndim = 1;  // 1: s or (s, pole); 2: (s, mu)
+    int ndim = 1;  // 1: s or (s, pole); 2: (s, mu) or (rp, pi)
+    bool rp_pi = false;  // (rp, pi): the edges of rp and pi are those of s and mu below
     // The vectorised kernel serves BIN_LIN, BIN_LOG and BIN_CUSTOM (arbitrary
     // edges); the line of sight is ignored without a mu axis or multipoles,
     // and LOS_FIRSTPOINT / LOS_ENDPOINT need spositions carried through the mesh.
     BIN_TYPE sbin = BIN_LIN;
+    BIN_TYPE mubin = BIN_LIN;  // of mu or pi: BIN_LIN, else along the edges
     LOS_TYPE los = LOS_Z;
     bool float32 = false;
     ScatterKind scatter = ScatterKind::Scalar;
@@ -98,6 +105,7 @@ struct Config {
 template <class Float>
 struct BinSpec {
     std::vector<Float> sq;
+    std::vector<Float> edges;  // of a mu or pi axis that is not linear, else empty
     Float lo = 0, hi = 0;
     Float sq_lo = 0, sq_hi = 0;
     Float inv_step = 0;  // Linear: 1/step. Log: 1/log(step), halved so it applies to s^2.
@@ -119,6 +127,130 @@ struct BinSpec {
             sq_lo = sq.front();
             sq_hi = sq.back();
         }
+    }
+};
+
+// What the kernel subtracts from cos(theta): nothing in double precision; 1 in
+// single precision, which cannot tell the cosines of small angles from 1. It
+// then has cos(theta) - 1 from the distance between the points on the sphere.
+template <class Float>
+constexpr double kCosThetaOrigin = (sizeof(Float) == sizeof(double)) ? 0. : 1.;
+
+// The factor of a pair from its bitwise (PIP) realizations
+// (pair_bitwise_weight, include/cmath.h), tabulated by number of bits.
+template <class Float>
+struct BitwiseTable {
+    std::vector<Float> weight;  // by number of bits the pair shares
+    // The inverse of the correction, by number of bits of particle 1, then of
+    // particle 2 (ncorrection numbers each); empty without.
+    std::vector<Float> inverse_correction;
+    size_t ncorrection = 0;
+    // The number of bits in common for which the weight is the default value,
+    // without the correction.
+    int ndefault = 0;
+    // Whether the correction is the same with the two particles swapped.
+    bool symmetric = true;
+
+    void set(size_t nbitwise, double default_value, double nrealizations, int noffset, size_t p_nbits, const double* p_correction) {
+        ndefault = -noffset;
+        for (int nbits = noffset; nbits <= noffset + 64 * static_cast<int>(nbitwise); ++nbits)
+            weight.push_back(static_cast<Float>(nbits ? nrealizations / nbits : default_value));
+        ncorrection = p_nbits;
+        for (size_t ibits1 = 0; ibits1 < p_nbits; ++ibits1)
+            for (size_t ibits2 = 0; ibits2 < p_nbits; ++ibits2) {
+                const double correction = p_correction[ibits1 * p_nbits + ibits2];
+                inverse_correction.push_back(static_cast<Float>(1. / correction));
+                if (std::abs(correction - p_correction[ibits2 * p_nbits + ibits1]) > 1e-14 * std::abs(correction)) symmetric = false;
+            }
+    }
+};
+
+// The 1D angular upweight (lookup_angular_weight, include/cmath.h) against
+// value = cos(theta) - kCosThetaOrigin: in a bin along edges, weight plus slope
+// times the distance to its lower edge.
+//
+// The bin is found without a search. The exponent and leading mantissa bits of
+// 1 - cos(theta), a decreasing function of cos(theta), pick a cell; the edges
+// of the cells after it are all passed, and those of the cell, ncompared at
+// most, are compared to the value.
+template <class Float>
+struct AngularTable {
+    using Word = std::conditional_t<sizeof(Float) == sizeof(uint64_t), uint64_t, uint32_t>;
+    using Index = std::make_signed_t<Word>;
+    std::vector<Float> edges, weight, slope;  // the last edge is infinite: the index stops at the last bin
+    Float lo = 0, hi = 0;  // the range of the table, bounds included
+    std::vector<Index> first_bin;  // of each cell
+    size_t ncompared = 0;
+    Float x_min = 0;
+    Word bits_min = 0;
+    int shift = 0;
+
+    static constexpr Float x_origin = static_cast<Float>(1. - kCosThetaOrigin<Float>);
+
+    static Word get_bits(Float x) {
+        Word bits;
+        std::memcpy(&bits, &x, sizeof(Float));
+        return bits;
+    }
+
+    // As the kernel computes it from vectors.
+    size_t get_cell(Float value) const {
+        return std::min(static_cast<size_t>((get_bits(std::max(x_origin - value, x_min)) - bits_min) >> shift), first_bin.size() - 1);
+    }
+
+    // sep: the edges of the size bins, or without sep_is_edges the size points between which the weights are interpolated.
+    void set(const double* sep, const double* weights, size_t size, bool sep_is_edges) {
+        const size_t nbins = sep_is_edges ? size : size - 1;
+        for (size_t ibin = 0; ibin < nbins; ++ibin) {
+            const double width = sep[ibin + 1] - sep[ibin];
+            weight.push_back(static_cast<Float>(weights[ibin]));
+            slope.push_back(static_cast<Float>((sep_is_edges || width == 0.) ? 0. : (weights[ibin + 1] - weights[ibin]) / width));
+        }
+        x_min = 2;
+        for (size_t iedge = 0; iedge <= nbins; ++iedge) {
+            edges.push_back(static_cast<Float>(sep[iedge] - kCosThetaOrigin<Float>));
+            const Float x = x_origin - edges.back();
+            if (x > 0) x_min = std::min(x_min, x / 2);
+        }
+        lo = edges.front();
+        hi = edges.back();
+        edges.back() = std::numeric_limits<Float>::infinity();
+        bits_min = get_bits(x_min);
+        // The coarsest cells with one edge each, or of 4096 cells at most.
+        for (int nmantissa = 0; nmantissa <= 12; ++nmantissa) {
+            const int finer_shift = std::numeric_limits<Float>::digits - 1 - nmantissa;
+            const size_t ncells = static_cast<size_t>((get_bits(Float(2)) - bits_min) >> finer_shift) + 1;
+            if (nmantissa && ncells > 4096) break;
+            shift = finer_shift;
+            first_bin.assign(ncells, 0);
+            std::vector<size_t> nedges(ncells, 0);
+            for (size_t iedge = 1; iedge < nbins; ++iedge) ++nedges[get_cell(edges[iedge])];
+            ncompared = *std::max_element(nedges.begin(), nedges.end());
+            Index npassed = 0;
+            for (size_t icell = ncells; icell-- > 0;) {
+                first_bin[icell] = npassed;
+                npassed += static_cast<Index>(nedges[icell]);
+            }
+            if (ncompared <= 1) break;
+        }
+    }
+};
+
+// The frame in which the spins of the pairs of a particle, at origin on the
+// unit sphere, are projected (compute_spin_projection_cartesian, include/cmath.h):
+// the directions of east and north there. Not finite at a pole.
+template <class Float>
+struct SpinFrame {
+    Float origin[3] = {}, east[3] = {}, north[3] = {};
+
+    void set(Float x, Float y, Float z) {
+        origin[0] = x; origin[1] = y; origin[2] = z;
+        const Float inverse_norm = Float(1) / std::sqrt(x * x + y * y);
+        east[0] = -y * inverse_norm;
+        east[1] = x * inverse_norm;
+        north[0] = -z * east[1];
+        north[1] = z * east[0];
+        north[2] = x * east[1] - y * east[0];
     }
 };
 
@@ -165,8 +297,7 @@ struct Count2KernelArgs {
     const double* negative_weights2 = nullptr;
 
     // Optional pair selections (VAR_S / VAR_THETA), INCLUSIVE on both ends
-    // like is_selected_pair. A selection routes the request through the
-    // scalar tail, so the plain vector path stays untouched.
+    // like is_selected_pair.
     bool select_s = false;
     double select_s_min = 0., select_s_max = 0.;
     bool select_theta = false;
@@ -190,17 +321,19 @@ struct Count2KernelArgs {
     int angular_bin = 0;
     bool angular_sep_is_edges = false;
 
-    // Optional jackknife split label of each particle, in [0, nsplits); given
-    // for both catalogs or for none, and for the plain w1 * w2 weighting only.
+    // Optional split label of each particle, in [0, nsplits); given
+    // for both catalogs or for none.
+    // The splits are the jackknife ones, or with split_matrix one histogram per
+    // ordered pair of labels.
     const size_t* split1 = nullptr;
     const size_t* split2 = nullptr;
     size_t nsplits = 0;
+    bool split_matrix = false;
 
     // Whether the pairs (i, j) and (j, i) are both in the request, i.e. the
     // first catalog (summed over the devices) is the second one. Each pair of
     // particles in different cells is then visited once and counted in both
-    // orders. The counts are the same; requests that take the scalar tail
-    // ignore it.
+    // orders. The counts are the same; requests with spin ignore it.
     bool symmetric = false;
 
     // The mesh, exactly as the CUDA backend receives it: the kernel buckets the
@@ -212,7 +345,8 @@ struct Count2KernelArgs {
     Config config;
     int nthreads = 1;
 
-    // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators
+    // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators, with
+    // nsplits * nsplits in place of 3 * nsplits for split_matrix
     // (channel-major, matching the CUDA layout; nweights = 1 + one per side
     // with spin), always double: the
     // point of float32 is twice the lanes through the geometry, not a narrower
@@ -226,7 +360,7 @@ struct Count2KernelArgs {
 void count2_kernel(const Count2KernelArgs& args);
 
 // The part of the kernel for one precision, one shape (0: s, 1: (s, pole),
-// 2: (s, mu)) and one s binning, each defined by a compilation of
+// 2: (s, mu), 3: (rp, pi)) and one s or rp binning, each defined by a compilation of
 // cpu/src/count2.cpp of its own; count2_kernel picks one.
 template <bool Float32, int Shape, BIN_TYPE SBin>
 void count2_kernel_part(const Count2KernelArgs& args);
@@ -243,9 +377,8 @@ void count2_kernel_part(const Count2KernelArgs& args);
 // for operation. A candidate within a narrow guard of a bin edge or of a
 // selection bound -- where a last-bit difference (theta and log bins go
 // through Highway's acos and log, not libm's) could change the outcome -- is
-// handed to the scalar add_weight2 whole; the others are binned by the sweep,
-// and only their weighting and accumulation, which need no comparison, run in
-// scalar. The counts are thus binned exactly as the scalar path bins them.
+// handed to the scalar add_weight2 whole; the others are binned and weighted
+// by the sweep. The counts are thus binned exactly as the scalar path bins them.
 
 // A binned axis, as get_sep_bin_index reads it, with the guards of the sweep.
 struct GenericAxis {
@@ -285,20 +418,20 @@ struct GenericPlan {
     // The leading binned axes of the layout.
     GenericAxis axes[MAX_NBIN];
 
-    // Which of s, mu and mu2 the tail reads.
-    bool tail_s = false, tail_mu = false, tail_mu2 = false;
-    // Pairs weighted by the product of the individual weights alone, and
-    // accumulated plainly: the sweep computes the weight, and the tail is a
-    // single add. weight2 holds the second catalogue's individual weights, if any.
-    bool plain_weights = false;
-    std::vector<double> weight2;
+    // The two catalogues, SoA, in the order of their scalar meshes, without
+    // runs; each column filled only when the sweep reads it.
+    VectorMesh<double> particles1, particles2;
+    bool with_positions = false, with_spositions = false;
+
+    // The factors of the weight of a pair (get_pair_weight, include/weight2.h),
+    // what its spins and its split labels make of it.
+    bool with_bitwise = false, with_angular = false, with_negative = false, with_spin = false, with_splits = false;
+    BitwiseTable<double> bitwise;
+    AngularTable<double> angular;
+    // The most entries a pair adds to the histograms, over the channels, splits and multipoles.
+    size_t nentries = 1;
     // The k of a (k, pole) tail.
     std::vector<double> k;
-
-    // The second catalogue's positions and unit-sphere positions, SoA, in the
-    // order of its scalar mesh; each filled only when the sweep reads it.
-    bool with_positions = false, with_spositions = false;
-    std::vector<double> x, y, z, sx, sy, sz;
 
     // The selections of is_selected_pair, and the guards of their bounds on
     // cos(theta) and s^2.
@@ -311,27 +444,33 @@ struct GenericPlan {
     double cull_costheta_min = 0., cull_costheta_max = 0.;  // on cos(theta)
 };
 
-// The candidates of one primary as the sweep sorts them: those it binned,
-// with what the tail reads, and those left to the scalar add_weight2. Flushed
+// What the sweep has found for one primary: the bins and weights to add to the
+// histograms, and the candidates left to the scalar add_weight2. Added up
 // before they can overflow, so they stay in cache.
 struct GenericScratch {
     static constexpr size_t kCapacity = 1024;
     std::vector<std::pair<size_t, size_t>> ranges;
-    std::vector<int64_t> index, ambiguous;
-    std::vector<double> bin, weight, s, mu, mu2;
-    // The spherical Bessel functions of a (k, pole) tail, one per k.
+    std::vector<int64_t> ambiguous;
+    std::vector<double> bin, weight;
+    // The spherical Bessel functions of a (k, pole) tail, over (lane, ell, k).
     std::vector<double> bessel;
 };
 
 // The plan of a request, over the two catalogues' scalar meshes.
 GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
-                              const Count2PoleLayout& layout);
+                              const Count2PoleLayout& layout, int nthreads);
 
-// Accumulates the candidates of primary i1 in scratch into counts: the first
-// nbinned with the bins the sweep found, the first nambiguous through the
-// scalar add_weight2.
-void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, size_t nbinned,
-                   size_t nambiguous, double* counts);
+// The place in the counts of a thread of the bin of the layout given: the
+// same, but for a (k, pole) tail, where the counts of a thread have k last.
+inline size_t get_generic_index(const Count2PoleLayout& layout, size_t index) {
+    if (layout.tail != Count2Tail::KPole) return index;
+    const size_t ill = index % layout.nells, ik = (index / layout.nells) % layout.nk;
+    return index - (ik * layout.nells + ill) + ill * layout.nk + ik;
+}
+
+// Adds the nambiguous candidates of primary i1 in scratch to the counts of a
+// thread, through the scalar add_weight2.
+void add_ambiguous(const GenericPlan& plan, size_t i1, const GenericScratch& scratch, size_t nambiguous, double* counts);
 
 // The counts of any request count2 accepts, one primary's candidates at a time
 // through the vectorised sweep; count2 takes it for what count2_kernel does not cover.

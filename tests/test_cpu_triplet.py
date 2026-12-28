@@ -226,6 +226,15 @@ def test_plain_matches_triplet_sum(backend):
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
+def test_log_and_irregular_legs_match_triplet_sum(backend):
+    ells = ([0, 1, 2], [0, 2])
+    e12, e13 = np.geomspace(10., 400., 6), np.array([0., 50., 70., 200., 210., 400.])
+    particles, kw, cats = _setup(ells=ells, e12=e12, e13=e13)
+    got = count3(*particles, backend=backend, **kw)['weight']
+    assert_matches(got, triplet_reference(cats, e12, e13, ells=ells))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize('ells', POLES)
 def test_poles_match_triplet_sum(ells, backend):
     """The m-contraction must reproduce the explicit cos(m dphi) sum, whatever the multipoles of the legs."""
@@ -578,7 +587,7 @@ def test_lsstypes_projection_list():
 
 
 def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='s', angular=None,
-                    keep12=keep_all, keep13=keep_all, keep23=keep_all, keep_on='s', nearer=None):
+                    keep12=keep_all, keep13=keep_all, keep23=keep_all, keep_on='s', nearer=None, boxsize=None):
     """Direct sum over every (i1, i2, i3), with no search structure at all.
 
     ``var`` bins every leg in 's' or 'theta' (degrees); ``keep12``, ``keep13`` and ``keep23`` select the pairs
@@ -596,7 +605,7 @@ def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='
         out = np.zeros((nbin12, nbin13) + ((nbin23,) if e23 is not None else ()))
 
     # The (2, 3) legs, which do not depend on particle 1.
-    distance23 = np.linalg.norm(positions3[None, :] - positions2[:, None], axis=-1)
+    distance23 = np.linalg.norm(separation(positions2[:, None], positions3[None, :], boxsize=boxsize), axis=-1)
     angle23 = angle(positions2[:, None], positions3[None, :])
     ok23 = keep23(distance23 if keep_on == 's' else angle23)
     bin23 = np.zeros(distance23.shape, dtype='i8')
@@ -607,8 +616,8 @@ def close_reference(cats, e12, e13, e23=None, ells=None, los='firstpoint', var='
 
     for i1 in range(len(positions1)):
         frame = build_los_frame(r1hat[i1], los)
-        r2, mu2, phi2 = leg_geometry(positions1[i1], frame, positions2)
-        r3, mu3, phi3 = leg_geometry(positions1[i1], frame, positions3)
+        r2, mu2, phi2 = leg_geometry(positions1[i1], frame, positions2, boxsize=boxsize)
+        r3, mu3, phi3 = leg_geometry(positions1[i1], frame, positions3, boxsize=boxsize)
         angle12, angle13 = angle(positions1[i1], positions2), angle(positions1[i1], positions3)
         bin2, ok2 = bin_index(r2 if var == 's' else angle12, e12)
         bin3, ok3 = bin_index(r3 if var == 's' else angle13, e13)
@@ -740,23 +749,62 @@ def test_close_pair_23_with_nothing_bounding_23(backend):
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('ells', [None, ([0, 1, 2], [0, 2])], ids=['plain', 'poles'])
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
 @pytest.mark.parametrize('tabulation', ['sep', 'edges'])
-def test_close_3d_angular_weights_match_triplet_sum(tabulation, backend):
-    """The 3-dimensional angular table, indexed by the triangle's three angles, interpolated or binned."""
-    particles, kw, cats = _close_setup()
+def test_close_3d_angular_weights_match_triplet_sum(tabulation, close_pair, ells, backend):
+    """The 3-dimensional angular table, indexed by the triangle's three angles, interpolated or binned, each axis with its own points."""
+    particles, kw, cats = _close_setup(ells=ells)
     rng = np.random.default_rng(7)
     if tabulation == 'sep':
-        sep = np.linspace(0., 180., 7)
-        table = rng.uniform(0.5, 1.5, (sep.size,) * 3)
-        wattrs = WeightAttrs(angular=dict(sep=[sep] * 3, weight=table))
+        sep = [np.linspace(0., 180., npoints) for npoints in (7, 5, 9)]
+        table = rng.uniform(0.5, 1.5, [points.size for points in sep])
+        wattrs = WeightAttrs(angular=dict(sep=sep, weight=table))
     else:
-        edges = np.linspace(0., 180., 8)
-        table = rng.uniform(0.5, 1.5, (edges.size - 1,) * 3)
-        wattrs = WeightAttrs(angular=dict(edges=[edges] * 3, weight=table))
-    got = count3close(*particles, backend=backend, wattrs=wattrs, **kw)['weight']
-    plain = count3close(*particles, backend=backend, **kw)['weight']
+        edges = [np.linspace(0., 180., nedges) for nedges in (8, 6, 10)]
+        table = rng.uniform(0.5, 1.5, [axis_edges.size - 1 for axis_edges in edges])
+        wattrs = WeightAttrs(angular=dict(edges=edges, weight=table))
+    got = count3close(*particles, backend=backend, close_pair=close_pair, wattrs=wattrs, **kw)['weight']
+    plain = count3close(*particles, backend=backend, close_pair=close_pair, **kw)['weight']
     assert not np.allclose(got, plain), 'the angular table changed nothing'
-    assert_matches(got, close_reference(cats, E12, E13, angular=wattrs.angular))
+    assert_matches(got, close_reference(cats, E12, E13, ells=ells, angular=wattrs.angular), rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_log_and_irregular_legs_match_triplet_sum(close_pair, backend):
+    e12, e13, e23 = np.geomspace(10., 400., 6), np.array([0., 50., 70., 200., 210., 400.]), np.geomspace(1., 600., 5)
+    particles, kw, cats = _close_setup(e12=e12, e13=e13, e23=e23)
+    got = count3close(*particles, backend=backend, close_pair=close_pair, **kw)['weight']
+    assert_matches(got, close_reference(cats, e12, e13, e23=e23))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_negative_weights_match_triplet_sum(close_pair, backend):
+    """The product of the negative weights of a triplet is subtracted from that of its weights."""
+    ells, rng = ([0, 1, 2], [0, 2]), np.random.default_rng(8)
+    _, kw, cats = _close_setup(ells=ells)
+    negative = [(positions, rng.uniform(0.2, 0.8, weights.size)) for positions, weights in cats]
+    particles = [Particles(positions, [weights, negative_weights], index_value=dict(individual_weight=1, negative_weight=1))
+                 for (positions, weights), (_, negative_weights) in zip(cats, negative)]
+    got = count3close(*particles, backend=backend, close_pair=close_pair, **kw)['weight']
+    assert_matches(got, close_reference(cats, E12, E13, ells=ells) - close_reference(negative, E12, E13, ells=ells), rtol=1e-8)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('close_pair', [(1, 2), (1, 3), (2, 3)])
+def test_close_periodic_box_matches_triplet_sum(close_pair, backend):
+    """The three legs to the nearest image in a periodic box, along a fixed line of sight."""
+    boxsize, ells = 400., ([0, 1, 2], [0, 2])
+    edges = np.linspace(5., 95., 5)
+    cats = [box_catalog(seed, 100, boxsize) for seed in (27, 28, 29)]
+    particles = [Particles(*cat) for cat in cats]
+    battrs12, battrs13 = [BinAttrs(s=edges, pole=(np.array(leg_ells), 'z')) for leg_ells in ells]
+    mattrs = MeshAttrs(*particles, boxsize=boxsize, boxcenter=boxsize / 2., sattrs=SelectionAttrs(s=(0., 2. * edges[-1])), periodic=True)
+    got = count3close(*particles, battrs12=battrs12, battrs13=battrs13, mattrs1=mattrs, mattrs2=mattrs, mattrs3=mattrs,
+                      close_pair=close_pair, backend=backend)['weight']
+    assert_matches(got, close_reference(cats, edges, edges, ells=ells, los='z', boxsize=boxsize), rtol=1e-8)
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

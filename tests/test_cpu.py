@@ -549,7 +549,8 @@ def _spin_projection(r1, r2, e0, e1, spin):
     p = r2[None, :, :] - dot12[..., None] * r1[:, None, :]
     pe = np.einsum('ijk,ik->ij', p, east)
     pn = np.einsum('ijk,ik->ij', p, north)
-    phi = np.arctan2(pe, pn)
+    # Particles in the same direction have no position angle: 0
+    phi = np.where((r1[:, None, :] == r2[None, :, :]).all(axis=-1), 0., np.arctan2(pe, pn))
     c, s = np.cos(spin * phi), np.sin(spin * phi)
     splus = -(e0 * c + e1 * s)
     scross = e0 * s - e1 * c
@@ -625,6 +626,24 @@ def test_spin_matches_brute_force(mode, ndim):
         assert np.allclose(got[name], ref, rtol=1e-9, atol=1e-12 * scale), name
 
 
+@pytest.mark.parametrize('axis', ['s', 'theta'])
+def test_spin_of_self_pairs(axis):
+    """The pairs of a particle with itself, in the kernel (s) and the generic path (theta), have a position angle of 0."""
+    positions, weights, spins = _unit_catalog(3)
+    particles = Particles(positions, weights, spin_values=spins)
+    # On the sphere, s = 2 sin(theta / 2)
+    theta = np.linspace(0., 60., 7)
+    edges = 2. * np.sin(np.radians(theta) / 2.)
+    battrs = BinAttrs(**({'s': edges} if axis == 's' else {'theta': theta}))
+    got = count2(particles, particles, battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)), backend='cpu')
+    plus1, cross1 = _spin_projection(positions, positions, spins[:, None, 0], spins[:, None, 1], 2)
+    plus2, cross2 = _spin_projection(positions, positions, spins[None, :, 0], spins[None, :, 1], 2)
+    pair_weights = weights[:, None] * weights[None, :]
+    want = _brute_multi(positions, positions, [pair_weights * plus1 * plus2, pair_weights * cross1 * plus2, pair_weights * cross1 * cross2], edges)
+    for name, reference in zip(['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross'], want):
+        assert np.allclose(got[name], reference, rtol=1e-9, atol=1e-12 * np.abs(want[0]).max()), name
+
+
 @needs_cuda
 @pytest.mark.parametrize('ndim', [1, 2])
 @pytest.mark.parametrize('mode', ['gs', 'ss'])
@@ -644,8 +663,8 @@ def test_spin_matches_cuda(mode, ndim):
 
 # ---------------------------------------------------------------------------
 # Bitwise (PIP) and negative weights: the pair weight stops factorizing as
-# w1 * w2, so surviving lanes take the scalar tail with the shared
-# pair_bitwise_weight (include/cmath.h).
+# w1 * w2. The kernel computes it in vectors, as the shared
+# pair_bitwise_weight (include/cmath.h) does.
 # ---------------------------------------------------------------------------
 
 def _pip_reference(bits1, bits2, bw):
@@ -777,6 +796,23 @@ def test_angular_matches_cuda(tabulation):
     compare_backends(count2, *particles, battrs=battrs, mattrs=mattrs, wattrs=wattrs)
 
 
+@pytest.mark.parametrize('path', ['kernel', 'generic', pytest.param('cuda', marks=needs_cuda)])
+def test_angular_weight_of_self_pairs(path):
+    """A particle is at theta = 0 from itself, in a table that starts there, even when the
+    dot product of its unit vector with itself rounds above 1."""
+    pos, w = catalog(27, 5000)
+    unit = pos / np.linalg.norm(pos, axis=-1, keepdims=True)
+    assert np.any(np.sum(unit**2, axis=-1) > 1.)
+    particles = Particles(pos, w)
+    axes = {'s': np.array([0., 1e-6]), 'mu': (np.linspace(-1., 1., 3), 'midpoint')}
+    # The order (mu, s) takes the generic path
+    battrs = BinAttrs(**{name: axes[name] for name in (['mu', 's'] if path == 'generic' else ['s', 'mu'])})
+    backend = 'cuda' if path == 'cuda' else 'cpu'
+    got = count2(particles, particles, battrs=battrs, mattrs=MeshAttrs(particles, battrs=battrs, backend=backend, meshsize=10),
+                 wattrs=WeightAttrs(angular=dict(sep=np.linspace(0., 3., 30), weight=np.linspace(2., 1., 30))), backend=backend)['weight']
+    assert np.allclose(got.sum(), 2. * np.sum(w**2), rtol=1e-9, atol=0)
+
+
 @needs_cuda
 def test_all_weight_schemes_combined_match_cuda():
     """individual + bitwise + angular + negative together, in the CUDA order."""
@@ -884,7 +920,7 @@ def test_poles_match_cuda(los):
 
 @needs_cuda
 def test_poles_with_weights_match_cuda():
-    """Multipoles compose with the scalar-tail weights (bitwise + negative)."""
+    """Multipoles compose with the bitwise and negative weights."""
     rng = np.random.default_rng(41)
     n = 300
     pos1, w1 = catalog(1, n)
@@ -904,9 +940,9 @@ def test_poles_with_weights_match_cuda():
 
 
 # ---------------------------------------------------------------------------
-# Pair selections (s, theta): a per-pair veto, applied in the scalar tail so
-# the plain vector path carries no extra compare. Bounds are inclusive on both
-# ends, matching is_selected_pair in the CUDA kernel.
+# Pair selections (s, theta): masks on the vector of pairs, in a kernel of their
+# own so that the plain one carries no extra compare. Bounds are inclusive on
+# both ends, matching is_selected_pair in the CUDA kernel.
 # ---------------------------------------------------------------------------
 
 # Unit-sphere catalogues: separations and angular separations then span the
@@ -976,11 +1012,10 @@ def test_selections_match_cuda(kind):
 
 
 # ---------------------------------------------------------------------------
-# The generic scalar path: theta / rp / pi / k axes, any combination of them,
-# the angular mesh and the jackknife splits -- none of which the Highway
-# kernel vectorises. Each is checked against a numpy oracle built from the
-# same definitions add_weight2 uses, and the paths are checked against each
-# other where they overlap.
+# The generic path: theta / rp / pi / k axes, any combination of them but
+# (rp, pi), and the angular mesh -- none of which the Highway kernel serves. Each is
+# checked against a numpy oracle built from the same definitions add_weight2 uses, and
+# the paths are checked against each other where they overlap.
 # ---------------------------------------------------------------------------
 
 def sky_catalog(seed, n=400, rmin=1800., rmax=2200.):
@@ -1141,6 +1176,110 @@ def test_rp_pi_binning_matches_brute_force(los):
     assert np.allclose(got, want, rtol=1e-9, atol=0)
 
 
+@pytest.mark.parametrize('los, periodic', [('z', True), ('x', True), ('y', False), ('firstpoint', False), ('endpoint', False), ('midpoint', False)])
+@pytest.mark.parametrize('kind', ['lin', 'log', 'edges'])
+@pytest.mark.parametrize('same', [False, True])
+def test_rp_pi_kernel_matches_generic_path(los, periodic, kind, same):
+    """The (rp, pi) kernel gives the counts of the generic path, which takes the same axes in the other order."""
+    pos1, w1 = catalog(27, 400)
+    pos2, w2 = catalog(28, 400)
+    first = Particles(pos1, w1)
+    second = first if same else Particles(pos2, w2)
+    axes = {'rp': (EDGES[kind], los), 'pi': (np.linspace(-80., 80., 9), los)}
+    mesh_kwargs = dict(periodic=True, boxsize=BOX) if periodic else {}
+    counts = []
+    for names in [['rp', 'pi'], ['pi', 'rp']]:
+        battrs = BinAttrs(**{name: axes[name] for name in names})
+        mattrs = MeshAttrs(first, second, battrs=battrs, backend='cpu', **mesh_kwargs)
+        counts.append(count2(first, second, battrs=battrs, mattrs=mattrs, backend='cpu')['weight'])
+    kernel, generic = counts
+    assert np.any(generic), 'the comparison must not be between two empty results'
+    assert np.allclose(kernel, generic.T, rtol=1e-9, atol=0)
+
+
+@pytest.mark.parametrize('los, same', [('y', True), ('midpoint', True), ('midpoint', False), ('firstpoint', False)])
+@pytest.mark.parametrize('weighting', ['pip', 'angular sep', 'angular edges', 'theta cut', 'everything'])
+def test_kernel_weights_match_generic_path(weighting, los, same):
+    """The selections and the weights that do not factorize, in vectors in the (s, mu) kernel, against the generic path,
+    which takes the same axes in the other order."""
+    rng = np.random.default_rng(29)
+    size = 800
+    # Pairs at small angles, with distances of about 300
+    columns = []
+    for _ in range(1 if same else 2):
+        positions = rng.uniform(-30., 30., (size, 3)) + np.array([20., -30., 300.])
+        bits = [rng.integers(0, 2**64, size, dtype=np.uint64) for _ in range(2)]
+        columns.append((positions, rng.uniform(0.5, 1.5, size), bits, rng.uniform(0., 0.1, size)))
+    with_pip, theta = weighting in ['pip', 'everything'], np.geomspace(1e-2, 5., 40)
+    table = 1. + np.cos(np.arange(theta.size))
+    particles = [Particles(positions, [weights] + (bits if with_pip else []) + ([negative] if weighting == 'everything' else []))
+                 for positions, weights, bits, negative in columns]
+    first, second = particles[0], particles[-1]
+    angular = {'angular sep': dict(sep=theta, weight=table), 'everything': dict(sep=theta, weight=table), 'angular edges': dict(edges=theta, weight=table[:-1])}
+    wattrs = WeightAttrs(bitwise=dict(weights=columns[0][2]) if with_pip else None, angular=angular.get(weighting))
+    kwargs = dict(sattrs=SelectionAttrs(theta=(0.05, 180.), s=(1., 25.))) if weighting in ['theta cut', 'everything'] else {}
+    axes, counts = {'s': np.linspace(0.5, 30., 9), 'mu': (np.linspace(-1., 1., 6), los)}, []
+    for names in [['s', 'mu'], ['mu', 's']]:
+        battrs = BinAttrs(**{name: axes[name] for name in names})
+        mattrs = MeshAttrs(first, second, battrs=battrs, backend='cpu')
+        counts.append(count2(first, second, battrs=battrs, mattrs=mattrs, wattrs=wattrs, backend='cpu', **kwargs)['weight'])
+    kernel, generic = counts
+    assert np.any(generic), 'the comparison must not be between two empty results'
+    assert np.allclose(kernel, generic.T, rtol=1e-9, atol=0)
+
+
+@pytest.mark.parametrize('weighting', ['pip', 'angular', 'negative', 'spin', 'jackknife', 'matrix', 'everything'])
+def test_theta_bins_match_kernel_theta_selections(weighting):
+    """The counts of the generic path in bins of theta are those of the (s, ) kernel with a selection of each bin, summed over s."""
+    rng = np.random.default_rng(47)
+    size, nsplits = 600, 3
+    everything = weighting == 'everything'
+    bits = [[rng.integers(0, 2**64, size, dtype=np.uint64) for _ in range(2)] for _ in range(2)]
+    particles = []
+    for catalog_bits in bits:
+        positions = rng.uniform(-30., 30., (size, 3)) + np.array([20., -30., 300.])
+        columns = [rng.uniform(0.5, 1.5, size)] + (catalog_bits if weighting == 'pip' or everything else [])
+        index_value = None
+        if weighting == 'negative' or everything:
+            columns.append(rng.uniform(0., 0.3, size))
+            index_value = dict(individual_weight=1, bitwise_weight=2 if everything else 0, negative_weight=1)
+        particles.append(Particles(positions, columns, index_value=index_value, spin_values=rng.normal(0., 0.2, (size, 2)) if weighting == 'spin' or everything else None,
+                                   splits=rng.integers(0, nsplits, size) if weighting in ['jackknife', 'matrix', 'everything'] else None))
+    separations = np.geomspace(1e-2, 15., 40)
+    wattrs = WeightAttrs(spin=(2, 2) if weighting == 'spin' or everything else None, bitwise=dict(weights=bits[0]) if weighting == 'pip' or everything else None,
+                         angular=dict(sep=separations, weight=1.5 + np.cos(np.arange(separations.size))) if weighting == 'angular' or everything else None)
+    kwargs = dict(wattrs=wattrs, backend='cpu')
+    if weighting in ['jackknife', 'matrix', 'everything']: kwargs['spattrs'] = SplitAttrs(mode='jackknife' if weighting == 'jackknife' else 'matrix', nsplits=nsplits)
+    edges = np.linspace(0.5, 8., 6)
+    got = count2(*particles, battrs=BinAttrs(theta=edges), **kwargs)
+    slices = [count2(*particles, battrs=BinAttrs(s=np.linspace(0., 120., 3)), sattrs=SelectionAttrs(theta=limits), **kwargs) for limits in zip(edges[:-1], edges[1:])]
+    for name, value in got.items():
+        want = np.stack([counts[name].sum(axis=-1) for counts in slices], axis=-1)
+        assert np.any(want), 'the comparison must not be between two empty results'
+        assert np.allclose(value, want, rtol=1e-9, atol=1e-10 * np.abs(want).max()), name
+
+
+@pytest.mark.parametrize('axes', ['s', 's, mu', 'mu, s', 'theta'])
+def test_spin_splits_match_counts_of_each_label(axes):
+    """The matrix splits of the spin channels, in the kernel (s; s, mu) and the generic path, are the counts of the particles of each two labels."""
+    nsplits, rng = 3, np.random.default_rng(48)
+    values = {'s': np.linspace(0.05, 1.5, 8), 'mu': (np.linspace(-1., 1., 5), 'firstpoint'), 'theta': np.linspace(1., 90., 6)}
+    battrs = BinAttrs(**{name: values[name] for name in axes.split(', ')})
+    columns = [_unit_catalog(seed, n=300) + (rng.integers(0, nsplits, 300),) for seed in (4, 5)]
+    kwargs = dict(battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)), backend='cpu')
+    got = count2(*[Particles(positions, weights, spin_values=spins, splits=splits) for positions, weights, spins, splits in columns],
+                 spattrs=SplitAttrs(mode='matrix', nsplits=nsplits), **kwargs)
+    for split1 in range(nsplits):
+        for split2 in range(nsplits):
+            selected = []
+            for split, (positions, weights, spins, splits) in zip((split1, split2), columns):
+                mask = splits == split
+                selected.append(Particles(positions[mask], weights[mask], spin_values=spins[mask]))
+            for name, want in count2(*selected, **kwargs).items():
+                assert np.any(want), 'the comparison must not be between two empty results'
+                assert np.allclose(got[name][split1, split2], want, rtol=1e-9, atol=1e-11 * np.abs(want).max()), name
+
+
 def test_s_theta_binning_matches_brute_force():
     """Two axes of different kinds, to check the index composition order."""
     pos1, w1 = sky_catalog(25)
@@ -1157,28 +1296,31 @@ def test_s_theta_binning_matches_brute_force():
     assert np.allclose(got, want, rtol=1e-9, atol=0)
 
 
-def test_non_linear_mu_matches_brute_force():
-    """Irregular mu edges route to the generic path; linear ones do not."""
+@pytest.mark.parametrize('same', [False, True])
+@pytest.mark.parametrize('names', [('s', 'mu'), ('rp', 'pi')])
+def test_non_linear_second_axis_matches_brute_force(names, same):
+    """Irregular mu or pi edges, which the kernel looks up instead of computing the bin; with same, each pair is visited once."""
     pos1, w1 = catalog(27)
-    pos2, w2 = catalog(28)
-    particles = (Particles(pos1, w1), Particles(pos2, w2))
-    muedges = np.array([-1.0, -0.6, -0.1, 0.3, 0.8, 1.0])
+    pos2, w2 = (pos1, w1) if same else catalog(28)
+    first = Particles(pos1, w1)
+    particles = (first, first if same else Particles(pos2, w2))
+    edges = np.array([-1.0, -0.6, -0.1, 0.3, 0.8, 1.0]) * (1. if names[1] == 'mu' else SMAX)
     sedges = EDGES['lin']
-    battrs = BinAttrs(s=sedges, mu=(muedges, 'midpoint'))
+    battrs = BinAttrs(**{names[0]: sedges if names[0] == 's' else (sedges, 'midpoint'), names[1]: (edges, 'midpoint')})
     mattrs = MeshAttrs(*particles, battrs=battrs)
     got = count2(*particles, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
-    want = binned_reference(pos1, w1, pos2, w2,
-                            [('s', sedges), ('mu', muedges)], 'midpoint')
+    want = binned_reference(pos1, w1, pos2, w2, [(names[0], sedges), (names[1], edges)], 'midpoint')
     assert np.any(want), "the reference must not be empty"
     assert got.shape == want.shape
     assert np.allclose(got, want, rtol=1e-9, atol=0)
 
 
+@pytest.mark.parametrize('same', [False, True])
 @pytest.mark.parametrize('ells', [[0, 2, 4], [0]])
-def test_k_pole_matches_brute_force(ells):
-    """(k, pole) has no separation axis: every pair the mesh forms contributes."""
+def test_k_pole_matches_brute_force(ells, same):
+    """(k, pole) has no separation axis: every pair the mesh forms contributes, with same those of a particle with itself too."""
     pos1, w1 = catalog(29, n=200)
-    pos2, w2 = catalog(30, n=200)
+    pos2, w2 = (pos1, w1) if same else catalog(30, n=200)
     particles = (Particles(pos1, w1), Particles(pos2, w2))
     kvals = np.linspace(0.01, 0.2, 7)
     battrs = BinAttrs(k=kvals, pole=(np.array(ells), 'firstpoint'))
@@ -1258,19 +1400,56 @@ def test_jackknife_blocks_sum_to_the_plain_count():
                        got[2 * nsplits:].sum(axis=0), rtol=1e-9, atol=0)
 
 
+@pytest.mark.parametrize('second', [{}, {'mu': (np.linspace(-1., 1., 6), 'midpoint')}, {'pole': (np.arange(4), 'firstpoint')}, 'rp, pi'],
+                         ids=['s', 's, mu', 's, pole', 'rp, pi'])
+@pytest.mark.parametrize('auto', [False, True])
+@pytest.mark.parametrize('float32', [False, True])
+def test_splits_match_counts_of_each_label(second, auto, float32):
+    """The matrix splits are the counts of the particles of each two labels, and the
+    jackknife ones sums of these; the pairs of an autocorrelation are visited once."""
+    nsplits = 3
+    pos1, w1, sp1 = _split_catalog(41, 500, nsplits)
+    pos2, w2, sp2 = (pos1, w1, sp1) if auto else _split_catalog(42, 500, nsplits)
+    if second == 'rp, pi':
+        battrs = BinAttrs(rp=(EDGES['lin'], 'z'), pi=(np.linspace(-SMAX, SMAX, 9), 'z'))
+    else:
+        battrs = BinAttrs(s=EDGES['lin'], **second)
+    particles1 = Particles(pos1, w1, splits=sp1)
+    particles = (particles1, particles1 if auto else Particles(pos2, w2, splits=sp2))
+    kw = dict(battrs=battrs, mattrs=MeshAttrs(*particles, battrs=battrs), backend='cpu', tuning={'float32': float32})
+    want = np.array([[count2(Particles(pos1[sp1 == i1], w1[sp1 == i1]), Particles(pos2[sp2 == i2], w2[sp2 == i2]), **kw)['weight']
+                      for i2 in range(nsplits)] for i1 in range(nsplits)])
+    assert np.any(want)
+    tolerance = dict(rtol=0, atol=(1e-5 if float32 else 1e-11) * np.abs(want).max())
+    got = count2(*particles, spattrs=SplitAttrs(mode='matrix', nsplits=nsplits), **kw)['weight']
+    assert np.allclose(got, want, **tolerance)
+    got = count2(*particles, spattrs=SplitAttrs(mode='jackknife', nsplits=nsplits), **kw)['weight']
+    same = want[np.arange(nsplits), np.arange(nsplits)]
+    assert np.allclose(got, np.concatenate([same, want.sum(axis=1) - same, want.sum(axis=0) - same]), **tolerance)
+
+
+@pytest.mark.parametrize('label', [-1, 3])
+def test_split_label_out_of_range_is_refused(label):
+    pos, w, splits = _split_catalog(43, 100, 3)
+    splits[7] = label
+    particles = Particles(pos, w, splits=splits)
+    with pytest.raises(ValueError, match='split labels'):
+        count2(particles, particles, battrs=BinAttrs(s=EDGES['lin']), spattrs=SplitAttrs(mode='jackknife', nsplits=3), backend='cpu')
+
+
 @pytest.mark.parametrize('kind', ['lin', 'log', 'edges'])
 @pytest.mark.parametrize('los', ['z', 'firstpoint', 'midpoint'])
 @pytest.mark.parametrize('periodic', [False, True])
 def test_generic_and_vectorized_paths_agree(kind, los, periodic):
-    """One split sends an otherwise identical request down the generic path.
+    """The axes in the order (mu, s) send an otherwise identical request down the generic path.
 
     This is the sharpest check the two have: same catalogues, same binning,
     same mesh, and the only difference is which path runs. It also covers the
     periodic wrap of both.
     """
     n = 400
-    pos1, w1, sp1 = _split_catalog(35, n, 1)
-    pos2, w2, sp2 = _split_catalog(36, n, 1)
+    pos1, w1 = catalog(35, n)
+    pos2, w2 = catalog(36, n)
     battrs = BinAttrs(s=EDGES[kind], mu=(MU, los))
     plain = (Particles(pos1, w1), Particles(pos2, w2))
     mkw = dict(battrs=battrs, periodic=True, boxsize=BOX) if periodic else dict(battrs=battrs)
@@ -1278,13 +1457,8 @@ def test_generic_and_vectorized_paths_agree(kind, los, periodic):
     vec = count2(*plain, battrs=battrs, mattrs=mattrs, backend='cpu')['weight']
     assert np.any(vec), 'the comparison must not be between two empty results'
 
-    split = (Particles(pos1, w1, splits=sp1), Particles(pos2, w2, splits=sp2))
-    gen = count2(*split, battrs=battrs, mattrs=mattrs,
-                 spattrs=SplitAttrs(mode='jackknife', nsplits=1),
-                 backend='cpu')['weight']
-    # nsplits == 1 puts every pair in the auto block; the other two stay empty.
-    assert np.allclose(gen[0], vec, rtol=1e-9, atol=0)
-    assert not np.any(gen[1:])
+    gen = count2(*plain, battrs=BinAttrs(mu=(MU, los), s=EDGES[kind]), mattrs=mattrs, backend='cpu')['weight']
+    assert np.allclose(gen.T, vec, rtol=1e-9, atol=0)
 
 
 def test_angular_and_cartesian_mesh_agree():

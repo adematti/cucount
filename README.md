@@ -100,11 +100,11 @@ spin with other than two components -- is a limit of both kernels, checked once
 in the frontend before a backend is chosen, so every backend refuses the same
 request the same way.
 
-Internally `count2` has two paths: a vectorised Highway kernel for s, (s, mu)
-and (s, pole) on a cartesian mesh, and a generic path for everything else.
+Internally `count2` has two vectorised paths: a kernel for s, (s, mu),
+(s, pole) and (rp, pi) on a cartesian mesh, and a generic one for everything else.
 Which one runs is an implementation detail; the result is the same either way,
 and the `tuning` knobs above (`isa`, `scatter`, `float32`) only reach the
-vectorised one.
+first one.
 More features are
 expected to be added over time; please open an issue if a particular feature is
 important to you. See [cpu/README.md](cpu/README.md) for details.

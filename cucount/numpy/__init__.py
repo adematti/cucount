@@ -182,7 +182,7 @@ def _check_count2(particles, battrs, wattrs, spattrs):
         raise ValueError('jackknife splits need a split label on both catalogues')
 
 
-def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
+def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close, spattrs=None):
     """Raise for a count3 / count3close request neither kernel can serve, by name and before a backend is chosen."""
     poles = []
     for name, battrs in [('battrs12', battrs12), ('battrs13', battrs13)]:
@@ -217,9 +217,14 @@ def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close):
     bitwise = getattr(wattrs, 'bitwise', None)
     if bitwise is not None and getattr(bitwise, 'weights', None):
         raise ValueError('neither triplet kernel applies bitwise weights')
+    nsplits = getattr(spattrs, 'nsplits', 0)
     for particle in particles:
-        if dict(particle.index_value._sizes).get('split'):
-            raise ValueError('neither triplet kernel splits; splits are a count2 feature')
+        if bool(dict(particle.index_value._sizes).get('split')) != bool(nsplits):
+            raise ValueError('split labels and SplitAttrs go together, on the three catalogues; count3close has no splits')
+        if nsplits:
+            labels = particle.get('split')[0]
+            if labels.size and not (0 <= labels.min() and labels.max() < nsplits):
+                raise ValueError(f'split labels must be in [0, {nsplits})')
 
 
 def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None):
@@ -603,7 +608,8 @@ class SelectionAttrs(cucount_attrs.SelectionAttrs):
 class SplitAttrs(cucount_attrs.SplitAttrs):
     """
     Provide split attributes:
-    - mode = 'jackknife'
+    - mode = 'jackknife', or 'matrix' for one histogram per ordered pair (:func:`count2`) or triplet (:func:`count3`) of labels,
+      of shape (nsplits, nsplits, ...) or (nsplits, nsplits, nsplits, ...)
     - nsplits = total number of splits
     """
     def check(self, *particles):
@@ -1467,6 +1473,7 @@ def count3(*particles: Particles,
            mattrs2: MeshAttrs = None,
            mattrs3: MeshAttrs = None,
            ells: list = None,
+           spattrs: SplitAttrs = None,
            nthreads: int = 1,
            backend: str = None,
            tuning: dict = None):
@@ -1512,6 +1519,9 @@ def count3(*particles: Particles,
         of ``battrs13`` and :math:`|m| \\leq \\min(\\ell_1, \\ell_2)`: :math:`m \\geq 0` for the real part, :math:`m < 0` for the imaginary part of :math:`|m|`.
         The projection axis of the output is then these, in this order. If ``None``, all the projections, the real parts then the imaginary parts
         of each :math:`(\\ell_1, \\ell_2)` (:func:`poles_to_ells`).
+    spattrs : SplitAttrs, optional
+        With mode 'matrix', one histogram per triplet of split labels: the counts have three leading axes of size ``nsplits``,
+        for the labels of the particles of catalogs 1, 2 and 3. CPU backend only.
     nthreads : int, optional
         Deprecated: number of GPUs within the same node to run in parallel on.
         Use ``tuning={'nthreads': ...}`` instead.
@@ -1526,7 +1536,8 @@ def count3(*particles: Particles,
     dict
         Output of the native ``count3`` call, typically ``{"weight": array}``.
     """
-    _check_count3(particles, battrs12, battrs13, None, wattrs, close=False)
+    if spattrs is None: spattrs = SplitAttrs()
+    _check_count3(particles, battrs12, battrs13, None, wattrs, close=False, spattrs=spattrs)
     assert len(particles) == 3
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
@@ -1540,9 +1551,11 @@ def count3(*particles: Particles,
     if mattrs3 is None: mattrs3 = MeshAttrs(particles[2], sattrs=sattrs13, battrs=battrs13, backend=mode)
 
     cparticles = [_to_c_particles(particle) for particle in particles]
+    # An extension compiled before the splits of count3 still serves the counts without them
+    split_kwargs = {'spattrs': spattrs} if spattrs.nsplits else {}
     return _dispatch(mode, 'count3', (*cparticles, mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
                      dict(wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13,
-                          ells=[] if ells is None else ells, symmetric=particles[1] is particles[2]),
+                          ells=[] if ells is None else ells, symmetric=particles[1] is particles[2], **split_kwargs),
                      cuda_tuning, cpu_tuning)
 
 

@@ -61,4 +61,8 @@ struct Count3Attrs {
     // binning, selection, veto and mesh on both legs, the histograms of the
     // leg (1, 3) then serve the leg (1, 2) too (count3_same_legs).
     bool symmetric = false;
+
+    // count3 only, on the CPU: with SPLIT_MATRIX, one histogram per triplet of
+    // the labels of particles 1, 2 and 3.
+    SplitAttrs spattrs{};
 };

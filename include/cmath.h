@@ -142,7 +142,8 @@ CUCOUNT_HOST_DEVICE inline Float get_bessel(int ell, Float x) {
 // Project spin-`spin` components s = (s1, s2) onto the (+, x) frame the pair
 // defines: east/north at unit vector r1 (basis fixed by the z pole), rotated by
 // `spin` times the position angle of r2 seen from r1. Both backends call this
-// with (r1, r2) in the same order for either particle's components.
+// with (r1, r2) in the same order for either particle's components. A particle
+// has no position angle seen from itself: it takes 0.
 //
 // A particle exactly at a pole has no defined east: the projection then
 // returns non-finite values rather than guessing.
@@ -186,7 +187,8 @@ CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
 
         Float tangent_east = tangent[0] * east[0] + tangent[1] * east[1] + tangent[2] * east[2];
         Float tangent_north = tangent[0] * north[0] + tangent[1] * north[1] + tangent[2] * north[2];
-        Float phi = atan2(tangent_east, tangent_north);
+        const bool coincident = (r1[0] == r2[0]) && (r1[1] == r2[1]) && (r1[2] == r2[2]);
+        Float phi = coincident ? Float(0) : atan2(tangent_east, tangent_north);
 
         Float sphi = sin(spin * phi);
         Float cphi = cos(spin * phi);

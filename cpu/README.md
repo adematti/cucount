@@ -59,9 +59,9 @@ Every ordered pair is counted, matching the CUDA backend: an autocorrelation
 counts each pair twice and includes self-pairs. With `symmetric=True`, which
 `cucount.numpy` and `cucount.jax` set when they are given the same `Particles`
 instance twice, the vectorised kernel visits the pairs of particles in different
-cells once and adds them at `mu` and `-mu`: same counts, in about half the time.
-It applies to `s`, `(s, mu)` and `(s, pole)` binning with the midpoint, x, y or
-z line of sight, the plain `w1 * w2` weighting and `scatter='scalar'`, and is
+cells once and adds them at `mu` and `-mu` (`pi` and `-pi`): same counts, in about half the time.
+It applies to `s`, `(s, mu)`, `(s, pole)` and `(rp, pi)` binning with the midpoint, x, y or
+z line of sight, without spin and with `scatter='scalar'`, and is
 ignored otherwise.
 
 `cpu.set_target('AVX2')` pins Highway to one ISA (`''` restores automatic
@@ -119,17 +119,17 @@ so it is checked once in the backend-neutral frontend before a backend is
 chosen. Ask for it on `cuda` or `cpu` and you get the same refusal;
 `tests/test_cpu.py` asserts that on both.
 
-Two paths sit behind that one entry point. The Highway kernel serves the
-shapes worth vectorising: `s`, `(s, mu)` and `(s, pole)` binning on a
-cartesian mesh, and jackknife splits for `s` and `(s, mu)` with the plain
-`w1 * w2` weighting. Everything else — `theta`, `rp`, `pi`, `k` axes in any
-combination, non-linear `mu` edges, the angular mesh — goes to the generic
-path in [src/count2.cpp](src/count2.cpp): a vectorised sweep bins the pairs,
-and the CUDA backend's own weighting (`include/weight2.h`) weights them, one
-pair at a time. The choice is made in `count2` (`src/count2.cpp`) and is invisible
-from Python: same call, same result, only slower. `tuning={'isa': ...}`,
-`'scatter'` and `'float32'` are kernel knobs and have no effect on the
-generic path.
+Two paths sit behind that one entry point, both vectorised. The Highway kernel
+serves the shapes worth a kernel of their own: `s`, `(s, mu)`, `(s, pole)` and
+`(rp, pi)` binning on a cartesian mesh, with any weights, spins, splits and
+edges. Everything else — `theta` and `k` axes, `rp` or `pi` in any other
+combination, the angular mesh — goes to the generic path in
+[src/count2.cpp](src/count2.cpp), whose one sweep bins and weights the pairs
+along any axes. It leaves to the scalar code of the CUDA backend
+(`include/weight2.h`) only the few pairs so close to the edge of a bin that
+rounding could move them. The choice is made in `count2` (`src/count2.cpp`) and
+is invisible from Python: same call, same result, only slower. `tuning={'isa': ...}`, `'scatter'` and
+`'float32'` are kernel knobs and have no effect on the generic path.
 
 ## Mesh
 
@@ -186,28 +186,29 @@ and precision axes.
 
 ## Scope
 
-Covered: `s` and `(s, mu)` binning; linear, log and arbitrary edges; every
+Covered: `s`, `(s, mu)` and `(rp, pi)` binning; linear, log and arbitrary edges; every
 LOS (`z`, `x`, `y`, midpoint, firstpoint, endpoint); periodic and
 non-periodic; `float`/`double`; per-object weights;
-spin/shear (galaxy-shear and shear-shear channels, via the scalar projection
-shared with CUDA in `include/cmath.h` — the SIMD distance cull is
-unchanged and surviving lanes take the shared per-pair math); bitwise (PIP),
-negative and 1D angular weights (same scalar-tail pattern, via the shared
-`pair_bitwise_weight` and `lookup_angular_weight`; the bit patterns ride
-double storage whatever the working precision).
+spin/shear (galaxy-shear and shear-shear channels), bitwise (PIP),
+negative and 1D angular weights, a vector of pairs at a time, as the shared
+`compute_spin_projection_cartesian`, `pair_bitwise_weight` and
+`lookup_angular_weight` compute them. The position angle of a pair of particles
+in the same direction, undefined, is 0. In single
+precision, `cos(theta) - 1` is computed from the distance between the points on
+the sphere, as `cos(theta)` does not resolve small angles.
 
 Multipoles: `(s, pole)` binning, with mu computed but not binned and
 `(2 ell + 1) P_ell(mu)` accumulated into the pole axis (the fastest one),
 through the `set_legendre` shared with CUDA. Pair selections on `s` and
-`theta` ride the same scalar tail as a per-pair veto.
+`theta` are masks on the vector of pairs.
 
-Covered by the generic path, at one pair per iteration: every remaining
+Covered by the generic path: every remaining
 binning variable (`theta`, `rp`, `pi`, `k`) in any combination and order the
-`BinAttrs` constructor accepts, including `(k, pole)` through the shared
-`get_bessel`; non-linear `mu` edges; the angular mesh, whose `(cos theta, phi)`
-candidate window is a port of `set_angular_bounds`; and the jackknife splits,
-which add the leading `3 * nsplits` output axis, of the requests that the
-kernel does not take with splits. The mesh it walks is the
+`BinAttrs` constructor accepts, including `(k, pole)`, with the Bessel functions
+of the shared `get_bessel`; the angular mesh, whose `(cos theta, phi)`
+candidate window is a port of `set_angular_bounds`; and the weights, spins and
+splits of these requests, the splits adding the leading `3 * nsplits` (or
+`nsplits * nsplits`) output axis. The mesh it walks is the
 CUDA one — same cell index, same `meshsize` from `MeshAttrs`, and the same
 rule that a particle carrying a zero individual weight is dropped — so the
 two backends form exactly the same candidate pairs.
@@ -223,7 +224,12 @@ and the normalized associated Legendre functions with CUDA, through
 `include/cmath.h`. Legs bin in `s` or `theta`, with multipoles up to
 `ELLMAX` (7). `close_pair` picks the search strategy, as on CUDA; all
 strategies enumerate the same triplets, and the meshes must be sized for the
-one chosen (see `include/count3close.h`).
+one chosen (see `include/count3close.h`). In `count3close`, one vectorised kernel
+selects and bins the three legs, and others compute the weights and the
+multipoles of the triplets. The multipoles factorize in the azimuths of the
+legs (1, 2) and (1, 3), so the strategies (1, 2) and (1, 3), which walk from particle 1,
+sum those of the third particles bin by bin for each close pair: with
+multipoles, they are 3 to 6 times faster than (2, 3).
 
 JAX: [src/ffi_bind.cpp](src/ffi_bind.cpp) builds `cucountlib.ffi_cpu`, the
 same three FFI entry points the CUDA arm provides, registered on the `cpu`
@@ -266,7 +272,7 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 | output layout | `layout.h` — `CountLayout` | both bindings |
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
-| pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 |
+| pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 near the edges of bins |
 | checks | `validate.h` — what both backends implement, checked by every binding | all bindings |
 | cell meshes | `mesh_math.h` — cell index, `mesh_ncells`, the particles of a `Mesh` (`mesh_position`, `mesh_sposition`, `mesh_value`), the window of cells around a particle and its walk (`get_cell_window`, `for_each_window_cell`, `get_window_cell`), pair geometry | both |
 
@@ -315,12 +321,12 @@ and the code outside `HWY_NAMESPACE` sits under `#if HWY_ONCE`.
 of the Highway count2 kernel (one per precision, shape and s binning, so that
 they build in parallel); without, the generic path and `count2`, with
 `-ffp-contract=off` (see `CMakeLists.txt`). `include/count2-inl.h` is the
-vectorised binning of an axis, per target, which the generic count2 sweep and
-the count3 fill share.
+vectorised binning, weights and spins of the pairs, per target, which the
+count2 kernel, its generic sweep and the triplet counts share.
 
 Functions compiled once per SIMD target, inside `HWY_NAMESPACE`, are CamelCase,
-as Highway's own (`SweepLeg`, `Count3CloseThirdLegs`); every other function is
+as Highway's own (`SweepLeg`, `Count3ClosePairs`); every other function is
 snake_case, as on CUDA, and takes the CUDA name where it does the same job
-(`count2`, `count3`, `count3close`, `set_mesh`, `sweep_leg`, `make_leg`).
+(`count2`, `count3`, `count3close`, `set_mesh`, `sweep_leg`).
 The meshes of catalogues 1, 2 and 3 are `mesh1`, `mesh2`
 and `mesh3` on both.

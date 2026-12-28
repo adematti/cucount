@@ -117,7 +117,10 @@ inline bool count3_same_legs(const Count3Attrs& attrs) {
 
 struct Count3Batch {
     // Per leg, 0 for (1, 2) and 1 for (1, 3): its bins, and the columns of a
-    // primary's histogram row (every order).
+    // primary's histogram row (every order). With splits, the separation bins
+    // of each label of the secondaries follow each other: bin ibin of label
+    // isplit is isplit * (nbins / nsplits) + ibin.
+    size_t nsplits = 1;
     size_t nbins[2] = {0, 0};
     size_t ncols[2] = {0, 0};
     // For each order m: the first column of its histogram, its columns per
@@ -141,15 +144,16 @@ struct Count3Batch {
 };
 
 
-inline Count3Batch make_count3_batch(const Count3PoleLayout& layout, const BinAttrs& battrs12, const BinAttrs& battrs13, bool same_legs) {
+inline Count3Batch make_count3_batch(const Count3PoleLayout& layout, const BinAttrs& battrs12, const BinAttrs& battrs13, bool same_legs, size_t nsplits = 1) {
     Count3Batch batch;
     for (int leg = 0; leg < 2; leg++)
         for (int ell = 0; ell < MMAX_SIZE; ell++)
             for (int m = 0; m < MMAX_SIZE; m++)
                 batch.column[leg][ell][m][0] = batch.column[leg][ell][m][1] = -1;
     if (battrs12.ndim == 0 || battrs13.ndim == 0) return batch;
-    batch.nbins[0] = battrs12.shape[0];
-    batch.nbins[1] = battrs13.shape[0];
+    batch.nsplits = nsplits;
+    batch.nbins[0] = nsplits * battrs12.shape[0];
+    batch.nbins[1] = nsplits * battrs13.shape[0];
     batch.same_legs = same_legs;
 
     if (layout.nprojs == 0) {
@@ -392,6 +396,15 @@ inline size_t count3_batch_rows(const Count3Batch& batch, size_t nprimaries) {
 }
 
 
+// Where bins ibin12 and ibin13 of the batch are in the counts, of axes the
+// labels of particles 2 and 3, then the separation bins.
+inline size_t count3_output_bin(const Count3Batch& batch, size_t ibin12, size_t ibin13) {
+    const size_t nbin12 = batch.nbins[0] / batch.nsplits, nbin13 = batch.nbins[1] / batch.nsplits;
+    const size_t isplit = (ibin12 / nbin12) * batch.nsplits + ibin13 / nbin13;
+    return (isplit * nbin12 + ibin12 % nbin12) * nbin13 + ibin13 % nbin13;
+}
+
+
 // Adds the products (as accumulated over the batches) to the counts,
 // contracted over m: for the multipoles (ell1, ell2) and m <= min(ell1, ell2),
 // the cos slot takes cos2 cos3 + sin2 sin3 and the sin slot
@@ -412,7 +425,7 @@ inline void count3_contract(const Count3Batch& batch, const Count3PoleLayout& la
     if (layout.nprojs == 0) {
         const Count3Block& block = plan.blocks[count3_block_index(0, 0, 0, 0, 0)];
         for (size_t ibin12 = 0; ibin12 < nbin12; ibin12++)
-            for (size_t ibin13 = 0; ibin13 < nbin13; ibin13++) counts[ibin12 * nbin13 + ibin13] += entry(block, ibin12, ibin13);
+            for (size_t ibin13 = 0; ibin13 < nbin13; ibin13++) counts[count3_output_bin(batch, ibin12, ibin13)] += entry(block, ibin12, ibin13);
         return;
     }
     size_t iproj = 0;
@@ -429,7 +442,7 @@ inline void count3_contract(const Count3Batch& batch, const Count3PoleLayout& la
                 const Count3Block& cos_cos = plan.blocks[count3_block_index(m, ell1, 0, ell2, 0)];
                 for (size_t ibin12 = 0; ibin12 < nbin12; ibin12++) {
                     for (size_t ibin13 = 0; ibin13 < nbin13; ibin13++) {
-                        double* counts_bin = counts + (ibin12 * nbin13 + ibin13) * layout.nprojs;
+                        double* counts_bin = counts + count3_output_bin(batch, ibin12, ibin13) * layout.nprojs;
                         if (m == 0) {
                             counts_bin[icos] += ell_norm * entry(cos_cos, ibin12, ibin13);
                             continue;

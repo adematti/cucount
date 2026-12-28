@@ -1,9 +1,9 @@
 // The CPU pair counts: see cpu/include/count2.h, as cuda/src/count2.cu.
 //
 // Compiled in two roles (cpu/CMakeLists.txt). With CUCOUNT_COUNT2_PART, a part
-// of the Highway kernel: Count2Part for one precision, one shape and one s
+// of the Highway kernel: Count2Part for one precision, one shape and one s (or rp)
 // binning, which CUCOUNT_COUNT2_FLOAT32 (0 or 1), CUCOUNT_COUNT2_SHAPE (0: s,
-// 1: (s, pole), 2: (s, mu)) and CUCOUNT_COUNT2_SBIN (BIN_LIN, BIN_LOG or
+// 1: (s, pole), 2: (s, mu), 3: (rp, pi)) and CUCOUNT_COUNT2_SBIN (BIN_LIN, BIN_LOG or
 // BIN_CUSTOM) set. The kernel is instantiated for every combination of the
 // other choices (line of sight, periodic box, scatter) and every SIMD target,
 // thousands of functions in all: in parts, they compile in parallel. Without,
@@ -11,9 +11,9 @@
 // between the two paths and the lowering of the shared attrs to the kernel's
 // flattened arguments.
 //
-// The generic path weights and accumulates a pair as the CUDA backend does,
-// with the shared include/weight2.h, over the same cells and their walk
-// (include/mesh_math.h). The sweep of a primary's candidates (Count2GenericRow)
+// The generic path walks the same cells as the CUDA backend
+// (include/mesh_math.h), and leaves the pairs near the edge of a bin to the shared
+// include/weight2.h. The sweep of a primary's candidates (Count2GenericRow)
 // computes s, mu, rp, pi and cos(theta) bit for bit as add_weight2 does: that
 // role is compiled with -ffp-contract=off, so that neither fuses a multiply and
 // an add the other does not.
@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -141,59 +142,27 @@ struct BinEdges {
     template <class D, class Float>
     static HWY_INLINE Binned<D> Index(D d, hn::VFromD<D> /*s*/, hn::VFromD<D> s2,
                            const BinSpec<Float>& bins) {
+        return Ladder(d, s2, bins, bins.sq.data(), bins.sq_lo, bins.sq_hi);
+    }
+
+    // The bins of value between lo and hi, edges being those of bins.
+    template <class D, class Float>
+    static HWY_INLINE Binned<D> Ladder(D d, hn::VFromD<D> value, const BinSpec<Float>& bins, const Float* edges, Float lo, Float hi) {
         const auto one = hn::Set(d, Float(1));
         auto count = hn::Zero(d);
         for (size_t iedge = 1; iedge < bins.nbins; ++iedge) {
-            count = count + hn::IfThenElseZero(hn::Ge(s2, hn::Set(d, bins.sq[iedge])), one);
+            count = count + hn::IfThenElseZero(hn::Ge(value, hn::Set(d, edges[iedge])), one);
         }
-        const auto in_bins = hn::And(hn::Ge(s2, hn::Set(d, bins.sq_lo)),
-                                hn::Lt(s2, hn::Set(d, bins.sq_hi)));
+        const auto in_bins = hn::And(hn::Ge(value, hn::Set(d, lo)), hn::Lt(value, hn::Set(d, hi)));
         return {ClampIndex(d, count, bins.last), in_bins};
     }
 };
 
-// set_legendre on a vector of mu: P_ell(mu) into legendre[ell * lanes], for the
-// orders set_legendre fills (from ellmin by ellstep with even orders only, else
-// every order up to ellmax).
-template <class D>
-static HWY_INLINE void SetLegendre(D d, hn::TFromD<D>* legendre, int ellmin, int ellmax, int ellstep,
-                                   hn::VFromD<D> mu) {
-    using Float = hn::TFromD<D>;
-    const size_t lanes = hn::Lanes(d);
-    const auto one = hn::Set(d, Float(1));
-    if ((ellmin % 2 == 0) && (ellstep % 2 == 0)) {
-        const auto mu2 = mu * mu, mu4 = mu2 * mu2, mu6 = mu4 * mu2, mu8 = mu4 * mu4;
-        for (int ell = ellmin; ell <= ellmax; ell += ellstep) {
-            auto value = hn::Zero(d);
-            if (ell == 0) value = one;
-            else if (ell == 2) value = (hn::Set(d, Float(3)) * mu2 - one) * hn::Set(d, Float(0.5));
-            else if (ell == 4) value = (hn::Set(d, Float(35)) * mu4 - hn::Set(d, Float(30)) * mu2 + hn::Set(d, Float(3))) * hn::Set(d, Float(0.125));
-            else if (ell == 6)
-                value = (hn::Set(d, Float(231)) * mu6 - hn::Set(d, Float(315)) * mu4 + hn::Set(d, Float(105)) * mu2 - hn::Set(d, Float(5))) * hn::Set(d, Float(0.0625));
-            else if (ell == 8)
-                value = (hn::Set(d, Float(6435)) * mu8 - hn::Set(d, Float(12012)) * mu6 + hn::Set(d, Float(6930)) * mu4 - hn::Set(d, Float(1260)) * mu2
-                         + hn::Set(d, Float(35))) * hn::Set(d, Float(1. / 128.));
-            hn::Store(value, d, legendre + static_cast<size_t>(ell) * lanes);
-        }
-    }
-    else {
-        hn::Store(one, d, legendre);
-        if (ellmax >= 1) hn::Store(mu, d, legendre + lanes);
-        for (int ell = 2; ell <= ellmax; ell++) {
-            const auto previous = hn::Load(d, legendre + static_cast<size_t>(ell - 1) * lanes);
-            const auto before = hn::Load(d, legendre + static_cast<size_t>(ell - 2) * lanes);
-            const auto value = (hn::Set(d, Float(2 * ell - 1)) * mu * previous - hn::Set(d, Float(ell - 1)) * before) / hn::Set(d, Float(ell));
-            hn::Store(value, d, legendre + static_cast<size_t>(ell) * lanes);
-        }
-    }
-}
-
 // Pairs in range, waiting to be added to the histograms. The geometry is
 // vectorised and the histograms are not: packing the pairs in between takes
-// the out-of-range lanes (more than half of them) out of the scalar loop, and
-// leaves the choice of the histograms out of the vector one. The number of
-// pairs is kept by the kernel, in a register: a member would be reloaded after
-// every store into the buffer, which might have changed it.
+// the out-of-range lanes (more than half of them) out of the scalar loop. The
+// number of pairs is kept by the kernel, in a register: a member would be
+// reloaded after every store into the buffer, which might have changed it.
 template <class Float, class Index>
 struct PairBuffer {
     static constexpr size_t capacity = 2048;
@@ -206,10 +175,15 @@ struct PairBuffer {
     }
 };
 
-// ScalarTail is compile-time: when false (plain w1 * w2 weighting) the whole
-// per-lane tail below is compiled out of the inner loop.
-template <class Float, int NDim, bool Poles, class SBin, LOS_TYPE LOS,
-          bool Periodic, ScatterKind SC, bool ScalarTail>
+// How a pair is weighted, at compile time, so that each kind leaves nothing of the
+// others in the inner loop. Product: w1 * w2. Factors: with any of the
+// selections, bitwise, angular and negative weights. Spin: the same, then the
+// spin projections, one weight per channel. All are computed in vectors.
+enum class PairWeighting { Product, Factors, Spin };
+
+// With RpPi, the two axes are rp and pi in place of s and mu.
+template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS,
+          bool Periodic, ScatterKind SC, PairWeighting Weighting>
 void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                 const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
                 const BinSpec<Float>& mubins) {
@@ -230,67 +204,49 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
     const int ellmax = (Poles && args.nells) ? ells[args.nells - 1] : 0;
     const size_t nbins_total = nbins_geom * nells;
 
-    // The plain w1 * w2 weighting goes through the pair buffer, which serves
-    // the jackknife splits and the pairs counted in both orders.
-    constexpr bool Plain = (SC == ScatterKind::Scalar) && !ScalarTail;
-    // Swapping the two particles turns mu into -mu, exactly, for these lines of
+    // The pairs go through the pair buffer, which serves the splits and the
+    // pairs counted in both orders.
+    constexpr bool Buffered = (SC == ScatterKind::Scalar);
+    // Swapping the two particles turns mu into -mu, and pi into -pi, exactly, for these lines of
     // sight; the others point to one particle of the pair.
     constexpr bool SwapFlipsMu = (LOS == LOS_X) || (LOS == LOS_Y) ||
                                  (LOS == LOS_Z) || (LOS == LOS_MIDPOINT);
-    const bool symmetric = Plain && SwapFlipsMu && args.symmetric;
-    // Swapped, a pair is in the same bins with the same weights without mu, and
-    // with even multipoles only (P_ell(-mu) = (-1)^ell P_ell(mu)).
-    const bool swap_in_forward = (NDim == 1) && !(Poles && !args.ells_even);
-    const size_t nsplits = Plain ? args.nsplits : 0;
-    const size_t nhistograms = nsplits ? 3 * nsplits : 1;
+    // The spins are projected in the frame of the first particle of the pair.
+    bool symmetric = Buffered && SwapFlipsMu && Weighting != PairWeighting::Spin && args.symmetric;
+    const size_t nsplits = Buffered ? args.nsplits : 0;
+    const size_t nhistograms = nsplits ? (args.split_matrix ? nsplits : 3) * nsplits : 1;
 
     // mu is needed for the mu axis and for the multipoles alike.
-    constexpr bool NeedMu = (NDim == 2) || Poles;
+    constexpr bool NeedMu = ((NDim == 2) && !RpPi) || Poles;
+    constexpr bool AxisLos = (LOS == LOS_X) || (LOS == LOS_Y) || (LOS == LOS_Z);
 
     // Spin channels replace the plain weight, matching the CUDA layout:
     // (plus, cross) for one spinning side, (plus*plus, cross*plus,
-    // cross*cross) for two. The SIMD geometry cull is untouched; surviving
-    // lanes take the shared scalar projection.
+    // cross*cross) for two, each with its histograms.
     const bool with_spin1 = !mesh1.e1.empty();
     const bool with_spin2 = !mesh2.e1.empty();
-    [[maybe_unused]] const bool has_spin = with_spin1 || with_spin2;
     const size_t nweights = 1 + (with_spin1 ? 1 : 0) + (with_spin2 ? 1 : 0);
 
-    // PIP (bitwise) and negative weighting stop the pair weight factorizing
-    // as w1 * w2, so like spin they ride the scalar tail; the application
-    // order (individual, bitwise, negative subtraction, then spin channels)
-    // mirrors the CUDA add_weight2. Both apply only when both sides carry
-    // the columns, like the CUDA kernel.
-    const size_t nbitwise = args.nbitwise;
-    [[maybe_unused]] const bool has_bitwise = !mesh1.bitwise_weight.empty() && !mesh2.bitwise_weight.empty() && nbitwise;
+    // The factors of the pair weight, in the order of get_pair_weight
+    // (include/weight2.h): bitwise, angular, then minus the negative weights.
+    // Bitwise and negative weights apply only when both sides carry them.
+    [[maybe_unused]] const bool has_bitwise = !mesh1.bitwise_weight.empty() && !mesh2.bitwise_weight.empty();
     [[maybe_unused]] const bool has_negative = !mesh1.negative_weight.empty() && !mesh2.negative_weight.empty();
-    [[maybe_unused]] const bool has_angular = args.angular_weight && args.angular_shape;
-    // Pair selections veto a pair outright; they ride the tail so the plain
-    // vector path needs no extra compare (and no extra instantiation).
-    [[maybe_unused]] const bool select_s = args.select_s;
-    [[maybe_unused]] const bool select_theta = args.select_theta;
-    const double select_s2_min = args.select_s_min * args.select_s_min;
-    const double select_s2_max = args.select_s_max * args.select_s_max;
-    BitwiseWeight bitwise = {};
-    IndexValue index_value_bitwise = {};  // synthetic: columns at offset 0, stride nbitwise
-    if (has_bitwise) {
-        bitwise.default_value = args.bitwise_default;
-        bitwise.nrealizations = args.bitwise_nrealizations;
-        bitwise.noffset = args.bitwise_noffset;
-        bitwise.p_nbits = args.bitwise_p_nbits;
-        bitwise.p_correction_nbits = const_cast<double*>(args.bitwise_p_correction);
-        index_value_bitwise.size_bitwise_weight = nbitwise;
-        index_value_bitwise.size = nbitwise;
-    }
-    AngularWeight angular = {};
-    if (has_angular) {
-        angular.ndim = 1;
-        angular.size = args.angular_shape;
-        angular.weight = const_cast<double*>(args.angular_weight);
-        angular.sep[0] = const_cast<double*>(args.angular_sep);
-        angular.sep_is_edges[0] = args.angular_sep_is_edges;
-        angular.bin[0] = static_cast<BIN_TYPE>(args.angular_bin);
-        angular.shape[0] = args.angular_shape;
+    [[maybe_unused]] const bool has_angular = args.angular_weight && args.angular_shape + args.angular_sep_is_edges >= 2;
+    [[maybe_unused]] const bool with_costheta = has_angular || args.select_theta;
+    const Float costheta_min = static_cast<Float>(args.costheta_min - kCosThetaOrigin<Float>);
+    const Float costheta_max = static_cast<Float>(args.costheta_max - kCosThetaOrigin<Float>);
+    const Float select_s2_min = static_cast<Float>(args.select_s_min * args.select_s_min);
+    const Float select_s2_max = static_cast<Float>(args.select_s_max * args.select_s_max);
+    BitwiseTable<Float> bitwise;
+    AngularTable<Float> angular;
+    if constexpr (Weighting != PairWeighting::Product) {
+        if (has_bitwise) {
+            bitwise.set(args.nbitwise, args.bitwise_default, args.bitwise_nrealizations, args.bitwise_noffset,
+                        args.bitwise_p_nbits, args.bitwise_p_correction);
+            symmetric = symmetric && bitwise.symmetric;
+        }
+        if (has_angular) angular.set(args.angular_sep, args.angular_weight, args.angular_shape, args.angular_sep_is_edges);
     }
 
     const MeshAttrs& mattrs = args.mattrs;
@@ -303,8 +259,27 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 
     // Pairs further apart than this are in no bin, or not selected; the margin
     // is for the rounding of the separation in the kernel.
-    const double smax = select_s ? std::min<double>(sbins.hi, args.select_s_max) : sbins.hi;
+    const double pi_max = RpPi ? std::max(std::fabs(static_cast<double>(mubins.lo)), std::fabs(static_cast<double>(mubins.hi))) : 0.;
+    const double sbins_max = std::sqrt(static_cast<double>(sbins.hi) * sbins.hi + pi_max * pi_max);
+    const double smax = args.select_s ? std::min<double>(sbins_max, args.select_s_max) : sbins_max;
     const Float s2_max = static_cast<Float>(smax * smax * (1. + 1e-5));
+    [[maybe_unused]] const Float rp2_max = static_cast<Float>(static_cast<double>(sbins.hi) * sbins.hi * (1. + 1e-5));
+    [[maybe_unused]] const Float pi2_max = static_cast<Float>(pi_max * pi_max * (1. + 1e-5));
+
+    // Whether no pair of two boxes can be in a bin.
+    const auto out_of_reach = [&](const Float lo1[3], const Float hi1[3], const Float lo2[3], const Float hi2[3]) {
+        if constexpr (RpPi && AxisLos) {
+            Float gaps2[3];
+            for (int axis = 0; axis < 3; ++axis) {
+                const Float gap = min_axis_separation(lo1, hi1, lo2, hi2, Periodic, boxsize, axis);
+                gaps2[axis] = gap * gap;
+            }
+            const Float parallel2 = gaps2[(LOS == LOS_X) ? 0 : (LOS == LOS_Y) ? 1 : 2];
+            return parallel2 > pi2_max || gaps2[0] + gaps2[1] + gaps2[2] - parallel2 > rp2_max;
+        } else {
+            return min_squared_separation(lo1, hi1, lo2, hi2, Periodic, boxsize) > s2_max;
+        }
+    };
 
     const long ncells1 = static_cast<long>(mesh_ncells(mattrs));
 
@@ -322,8 +297,38 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
         locals[0] = local.data();
 #endif
         using Index = hn::TFromD<decltype(di)>;
+        // The pairs, and the same swapped: one buffer for both is slower.
         PairBuffer<Float, Index> forward, swapped;
         size_t nforward = 0, nswapped = 0;
+        // Adds pairs to a buffer, given their bins over all histograms.
+        [[maybe_unused]] const auto append = [&](PairBuffer<Float, Index>& pairs, size_t& npairs,
+                                                 auto mask, auto index, auto weight) HWY_ATTR {
+            hn::CompressStore(index, IndexMask(d, mask), di, pairs.ibin + npairs);
+            npairs += hn::CompressStore(weight, mask, d, pairs.weight + npairs);
+            if (npairs >= PairBuffer<Float, Index>::capacity) {
+                pairs.add_to(local.data(), npairs);
+                npairs = 0;
+            }
+        };
+        // Adds pairs, given their bins in one histogram, to the histograms of
+        // their labels: that of the two labels with split_matrix; else that
+        // of the split they share, or those of (first particle in split1) and
+        // (second particle in split2).
+        [[maybe_unused]] const auto append_splits = [&](PairBuffer<Float, Index>& pairs, size_t& npairs,
+                                                        auto mask, auto index, auto weight, auto split1, auto split2) HWY_ATTR {
+            const auto size = hn::Set(di, static_cast<Index>(nbins_total));
+            if (args.split_matrix) {
+                append(pairs, npairs, mask, index + (split1 * hn::Set(di, static_cast<Index>(nsplits)) + split2) * size, weight);
+            } else {
+                const auto same = hn::Eq(split1, split2);
+                const auto first = hn::IfThenElse(same, split1, split1 + hn::Set(di, static_cast<Index>(nsplits)));
+                append(pairs, npairs, mask, index + first * size, weight);
+                // Most pairs share their split when the splits are regions of the sky.
+                const auto across = hn::AndNot(hn::RebindMask(d, same), mask);
+                if (!hn::AllFalse(d, across))
+                    append(pairs, npairs, across, index + (split2 + hn::Set(di, static_cast<Index>(2 * nsplits))) * size, weight);
+            }
+        };
         // Replicated per-lane histogram for the BinMajor strategy. A flat
         // buffer rather than an array of vectors, because sizeless SVE/RVV
         // vector types cannot be stored in a container; and allocated through
@@ -336,7 +341,7 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
         }
 
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp for schedule(dynamic, 1) nowait
 #endif
         for (long icell1 = 0; icell1 < ncells1; ++icell1) {
             if (mesh1.start[icell1] == mesh1.start[icell1 + 1]) continue;
@@ -357,65 +362,31 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 
                     for (size_t irun2 = mesh2.start[icell2]; irun2 < mesh2.start[icell2 + 1]; ++irun2) {
                         const auto& run2 = mesh2.runs[irun2];
-                        if (min_squared_separation(run1.lo, run1.hi, run2.lo, run2.hi,
-                                                 Periodic, boxsize) > s2_max) continue;
+                        if (out_of_reach(run1.lo, run1.hi, run2.lo, run2.hi)) continue;
                         const size_t begin2 = run2.begin, end2 = run2.end;
-
-                        // Adds the pairs of the two runs to their histograms:
-                        // that of the split they share, else those of (first
-                        // particle in split1) and (second particle in split2).
-                        const auto flush = [&]() HWY_ATTR {
-                            const auto add = [&](const PairBuffer<Float, Index>& pairs, size_t size,
-                                                 size_t split1, size_t split2) HWY_ATTR {
-                                if (split1 == split2) {
-                                    pairs.add_to(&local[split1 * nbins_total], size);
-                                } else {
-                                    pairs.add_to(&local[(nsplits + split1) * nbins_total], size);
-                                    pairs.add_to(&local[(2 * nsplits + split2) * nbins_total], size);
-                                }
-                            };
-                            add(forward, nforward, run1.split, run2.split);
-                            // Without mu, the swapped pairs are in the same bins.
-                            if (swap) {
-                                if (swap_in_forward) add(forward, nforward, run2.split, run1.split);
-                                else add(swapped, nswapped, run2.split, run1.split);
-                            }
-                            nforward = nswapped = 0;
-                        };
 
                         for (size_t i = run1.begin; i < run1.end; ++i) {
                             const Float position1[3] = {mesh1.x[i], mesh1.y[i], mesh1.z[i]};
-                            if (min_squared_separation(position1, position1, run2.lo, run2.hi,
-                                                     Periodic, boxsize) > s2_max) continue;
+                            if (out_of_reach(position1, position1, run2.lo, run2.hi)) continue;
                             const auto x1 = hn::Set(d, mesh1.x[i]);
                             const auto y1 = hn::Set(d, mesh1.y[i]);
                             const auto z1 = hn::Set(d, mesh1.z[i]);
                             const auto weight1 = hn::Set(d, mesh1.weight[i]);
 
-
-                            // LOS_FIRSTPOINT: particle 1's unit-sphere
-                            // position is constant across the j vector.
+                            // Particle 1's unit-sphere position, for
+                            // LOS_FIRSTPOINT and cos(theta), is constant
+                            // across the j vector.
                             auto sx1 = hn::Zero(d), sy1 = hn::Zero(d),
                                  sz1 = hn::Zero(d);
-                            if constexpr (LOS == LOS_FIRSTPOINT) {
+                            if (LOS == LOS_FIRSTPOINT || with_costheta) {
                                 sx1 = hn::Set(d, mesh1.sx[i]);
                                 sy1 = hn::Set(d, mesh1.sy[i]);
                                 sz1 = hn::Set(d, mesh1.sz[i]);
                             }
 
-                            Float sposition1[3] = {0, 0, 0};
-                            Float spin1[2] = {0, 0};
-                            if constexpr (ScalarTail) {
-                                if (has_spin || has_angular || select_theta) {
-                                    sposition1[0] = mesh1.sx[i];
-                                    sposition1[1] = mesh1.sy[i];
-                                    sposition1[2] = mesh1.sz[i];
-                                }
-                                if (with_spin1) {
-                                    spin1[0] = mesh1.e1[i];
-                                    spin1[1] = mesh1.e2[i];
-                                }
-                            }
+                            [[maybe_unused]] SpinFrame<Float> spin_frame;
+                            if constexpr (Weighting == PairWeighting::Spin)
+                                spin_frame.set(mesh1.sx[i], mesh1.sy[i], mesh1.sz[i]);
 
                             // The pairs of particle i with the vector of particles
                             // from j: the full vectors of the run, then the partial
@@ -428,12 +399,13 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                     if constexpr (Partial) return hn::And(active, mask);
                                     else return mask;
                                 };
-                                // LoadN: MaskedLoad may fault past the tail
-                                // on HWY_MEM_OPS_MIGHT_FAULT targets.
-                                const auto load = [&](const Float* pointer) HWY_ATTR {
-                                    if constexpr (Partial) return hn::LoadN(d, pointer, nactive);
-                                    else return hn::LoadU(d, pointer);
-                                };
+                                const auto load = [&](const Float* pointer) HWY_ATTR { return LoadActive<Partial>(d, pointer, nactive); };
+                                // The labels of the pairs, with splits only.
+                                [[maybe_unused]] auto split1 = hn::Zero(di), split2 = hn::Zero(di);
+                                if (nsplits) {
+                                    split1 = hn::Set(di, mesh1.split[i]);
+                                    split2 = LoadActive<Partial>(di, &mesh2.split[j], nactive);
+                                }
                                 const auto x2 = load(&mesh2.x[j]);
                                 const auto y2 = load(&mesh2.y[j]);
                                 const auto z2 = load(&mesh2.z[j]);
@@ -450,20 +422,94 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 
                                 const auto s2 = dx * dx + dy * dy + dz * dz;
 
+                                // The variable of the first axis, squared: s, or rp.
+                                auto first2 = s2;
+                                auto pi = hn::Zero(d);
+                                if constexpr (RpPi) {
+                                    if constexpr (LOS == LOS_Z) {
+                                        pi = dz;
+                                        first2 = dx * dx + dy * dy;
+                                    } else if constexpr (LOS == LOS_X) {
+                                        pi = dx;
+                                        first2 = dy * dy + dz * dz;
+                                    } else if constexpr (LOS == LOS_Y) {
+                                        pi = dy;
+                                        first2 = dx * dx + dz * dz;
+                                    } else {
+                                        if constexpr (LOS == LOS_FIRSTPOINT) {
+                                            pi = dx * sx1 + dy * sy1 + dz * sz1;
+                                        } else if constexpr (LOS == LOS_ENDPOINT) {
+                                            pi = dx * load(&mesh2.sx[j]) + dy * load(&mesh2.sy[j]) + dz * load(&mesh2.sz[j]);
+                                        } else {
+                                            const auto lx = x2 + x1, ly = y2 + y1, lz = z2 + z1;
+                                            const auto los2 = lx * lx + ly * ly + lz * lz;
+                                            const auto safe = hn::Gt(los2, hn::Zero(d));
+                                            pi = hn::IfThenElseZero(safe, (dx * lx + dy * ly + dz * lz) /
+                                                                              hn::Sqrt(hn::IfThenElse(safe, los2, hn::Set(d, Float(1)))));
+                                        }
+                                        first2 = hn::Max(s2 - pi * pi, hn::Zero(d));
+                                    }
+                                }
+
                                 // Many vectors hold no pair in range, and the
                                 // square roots and divisions below are the
                                 // bulk of the work.
-                                if (hn::AllFalse(d, in_run(hn::Le(s2, hn::Set(d, s2_max))))) return;
+                                if constexpr (RpPi) {
+                                    if (hn::AllFalse(d, in_run(hn::And(hn::Le(first2, hn::Set(d, rp2_max)),
+                                                                       hn::Le(pi * pi, hn::Set(d, pi2_max)))))) return;
+                                } else {
+                                    if (hn::AllFalse(d, in_run(hn::Le(s2, hn::Set(d, s2_max))))) return;
+                                }
 
                                 auto s = hn::Zero(d);
                                 if constexpr (SBin::needs_s || NeedMu)
-                                    s = hn::Sqrt(s2);
+                                    s = hn::Sqrt(first2);
 
-                                const auto sbinned = SBin::Index(d, s, s2, sbins);
+                                const auto sbinned = SBin::Index(d, s, first2, sbins);
                                 auto in_bins = in_run(sbinned.in_bins);
                                 auto ibin = sbinned.ibin;
+
+                                // cos(theta) - kCosThetaOrigin, and the selections.
+                                [[maybe_unused]] auto costheta = hn::Zero(d);
+                                if constexpr (Weighting != PairWeighting::Product) {
+                                    if (with_costheta) {
+                                        const auto sx2 = load(&mesh2.sx[j]), sy2 = load(&mesh2.sy[j]), sz2 = load(&mesh2.sz[j]);
+                                        if constexpr (kCosThetaOrigin<Float> == 0.) {
+                                            // A particle with itself is at theta = 0, whatever the rounding.
+                                            costheta = hn::Min(sx1 * sx2 + sy1 * sy2 + sz1 * sz2, hn::Set(d, Float(1)));
+                                        } else {
+                                            const auto dsx = sx2 - sx1, dsy = sy2 - sy1, dsz = sz2 - sz1;
+                                            costheta = hn::Set(d, Float(-0.5)) * (dsx * dsx + dsy * dsy + dsz * dsz);
+                                        }
+                                    }
+                                    if (args.select_theta)
+                                        in_bins = hn::And(in_bins, hn::And(hn::Ge(costheta, hn::Set(d, costheta_min)),
+                                                                           hn::Le(costheta, hn::Set(d, costheta_max))));
+                                    if (args.select_s)
+                                        in_bins = hn::And(in_bins, hn::And(hn::Ge(s2, hn::Set(d, select_s2_min)),
+                                                                           hn::Le(s2, hn::Set(d, select_s2_max))));
+                                }
                                 auto in_bins_swapped = in_bins;
                                 auto ibin_swapped = ibin;
+
+                                // Adds the second axis, mu or pi, linearly binned or along its edges.
+                                const auto index_second = [&](auto value) HWY_ATTR {
+                                    if (HWY_UNLIKELY(!mubins.edges.empty())) return BinEdges::Ladder(d, value, mubins, mubins.edges.data(), mubins.lo, mubins.hi);
+                                    return BinLinear::Index(d, value, value, mubins);
+                                };
+                                const auto bin_second = [&](auto value) HWY_ATTR {
+                                    if constexpr (Buffered && SwapFlipsMu) {
+                                        if (swap) {
+                                            const auto binned = index_second(hn::Neg(value));
+                                            in_bins_swapped = hn::And(in_bins, binned.in_bins);
+                                            ibin_swapped = ibin * hn::Set(di, static_cast<Index>(mubins.nbins)) + binned.ibin;
+                                        }
+                                    }
+                                    const auto binned = index_second(value);
+                                    in_bins = hn::And(in_bins, binned.in_bins);
+                                    ibin = ibin * hn::Set(di, static_cast<Index>(mubins.nbins)) + binned.ibin;
+                                };
+                                if constexpr (RpPi) bin_second(pi);
 
                                 // Declared unconditionally but written only
                                 // for poles; the compiler elides it entirely
@@ -517,166 +563,66 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                     mu = hn::IfThenElse(hn::Eq(s2, hn::Zero(d)),
                                                         hn::Zero(d), mu);
 
-                                    if constexpr (NDim == 2) {
-                                        if constexpr (Plain && SwapFlipsMu) {
-                                            if (swap) {
-                                                // mu is always linearly binned.
-                                                const auto mubinned = BinLinear::Index(d, hn::Neg(mu), mu, mubins);
-                                                in_bins_swapped = hn::And(in_bins, mubinned.in_bins);
-                                                ibin_swapped = ibin * hn::Set(di, static_cast<Index>(
-                                                                  mubins.nbins)) + mubinned.ibin;
-                                            }
-                                        }
-                                        const auto mubinned = BinLinear::Index(d, mu, mu, mubins);
-                                        in_bins = hn::And(in_bins, mubinned.in_bins);
-                                        ibin = ibin * hn::Set(di, static_cast<
-                                                            hn::TFromD<decltype(di)>>(
-                                                            mubins.nbins)) +
-                                              mubinned.ibin;
-                                    }
+                                    if constexpr (NDim == 2) bin_second(mu);
                                     if constexpr (Poles) hn::Store(mu, d, lane_mu);
                                 }
 
-                                const auto pair_weight = weight1 * weight2;
+                                auto pair_weight = weight1 * weight2;
+                                if constexpr (Weighting != PairWeighting::Product) {
+                                    const auto counted = hn::Or(in_bins, in_bins_swapped);
+                                    if (hn::AllFalse(d, counted)) return;
+                                    if (has_bitwise) pair_weight = pair_weight * BitwiseFactor<Partial>(d, bitwise, mesh1, i, mesh2, j, nactive);
+                                    if (has_angular) pair_weight = pair_weight * AngularFactor(d, angular, costheta, counted);
+                                    if (has_negative) pair_weight = pair_weight - hn::Set(d, mesh1.negative_weight[i]) * load(&mesh2.negative_weight[j]);
+                                }
 
-                                if constexpr (Plain) {
-                                    const auto append = [&](PairBuffer<Float, Index>& pairs, size_t& size,
-                                                            auto mask, auto index, auto weight) HWY_ATTR {
-                                        hn::CompressStore(index, IndexMask(d, mask), di, pairs.ibin + size);
-                                        size += hn::CompressStore(weight, mask, d, pairs.weight + size);
-                                    };
+                                if constexpr (Buffered) {
+                                    // Without mu, a swapped pair is in the same bins, with
+                                    // (-1)^ell times its weight; and in the same histogram
+                                    // without splits, where the two make one pair.
+                                    const bool swap_in_place = swap && NDim == 1 && !nsplits;
+                                    // (2 ell + 1) P_ell(mu) goes into the nells bins that
+                                    // follow the separation bin.
+                                    [[maybe_unused]] HWY_ALIGN Float legendre[Poles ? (MAX_POLE + 1) * HWY_MAX_LANES_D(decltype(d)) : 1];
                                     if constexpr (Poles) {
-                                        // (2 ell + 1) P_ell(mu) into the nells bins that
-                                        // follow the separation bin; swapped, (-1)^ell as much.
-                                        if (std::max(nforward, nswapped) + nells * lanes >
-                                            PairBuffer<Float, Index>::capacity) flush();
-                                        HWY_ALIGN Float legendre[(MAX_POLE + 1) * HWY_MAX_LANES_D(decltype(d))];
-                                        SetLegendre(d, legendre, ellmin, ellmax, ellstep_legendre,
-                                                    hn::Load(d, lane_mu));
-                                        const auto first = ibin * hn::Set(di, static_cast<Index>(nells));
-                                        for (size_t ill = 0; ill < nells; ++ill) {
-                                            const int ell = ells[ill];
-                                            const auto weight = pair_weight * hn::Set(d, static_cast<Float>(2 * ell + 1)) *
-                                                                hn::Load(d, legendre + static_cast<size_t>(ell) * lanes);
-                                            const auto index = first + hn::Set(di, static_cast<Index>(ill));
-                                            append(forward, nforward, in_bins, index, weight);
-                                            if (swap && !swap_in_forward)
-                                                append(swapped, nswapped, in_bins, index, (ell % 2) ? hn::Neg(weight) : weight);
-                                        }
-                                    } else {
-                                        append(forward, nforward, in_bins, ibin, pair_weight);
-                                        if (NDim == 2 && swap) append(swapped, nswapped, in_bins_swapped, ibin_swapped, pair_weight);
-                                        if (std::max(nforward, nswapped) >=
-                                            PairBuffer<Float, Index>::capacity) flush();
+                                        const auto mu = hn::Load(d, lane_mu);
+                                        SetLegendre(d, legendre, ellmin, ellmax, ellstep_legendre, mu, mu * mu);
                                     }
-                                } else if constexpr (SC == ScatterKind::Scalar) {
-                                    // Invalid lanes are steered to bin 0 with
-                                    // zero weight, so the store loop needs no
-                                    // unpredictable branch.
-                                    HWY_ALIGN hn::TFromD<decltype(di)>
-                                        lane_bin[HWY_MAX_LANES_D(decltype(di))];
-                                    HWY_ALIGN Float
-                                        lane_weight[HWY_MAX_LANES_D(decltype(d))];
-                                    hn::Store(hn::IfThenElseZero(
-                                                  IndexMask(d, in_bins), ibin),
-                                              di, lane_bin);
-                                    hn::Store(hn::IfThenElseZero(in_bins, pair_weight), d,
-                                              lane_weight);
-                                    // Surviving lanes take the shared
-                                    // scalar per-pair weighting. Masked
-                                    // lanes must be skipped by MASK, not
-                                    // weight: a zero weight would still
-                                    // subtract the negative product, and
-                                    // a NaN projection poisons bin 0.
-                                    HWY_ALIGN Float
-                                        lane_mask[HWY_MAX_LANES_D(decltype(d))];
-                                    hn::Store(hn::IfThenElseZero(
-                                                  in_bins, hn::Set(d, Float(1))),
-                                              d, lane_mask);
-                                    HWY_ALIGN Float
-                                        lane_s2[HWY_MAX_LANES_D(decltype(d))];
-                                    if (select_s) hn::Store(s2, d, lane_s2);
-                                    for (size_t ilane = 0; ilane < nactive; ++ilane) {
-                                        if (lane_mask[ilane] == Float(0)) continue;
-                                        const size_t i2 = j + ilane;
-                                        if (select_s) {
-                                            const double pair_s2 =
-                                                static_cast<double>(lane_s2[ilane]);
-                                            if (pair_s2 < select_s2_min ||
-                                                pair_s2 > select_s2_max) continue;
-                                        }
-                                        if (select_theta) {
-                                            const double costheta =
-                                                double(sposition1[0]) * mesh2.sx[i2] +
-                                                double(sposition1[1]) * mesh2.sy[i2] +
-                                                double(sposition1[2]) * mesh2.sz[i2];
-                                            if (costheta < args.costheta_min ||
-                                                costheta > args.costheta_max) continue;
-                                        }
-                                        const size_t pair_bin =
-                                            static_cast<size_t>(lane_bin[ilane]);
-                                        double weight =
-                                            static_cast<double>(lane_weight[ilane]);
-                                        if (has_bitwise) {
-                                            weight *= pairmath::pair_bitwise_weight(
-                                                &mesh1.bitwise_weight[i * nbitwise],
-                                                &mesh2.bitwise_weight[i2 * nbitwise],
-                                                index_value_bitwise, index_value_bitwise, bitwise);
-                                        }
-                                        if (has_angular) {
-                                            const double costheta[1] = {
-                                                double(sposition1[0]) * mesh2.sx[i2] +
-                                                double(sposition1[1]) * mesh2.sy[i2] +
-                                                double(sposition1[2]) * mesh2.sz[i2]};
-                                            weight *= pairmath::lookup_angular_weight<1>(
-                                                costheta, angular);
-                                        }
-                                        if (has_negative) {
-                                            weight -= static_cast<double>(mesh1.negative_weight[i]) *
-                                                      static_cast<double>(mesh2.negative_weight[i2]);
-                                        }
-                                        // The spin channels, as add_weight2
-                                        // weights them (cmath.h).
-                                        double channels[3] = {weight, 0., 0.};
-                                        size_t nchannels = 1;
-                                        if (has_spin) {
-                                            const Float sposition2[3] = {
-                                                mesh2.sx[i2], mesh2.sy[i2],
-                                                mesh2.sz[i2]};
-                                            Float spin2[2] = {0, 0};
-                                            if (with_spin2) {
-                                                spin2[0] = mesh2.e1[i2];
-                                                spin2[1] = mesh2.e2[i2];
-                                            }
-                                            nchannels = pairmath::set_spin_weights(
-                                                weight, sposition1, sposition2,
-                                                with_spin1 ? spin1 : nullptr, args.spin_order1,
-                                                with_spin2 ? spin2 : nullptr, args.spin_order2,
-                                                channels);
-                                        }
-
-                                        if constexpr (!Poles) {
-                                            for (size_t ichannel = 0; ichannel < nchannels; ++ichannel)
-                                                local[ichannel * nbins_total + pair_bin] += channels[ichannel];
-                                        } else {
-                                            // (2 ell + 1) P_ell(mu) into
-                                            // the nells bins that follow pair_bin.
-                                            const double pair_mu = lane_mu[ilane];
-                                            double legendre[MAX_POLE + 1];
-                                            pairmath::set_legendre(
-                                                legendre, ellmin, ellmax,
-                                                ellstep_legendre, pair_mu,
-                                                pair_mu * pair_mu);
+                                    // Adds the pairs with this weight, in the bins index of a channel.
+                                    const auto add_pairs = [&](auto weight, auto index, auto index_swapped) HWY_ATTR {
+                                        if constexpr (Poles) {
+                                            const auto first = index * hn::Set(di, static_cast<Index>(nells));
                                             for (size_t ill = 0; ill < nells; ++ill) {
                                                 const int ell = ells[ill];
-                                                const double factor =
-                                                    (2 * ell + 1) * legendre[ell];
-                                                const size_t pole_bin = pair_bin * nells + ill;
-                                                for (size_t ichannel = 0; ichannel < nchannels; ++ichannel)
-                                                    local[ichannel * nbins_total + pole_bin] +=
-                                                        channels[ichannel] * factor;
+                                                if (swap_in_place && ell % 2) continue;  // the two cancel
+                                                const auto pole_weight = weight * hn::Set(d, static_cast<Float>((swap_in_place ? 2 : 1) * (2 * ell + 1))) *
+                                                                         hn::Load(d, legendre + static_cast<size_t>(ell) * lanes);
+                                                const auto pole_index = first + hn::Set(di, static_cast<Index>(ill));
+                                                if (nsplits) {
+                                                    append_splits(forward, nforward, in_bins, pole_index, pole_weight, split1, split2);
+                                                    if (swap) append_splits(swapped, nswapped, in_bins, pole_index, (ell % 2) ? hn::Neg(pole_weight) : pole_weight, split2, split1);
+                                                } else {
+                                                    append(forward, nforward, in_bins, pole_index, pole_weight);
+                                                }
                                             }
+                                        } else if (nsplits) {
+                                            append_splits(forward, nforward, in_bins, index, weight, split1, split2);
+                                            if (swap) append_splits(swapped, nswapped, in_bins_swapped, index_swapped, weight, split2, split1);
+                                        } else {
+                                            append(forward, nforward, in_bins, index, swap_in_place ? weight + weight : weight);
+                                            if (NDim == 2 && swap) append(swapped, nswapped, in_bins_swapped, index_swapped, weight);
                                         }
+                                    };
+                                    if constexpr (Weighting == PairWeighting::Spin) {
+                                        HWY_ALIGN Float channels[MAX_NWEIGHT * HWY_MAX_LANES_D(decltype(d))];
+                                        const size_t nchannels = SetSpinWeights<Partial>(d, pair_weight, spin_frame, mesh1, i, args.spin_order1, mesh2, j, args.spin_order2, nactive, channels);
+                                        for (size_t ichannel = 0; ichannel < nchannels; ++ichannel) {
+                                            // The bins of a channel follow those of all the histograms of the previous one.
+                                            const auto index = ibin + hn::Set(di, static_cast<Index>(ichannel * nhistograms * nbins_geom));
+                                            add_pairs(hn::Load(d, channels + ichannel * lanes), index, index);
+                                        }
+                                    } else {
+                                        add_pairs(pair_weight, ibin, ibin_swapped);
                                     }
                                 } else {
                                     const auto weight = hn::IfThenElseZero(in_bins, pair_weight);
@@ -693,7 +639,6 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                             for (; j + lanes <= end2; j += lanes) pairs_with(j, std::false_type());
                             if (j < end2) pairs_with(j, std::true_type());
                         }
-                        if constexpr (Plain) flush();
                     }
                 }
             }
@@ -710,10 +655,15 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
             }
         }
 
-        // Sum over the threads, each on its range of bins: with jackknife
-        // splits, the histograms are tens of MB per thread. The loop above
-        // ends with a barrier, so all of them are complete.
+        if constexpr (Buffered) {
+            forward.add_to(local.data(), nforward);
+            swapped.add_to(local.data(), nswapped);
+        }
+
+        // Sum over the threads, each on its range of bins once all are
+        // complete: with splits, the histograms are tens of MB per thread.
 #ifdef _OPENMP
+#pragma omp barrier
 #pragma omp for schedule(static)
 #endif
         for (long block = 0; block < static_cast<long>((local_size + 4095) / 4096); ++block) {
@@ -729,49 +679,46 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 // These turn the runtime configuration into template parameters; Highway's
 // own dispatch picks the SIMD target outside them.
 
-template <class Float, int NDim, bool Poles, class SBin, LOS_TYPE LOS,
+template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS,
           bool Periodic>
 static void DispatchScatter(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                             const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
                             const BinSpec<Float>& mubins) {
-    // Spin/bitwise/negative/angular accumulation is scalar per surviving lane,
-    // so BinMajor's replicated histogram has nothing to offer; those requests
-    // always take Scalar, with the per-lane tail compiled in (ScalarTail).
+    // BinMajor serves the product of the individual weights only: the other requests always take Scalar.
     // Multipoles with the plain weighting go through the pair buffer, nells
     // entries per pair; `if constexpr` keeps BinMajor out of the Poles build.
-    const bool tail = args.spin1 || args.spin2 || (args.bitwise_weights1 && args.bitwise_weights2) ||
-                      (args.negative_weights1 && args.negative_weights2) || args.angular_weight ||
-                      args.select_s || args.select_theta;
-    if constexpr (Poles) {
-        if (tail) {
-            Count2Impl<Float, NDim, true, SBin, LOS, Periodic, ScatterKind::Scalar,
-                       true>(args, mesh1, mesh2, sbins, mubins);
-        } else {
-            Count2Impl<Float, NDim, true, SBin, LOS, Periodic, ScatterKind::Scalar,
-                       false>(args, mesh1, mesh2, sbins, mubins);
-        }
-    } else {
-        if (tail) {
-            Count2Impl<Float, NDim, false, SBin, LOS, Periodic,
-                       ScatterKind::Scalar, true>(args, mesh1, mesh2, sbins, mubins);
-        } else if (args.config.scatter == ScatterKind::Scalar || args.nsplits) {
-            Count2Impl<Float, NDim, false, SBin, LOS, Periodic,
-                       ScatterKind::Scalar, false>(args, mesh1, mesh2, sbins, mubins);
-        } else {
-            Count2Impl<Float, NDim, false, SBin, LOS, Periodic,
-                       ScatterKind::BinMajor, false>(args, mesh1, mesh2, sbins, mubins);
+    const bool with_factors = (args.bitwise_weights1 && args.bitwise_weights2) ||
+                              (args.negative_weights1 && args.negative_weights2) || args.angular_weight ||
+                              args.select_s || args.select_theta;
+    if (args.spin1 || args.spin2) {
+        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
+                   ScatterKind::Scalar, PairWeighting::Spin>(args, mesh1, mesh2, sbins, mubins);
+        return;
+    }
+    if (with_factors) {
+        Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
+                   ScatterKind::Scalar, PairWeighting::Factors>(args, mesh1, mesh2, sbins, mubins);
+        return;
+    }
+    if constexpr (!Poles) {
+        if (args.config.scatter == ScatterKind::BinMajor && !args.nsplits) {
+            Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
+                       ScatterKind::BinMajor, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
+            return;
         }
     }
+    Count2Impl<Float, NDim, Poles, RpPi, SBin, LOS, Periodic,
+               ScatterKind::Scalar, PairWeighting::Product>(args, mesh1, mesh2, sbins, mubins);
 }
 
-template <class Float, int NDim, bool Poles, class SBin, LOS_TYPE LOS>
+template <class Float, int NDim, bool Poles, bool RpPi, class SBin, LOS_TYPE LOS>
 static void DispatchPeriodic(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                              const VectorMesh<Float>& mesh2, const BinSpec<Float>& sbins,
                              const BinSpec<Float>& mubins) {
     if (args.mattrs.periodic) {
-        DispatchScatter<Float, NDim, Poles, SBin, LOS, true>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, NDim, Poles, RpPi, SBin, LOS, true>(args, mesh1, mesh2, sbins, mubins);
     } else {
-        DispatchScatter<Float, NDim, Poles, SBin, LOS, false>(args, mesh1, mesh2, sbins, mubins);
+        DispatchScatter<Float, NDim, Poles, RpPi, SBin, LOS, false>(args, mesh1, mesh2, sbins, mubins);
     }
 }
 
@@ -784,11 +731,12 @@ namespace {
 // generic path, so kPoles is never true for kNDim == 2.
 void Count2Part(const Count2KernelArgs& args) {
     using Float = std::conditional_t<CUCOUNT_COUNT2_FLOAT32 != 0, float, double>;
-    constexpr int kNDim = (CUCOUNT_COUNT2_SHAPE == 2) ? 2 : 1;
+    constexpr int kNDim = (CUCOUNT_COUNT2_SHAPE >= 2) ? 2 : 1;
+    constexpr bool kRpPi = (CUCOUNT_COUNT2_SHAPE == 3);
     constexpr bool kPoles = (CUCOUNT_COUNT2_SHAPE == 1);
     using SBin = std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LIN, BinLinear,
                                     std::conditional_t<CUCOUNT_COUNT2_SBIN == BIN_LOG, BinLog, BinEdges>>;
-    // mu is needed for the mu axis and for the multipoles alike.
+    // mu, or pi, is needed for the second axis and for the multipoles alike.
     constexpr bool kNeedMu = (kNDim == 2) || kPoles;
 
     BinSpec<Float> sbins, mubins;
@@ -805,10 +753,11 @@ void Count2Part(const Count2KernelArgs& args) {
     if constexpr (kNDim == 2) {
         mubins.set(args.muedges, args.nmubins, /*squared=*/false);
         mubins.inv_step = static_cast<Float>(1.0 / (args.muedges[1] - args.muedges[0]));
+        if (args.config.mubin != BIN_LIN) mubins.edges.assign(args.muedges, args.muedges + args.nmubins + 1);
         // The last mu bin includes its upper edge, as get_sep_bin_index closes
         // it: a mu is in the bins below the next value above that edge, and
         // the index of the edge itself is clamped to the last bin.
-        mubins.hi = std::nextafter(mubins.hi, std::numeric_limits<Float>::infinity());
+        if constexpr (!kRpPi) mubins.hi = std::nextafter(mubins.hi, std::numeric_limits<Float>::infinity());
     }
 
     // Every resolution gives the same counts, so which one ran is invisible
@@ -824,25 +773,25 @@ void Count2Part(const Count2KernelArgs& args) {
                      args.config.los == LOS_ENDPOINT));
     const VectorMesh<Float> mesh1 = set_vector_mesh<Float>(
         args.positions1, args.weights1, args.nparticles1, args.mattrs, args.spin1, with_spos,
-        args.bitwise_weights1, args.nbitwise, args.negative_weights1, args.split1, args.nsplits, args.nthreads);
+        args.bitwise_weights1, args.nbitwise, args.negative_weights1, args.split1, args.nthreads);
     const VectorMesh<Float> mesh2 = set_vector_mesh<Float>(
         args.positions2, args.weights2, args.nparticles2, args.mattrs, args.spin2, with_spos,
-        args.bitwise_weights2, args.nbitwise, args.negative_weights2, args.split2, args.nsplits, args.nthreads);
+        args.bitwise_weights2, args.nbitwise, args.negative_weights2, args.split2, args.nthreads);
     timer.meshed();
 
     // Without mu, LOS_Z stands in for every line of sight.
     if (!kNeedMu || args.config.los == LOS_Z) {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_Z>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_X) {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_X>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_Y) {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_Y>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_FIRSTPOINT) {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_FIRSTPOINT>(args, mesh1, mesh2, sbins, mubins);
     } else if (args.config.los == LOS_ENDPOINT) {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_ENDPOINT>(args, mesh1, mesh2, sbins, mubins);
     } else {
-        DispatchPeriodic<Float, kNDim, kPoles, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
+        DispatchPeriodic<Float, kNDim, kPoles, kRpPi, SBin, LOS_MIDPOINT>(args, mesh1, mesh2, sbins, mubins);
     }
 
     timer.write(args.timings);
@@ -856,43 +805,111 @@ using D = hn::ScalableTag<double>;
 using V = hn::Vec<D>;
 using M = hn::Mask<D>;
 
-// Sweeps the candidates of primary i1 a vector at a time, and accumulates
-// them into counts through flush_generic: see the generic path in cpu/include/count2.h.
+// The spherical Bessel functions get_bessel(ell, k s) for the multipoles and
+// the k of the plan, over (ell, k), a vector of k at a time: the same series
+// below BESSEL_XMIN and closed forms above, with Highway's sine and cosine.
+// Beyond their valid range, a vector is left to get_bessel.
+HWY_INLINE void SetBessels(D d, const GenericPlan& plan, double s, double* bessel) {
+    const size_t lanes = hn::Lanes(d);
+    const size_t nk = plan.k.size();
+    const Count2PoleLayout& layout = plan.layout;
+    const V one = hn::Set(d, 1.);
+    for (size_t ik = 0; ik < nk; ik += lanes) {
+        const size_t nactive = std::min(lanes, nk - ik);
+        const V x = hn::LoadN(d, &plan.k[ik], nactive) * hn::Set(d, s);
+        if (HWY_UNLIKELY(!hn::AllTrue(d, hn::Le(hn::Abs(x), hn::Set(d, 39000.))))) {
+            for (size_t ill = 0; ill < layout.nells; ill++)
+                for (size_t i = ik; i < ik + nactive; i++) bessel[ill * nk + i] = pairmath::get_bessel(static_cast<int>(layout.ells[ill]), plan.k[i] * s);
+            continue;
+        }
+        const M small = hn::Lt(x, hn::Set(d, pairmath::BESSEL_XMIN));
+        const V x2 = x * x;
+        const V invx = one / x;
+        const V invx2 = invx * invx;
+        V sin = hn::Zero(d), cos = hn::Zero(d);
+        hn::SinCos(d, x, sin, cos);
+        for (size_t ill = 0; ill < layout.nells; ill++) {
+            V series = hn::Zero(d), closed = hn::Zero(d);
+            if (layout.ells[ill] == 0) {
+                series = one - x2 / hn::Set(d, 6.) + x2 * x2 / hn::Set(d, 120.) - x2 * x2 * x2 / hn::Set(d, 5040.);
+                closed = sin * invx;
+            }
+            else if (layout.ells[ill] == 2) {
+                series = x2 / hn::Set(d, 15.) - x2 * x2 / hn::Set(d, 210.) + x2 * x2 * x2 / hn::Set(d, 11340.);
+                closed = (hn::Set(d, 3.) * invx2 - one) * sin * invx - hn::Set(d, 3.) * cos * invx2;
+            }
+            else if (layout.ells[ill] == 4) {
+                const V invx3 = invx2 * invx, invx4 = invx2 * invx2;
+                series = x2 * x2 / hn::Set(d, 945.) - x2 * x2 * x2 / hn::Set(d, 10395.);
+                closed = hn::Set(d, 5.) * (hn::Set(d, 2.) * invx2 - hn::Set(d, 21.) * invx4) * cos +
+                         (invx - hn::Set(d, 45.) * invx3 + hn::Set(d, 105.) * invx2 * invx3) * sin;
+            }
+            hn::StoreN(hn::IfThenElse(small, series, closed), d, bessel + ill * nk + ik, nactive);
+        }
+    }
+}
+
+// Adds factor times the size values to counts.
+HWY_INLINE void AddScaled(D d, double factor, const double* values, size_t size, double* counts) {
+    const size_t lanes = hn::Lanes(d);
+    const V scale = hn::Set(d, factor);
+    size_t i = 0;
+    for (; i + lanes <= size; i += lanes) hn::StoreU(hn::LoadU(d, counts + i) + scale * hn::LoadU(d, values + i), d, counts + i);
+    for (; i < size; i++) counts[i] += factor * values[i];
+}
+
+// Sweeps the candidates of primary i1 a vector at a time, and adds them to the
+// counts of a thread: see the generic path in cpu/include/count2.h.
 void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratch, double* counts) {
     const D d;
     const hn::RebindToSigned<D> di;
     const size_t lanes = hn::Lanes(d);
     const MeshAttrs& mattrs = plan.attrs->mattrs;
+    const WeightAttrs& wattrs = plan.attrs->wattrs;
     const Count2PoleLayout& layout = plan.layout;
+    const VectorMesh<double>&particles1 = plan.particles1, &particles2 = plan.particles2;
     const double* position1 = mesh_position(*plan.mesh1, i1);
     const double* sposition1 = mesh_sposition(*plan.mesh1, i1);
     const V x1 = hn::Set(d, position1[0]), y1 = hn::Set(d, position1[1]), z1 = hn::Set(d, position1[2]);
     const V sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const V zero = hn::Zero(d), unset = hn::Set(d, pairmath::kUnsetPairVariable);
-    // The weight of the primary, as add_weight2 starts the product.
-    const IndexValue& index_value1 = plan.mesh1->index_value;
-    const V weight1 = hn::Set(d, index_value1.size_individual_weight ? mesh_value(*plan.mesh1, i1)[index_value1.start_individual_weight] : 1.);
+    const V weight1 = hn::Set(d, particles1.weight.empty() ? 1. : particles1.weight[i1]);
+    const V negative1 = hn::Set(d, plan.with_negative ? particles1.negative_weight[i1] : 0.);
+    const V split1 = hn::Set(d, plan.with_splits ? particles1.split[i1] : 0.);
+    SpinFrame<double> spin_frame;
+    if (plan.with_spin) spin_frame.set(sposition1[0], sposition1[1], sposition1[2]);
+    const V nsplits = hn::Set(d, static_cast<double>(plan.attrs->spattrs.nsplits));
+    const V nbins = hn::Set(d, static_cast<double>(layout.nbins));
+    const V nbins_per_flat = hn::Set(d, static_cast<double>(std::max(layout.nells, size_t(1)) * std::max(layout.nk, size_t(1))));
     const V cull_s2 = hn::Set(d, plan.cull_s2);
     const V cull_costheta_min = hn::Set(d, plan.cull_costheta_min), cull_costheta_max = hn::Set(d, plan.cull_costheta_max);
+    const int ellmin = layout.nells ? static_cast<int>(layout.ells[0]) : 0, ellmax = layout.nells ? static_cast<int>(layout.ells[layout.nells - 1]) : 0;
+    HWY_ALIGN double legendre[(MAX_POLE + 1) * HWY_MAX_LANES_D(D)];
+    HWY_ALIGN double channels[MAX_NWEIGHT * HWY_MAX_LANES_D(D)];
+    HWY_ALIGN int64_t lane_index[HWY_MAX_LANES_D(D)];
 
     scratch.ranges.clear();
     for_each_candidate_range(mattrs, *plan.mesh2, position1, sposition1,
                              [&](size_t begin, size_t end) { scratch.ranges.emplace_back(begin, end); });
-    // CompressStore may write a whole vector.
-    const size_t size = GenericScratch::kCapacity + lanes;
-    if (scratch.index.size() < size) {
-        scratch.index.resize(size);
+    // What a vector of candidates can add on top of the capacity; CompressStore may write a whole vector.
+    const size_t size = GenericScratch::kCapacity + (plan.nentries + 1) * lanes;
+    if (scratch.bin.size() < size) {
         scratch.ambiguous.resize(size);
-        for (auto* buffer : {&scratch.bin, &scratch.weight, &scratch.s, &scratch.mu, &scratch.mu2}) buffer->resize(size);
+        scratch.bin.resize(size);
+        scratch.weight.resize(size);
+        scratch.bessel.resize(lanes * layout.nells * layout.nk);
     }
 
-    size_t nbinned = 0, nambiguous = 0;
+    size_t nentries = 0, nambiguous = 0;
+    // Adds the entries and the ambiguous candidates found so far to the counts.
+    const auto flush = [&]() {
+        for (size_t ientry = 0; ientry < nentries; ientry++) counts[static_cast<size_t>(scratch.bin[ientry])] += scratch.weight[ientry];
+        if (nambiguous) add_ambiguous(plan, i1, scratch, nambiguous, counts);
+        nentries = nambiguous = 0;
+    };
     for (const auto& range : scratch.ranges) {
         for (size_t j = range.first; j < range.second; j += lanes) {
-            if (nbinned + lanes > GenericScratch::kCapacity || nambiguous + lanes > GenericScratch::kCapacity) {
-                flush_generic(plan, i1, scratch, nbinned, nambiguous, counts);
-                nbinned = nambiguous = 0;
-            }
+            if (nentries > GenericScratch::kCapacity || nambiguous > GenericScratch::kCapacity) flush();
             const size_t nactive = std::min(lanes, range.second - j);
             const M valid = hn::FirstN(d, nactive);
             const auto index = hn::Iota(di, static_cast<int64_t>(j));
@@ -900,9 +917,9 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
 
             V x2 = zero, y2 = zero, z2 = zero, dx = zero, dy = zero, dz = zero, s2 = zero;
             if (plan.with_positions) {
-                x2 = hn::LoadN(d, &plan.x[j], nactive);
-                y2 = hn::LoadN(d, &plan.y[j], nactive);
-                z2 = hn::LoadN(d, &plan.z[j], nactive);
+                x2 = hn::LoadN(d, &particles2.x[j], nactive);
+                y2 = hn::LoadN(d, &particles2.y[j], nactive);
+                z2 = hn::LoadN(d, &particles2.z[j], nactive);
                 dx = x2 - x1;
                 dy = y2 - y1;
                 dz = z2 - z1;
@@ -922,9 +939,9 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
             }
             V sx2 = zero, sy2 = zero, sz2 = zero, costheta = zero;
             if (plan.with_spositions) {
-                sx2 = hn::LoadN(d, &plan.sx[j], nactive);
-                sy2 = hn::LoadN(d, &plan.sy[j], nactive);
-                sz2 = hn::LoadN(d, &plan.sz[j], nactive);
+                sx2 = hn::LoadN(d, &particles2.sx[j], nactive);
+                sy2 = hn::LoadN(d, &particles2.sy[j], nactive);
+                sz2 = hn::LoadN(d, &particles2.sz[j], nactive);
                 costheta = sx1 * sx2 + sy1 * sy2 + sz1 * sz2;
                 alive = hn::AndNot(hn::Or(hn::Lt(costheta, cull_costheta_min), hn::Gt(costheta, cull_costheta_max)), alive);
                 if (plan.selection.with_theta) {
@@ -958,6 +975,9 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
                     else mu2 = (dlos * dlos) / s2;
                 }
                 if (layout.required_mu) mu2 = mu * mu;
+                const M coincident = hn::Eq(s2, zero);
+                mu = hn::IfThenZeroElse(coincident, mu);
+                mu2 = hn::IfThenZeroElse(coincident, mu2);
             }
 
             V flat = zero;
@@ -978,58 +998,82 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
             if (!hn::AllFalse(d, ambiguous))
                 nambiguous += hn::CompressStore(index, hn::RebindMask(di, ambiguous), di, &scratch.ambiguous[nambiguous]);
             const M binned = hn::And(alive, sure);
-            if (!hn::AllFalse(d, binned)) {
-                hn::CompressStore(flat, binned, d, &scratch.bin[nbinned]);
-                if (plan.plain_weights) {
-                    const V weight = plan.weight2.empty() ? weight1 : weight1 * hn::LoadN(d, &plan.weight2[j], nactive);
-                    hn::CompressStore(weight, binned, d, &scratch.weight[nbinned]);
+            if (hn::AllFalse(d, binned)) continue;
+
+            // The weights, as get_pair_weight and set_spin_weights compute them.
+            V pair_weight = particles2.weight.empty() ? weight1 : weight1 * hn::LoadN(d, &particles2.weight[j], nactive);
+            if (plan.with_bitwise) pair_weight = pair_weight * BitwiseFactor<true>(d, plan.bitwise, particles1, i1, particles2, j, nactive);
+            if (plan.with_angular) pair_weight = pair_weight * AngularFactor(d, plan.angular, hn::Min(costheta, hn::Set(d, 1.)), binned);
+            if (plan.with_negative) pair_weight = pair_weight - negative1 * hn::LoadN(d, &particles2.negative_weight[j], nactive);
+            const size_t nchannels = SetSpinWeights<true>(d, pair_weight, spin_frame, particles1, i1, static_cast<int>(wattrs.spin[0]),
+                                                          particles2, j, static_cast<int>(wattrs.spin[1]), nactive, channels);
+            if (layout.nells) SetLegendre(d, legendre, ellmin, ellmax, layout.ells_even ? 2 : 1, mu, mu2);
+
+            if (layout.tail == Count2Tail::KPole) {
+                HWY_ALIGN double lane_s[HWY_MAX_LANES_D(D)];
+                hn::Store(s, d, lane_s);
+                const size_t nlanes = hn::CompressStore(hn::Iota(di, int64_t{0}), hn::RebindMask(di, binned), di, lane_index);
+                for (size_t ilane = 0; ilane < nlanes; ilane++)
+                    SetBessels(d, plan, lane_s[lane_index[ilane]], &scratch.bessel[static_cast<size_t>(lane_index[ilane]) * layout.nells * layout.nk]);
+            }
+
+            // Adds the pairs of selected with their weights to the histograms of target, one per channel.
+            const auto add_pairs = [&](M selected, V target) HWY_ATTR {
+                V first = target * nbins + flat * nbins_per_flat;
+                if (layout.tail == Count2Tail::KPole) {
+                    // Pair by pair, over the k in vectors; the counts of the thread have k last (get_generic_index).
+                    HWY_ALIGN double lane_first[HWY_MAX_LANES_D(D)];
+                    hn::Store(first, d, lane_first);
+                    const size_t nlanes = hn::CompressStore(hn::Iota(di, int64_t{0}), hn::RebindMask(di, selected), di, lane_index);
+                    for (size_t ilane = 0; ilane < nlanes; ilane++) {
+                        const size_t lane = static_cast<size_t>(lane_index[ilane]);
+                        for (size_t ichannel = 0; ichannel < nchannels; ichannel++) {
+                            double* bins = counts + static_cast<size_t>(lane_first[lane]) + ichannel * layout.split_size * layout.nbins;
+                            for (size_t ill = 0; ill < layout.nells; ill++) {
+                                const size_t ell = layout.ells[ill];
+                                // (-1)^(ell / 2), the i^ell of the plane-wave expansion.
+                                const double factor = ((ell / 2) % 2 ? -1. : 1.) * static_cast<double>(2 * ell + 1) * legendre[ell * lanes + lane];
+                                AddScaled(d, channels[ichannel * lanes + lane] * factor, &scratch.bessel[(lane * layout.nells + ill) * layout.nk], layout.nk, bins + ill * layout.nk);
+                            }
+                        }
+                    }
+                    return;
                 }
-                if (plan.tail_s) hn::CompressStore(s, binned, d, &scratch.s[nbinned]);
-                if (plan.tail_mu) hn::CompressStore(mu, binned, d, &scratch.mu[nbinned]);
-                if (plan.tail_mu2) hn::CompressStore(mu2, binned, d, &scratch.mu2[nbinned]);
-                nbinned += hn::CompressStore(index, hn::RebindMask(di, binned), di, &scratch.index[nbinned]);
+                for (size_t ichannel = 0; ichannel < nchannels; ichannel++) {
+                    const V weight = hn::Load(d, channels + ichannel * lanes);
+                    if (layout.tail == Count2Tail::Plain) {
+                        hn::CompressStore(first, selected, d, &scratch.bin[nentries]);
+                        nentries += hn::CompressStore(weight, selected, d, &scratch.weight[nentries]);
+                    }
+                    else {
+                        for (size_t ill = 0; ill < layout.nells; ill++) {
+                            const size_t ell = layout.ells[ill];
+                            hn::CompressStore(first + hn::Set(d, static_cast<double>(ill)), selected, d, &scratch.bin[nentries]);
+                            nentries += hn::CompressStore(weight * hn::Set(d, static_cast<double>(2 * ell + 1)) * hn::Load(d, legendre + ell * lanes), selected, d, &scratch.weight[nentries]);
+                        }
+                    }
+                    first = first + nbins * hn::Set(d, static_cast<double>(layout.split_size));
+                }
+            };
+
+            if (!plan.with_splits) {
+                add_pairs(binned, zero);
+            }
+            else {
+                // The histograms get_split_targets gives.
+                const V split2 = hn::LoadN(d, &particles2.split[j], nactive);
+                if (plan.attrs->spattrs.mode == SPLIT_MATRIX) {
+                    add_pairs(binned, split1 * nsplits + split2);
+                }
+                else {
+                    const M same = hn::Eq(split1, split2);
+                    add_pairs(binned, hn::IfThenElse(same, split1, nsplits + split1));
+                    add_pairs(hn::AndNot(same, binned), nsplits + nsplits + split2);
+                }
             }
         }
     }
-    if (nbinned || nambiguous) flush_generic(plan, i1, scratch, nbinned, nambiguous, counts);
-}
-
-// get_bessel(ell, k[ik] * s) for ik < nk, a vector of k at a time: the same
-// series below BESSEL_XMIN and closed forms above, with Highway's sine and
-// cosine. Beyond their valid range, a vector is left to get_bessel.
-void SphericalBessels(int ell, double s, const double* k, size_t nk, double* out) {
-    const D d;
-    const size_t lanes = hn::Lanes(d);
-    const V one = hn::Set(d, 1.);
-    for (size_t ik = 0; ik < nk; ik += lanes) {
-        const size_t nactive = std::min(lanes, nk - ik);
-        const V x = hn::LoadN(d, k + ik, nactive) * hn::Set(d, s);
-        if (!hn::AllTrue(d, hn::Le(hn::Abs(x), hn::Set(d, 39000.))) || (ell != 0 && ell != 2 && ell != 4)) {
-            for (size_t i = 0; i < nactive; i++) out[ik + i] = pairmath::get_bessel(ell, k[ik + i] * s);
-            continue;
-        }
-        const V x2 = x * x;
-        const V invx = one / x;
-        const V invx2 = invx * invx;
-        V sin = hn::Zero(d), cos = hn::Zero(d);
-        hn::SinCos(d, x, sin, cos);
-        V series, closed;
-        if (ell == 0) {
-            series = one - x2 / hn::Set(d, 6.) + x2 * x2 / hn::Set(d, 120.) - x2 * x2 * x2 / hn::Set(d, 5040.);
-            closed = sin * invx;
-        }
-        else if (ell == 2) {
-            series = x2 / hn::Set(d, 15.) - x2 * x2 / hn::Set(d, 210.) + x2 * x2 * x2 / hn::Set(d, 11340.);
-            closed = (hn::Set(d, 3.) * invx2 - one) * sin * invx - hn::Set(d, 3.) * cos * invx2;
-        }
-        else {
-            const V invx3 = invx2 * invx, invx4 = invx2 * invx2;
-            series = x2 * x2 / hn::Set(d, 945.) - x2 * x2 * x2 / hn::Set(d, 10395.);
-            closed = hn::Set(d, 5.) * (hn::Set(d, 2.) * invx2 - hn::Set(d, 21.) * invx4) * cos +
-                     (invx - hn::Set(d, 45.) * invx3 + hn::Set(d, 105.) * invx2 * invx3) * sin;
-        }
-        hn::StoreN(hn::IfThenElse(hn::Lt(x, hn::Set(d, pairmath::BESSEL_XMIN)), series, closed), d, out + ik, nactive);
-    }
+    flush();
 }
 
 #endif  // CUCOUNT_COUNT2_PART
@@ -1056,32 +1100,30 @@ void count2_kernel_part<CUCOUNT_COUNT2_FLOAT32 != 0, CUCOUNT_COUNT2_SHAPE, CUCOU
 #else  // CUCOUNT_COUNT2_PART
 
 HWY_EXPORT(Count2GenericRow);
-HWY_EXPORT(SphericalBessels);
 
 namespace {
 
-// The add of a pair into the thread's histogram.
-struct PlainAdd {
+// The add of a pair to the counts of a thread.
+struct GenericAdd {
+    const Count2PoleLayout& layout;
     double* counts;
-    void operator()(size_t index, double value) const { counts[index] += value; }
+    void operator()(size_t index, double value) const { counts[get_generic_index(layout, index)] += value; }
 };
 
-// The spherical Bessel functions of k s, for all k of the plan at once.
-struct Bessel {
+// The spherical Bessel functions of k s, one k of the plan at a time.
+struct GenericBessel {
     const GenericPlan& plan;
-    GenericScratch& scratch;
-    void set(int ell, double s) {
-        scratch.bessel.resize(plan.k.size());
-        HWY_DYNAMIC_DISPATCH(SphericalBessels)(ell, s, plan.k.data(), plan.k.size(), scratch.bessel.data());
-    }
-    double operator()(size_t ik) const { return scratch.bessel[ik]; }
+    int ell = 0;
+    double s = 0.;
+    void set(int new_ell, double new_s) { ell = new_ell; s = new_s; }
+    double operator()(size_t ik) const { return pairmath::get_bessel(ell, plan.k[ik] * s); }
 };
 
 }  // namespace
 
 
 // ---------------------------------------------------------------------------
-// The plan of the sweep, and the accumulation of what it sorted
+// The plan of the sweep, and the pairs it leaves to the scalar code
 // ---------------------------------------------------------------------------
 
 GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, size_t nbins) {
@@ -1113,7 +1155,7 @@ GenericAxis make_generic_axis(VAR_TYPE var, BIN_TYPE bin, const double* edges, s
 }
 
 GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const Mesh& mesh2,
-                              const Count2PoleLayout& layout) {
+                              const Count2PoleLayout& layout, int nthreads) {
     constexpr double kInfinity = std::numeric_limits<double>::infinity();
     // The margin of the culls, relative to the squared separation bounds.
     constexpr double kCullMargin = 1e-10;
@@ -1125,22 +1167,20 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     plan.mesh2 = &mesh2;
     const BinAttrs& battrs = attrs.battrs;
 
-    const bool with_poles = (layout.tail == Count2Tail::Pole || layout.tail == Count2Tail::KPole);
-    plan.tail_s = (layout.tail == Count2Tail::KPole);
-    plan.tail_mu = with_poles && layout.required_mu;
-    plan.tail_mu2 = with_poles;
-    const IndexValue& index_value1 = mesh1.index_value;
-    const IndexValue& index_value2 = mesh2.index_value;
-    const bool with_splits = index_value1.size_split && index_value2.size_split && attrs.spattrs.mode == SPLIT_JACKKNIFE;
-    plan.plain_weights = (layout.tail == Count2Tail::Plain) && !with_splits &&
-                         !(index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) &&
-                         !attrs.wattrs.angular.size &&
-                         !(index_value1.size_negative_weight && index_value2.size_negative_weight) &&
-                         !index_value1.size_spin && !index_value2.size_spin;
-    if (plan.plain_weights && index_value2.size_individual_weight) {
-        plan.weight2.resize(mesh2.total_nparticles);
-        for (size_t j = 0; j < mesh2.total_nparticles; j++) plan.weight2[j] = mesh_value(mesh2, j)[index_value2.start_individual_weight];
-    }
+    // The factors of the weight that a pair takes from both of its particles.
+    const IndexValue &index_value1 = mesh1.index_value, &index_value2 = mesh2.index_value;
+    const WeightAttrs& wattrs = attrs.wattrs;
+    plan.with_bitwise = index_value1.size_bitwise_weight && index_value2.size_bitwise_weight;
+    if (plan.with_bitwise)
+        plan.bitwise.set(index_value1.size_bitwise_weight, wattrs.bitwise.default_value, wattrs.bitwise.nrealizations, wattrs.bitwise.noffset,
+                         wattrs.bitwise.p_nbits, wattrs.bitwise.p_correction_nbits);
+    plan.with_angular = wattrs.angular.size && wattrs.angular.shape[0] + wattrs.angular.sep_is_edges[0] >= 2;
+    if (plan.with_angular) plan.angular.set(wattrs.angular.sep[0], wattrs.angular.weight, wattrs.angular.shape[0], wattrs.angular.sep_is_edges[0]);
+    plan.with_negative = index_value1.size_negative_weight && index_value2.size_negative_weight;
+    plan.with_spin = index_value1.size_spin || index_value2.size_spin;
+    plan.with_splits = index_value1.size_split && index_value2.size_split && attrs.spattrs.mode != SPLIT_NONE;
+    const size_t nchannels = 1 + (index_value1.size_spin ? 1 : 0) + (index_value2.size_spin ? 1 : 0);
+    plan.nentries = nchannels * ((plan.with_splits && attrs.spattrs.mode != SPLIT_MATRIX) ? 2 : 1) * std::max(layout.nells, size_t(1));
     if (layout.tail == Count2Tail::KPole) {
         const size_t ik_dim = layout.nbinned;
         plan.k.resize(layout.nk);
@@ -1182,62 +1222,40 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
         if (std::isfinite(bound)) s2_scale = std::max(s2_scale, std::abs(bound));
     plan.s2_guard = kGenericGuard * s2_scale;
 
-    // The second catalogue's coordinates, SoA, as far as the sweep reads them.
+    // The two catalogues, SoA, as far as the sweep reads them.
     const bool with_mu = layout.required_mu || layout.required_mu2;
     plan.with_positions = layout.required_s || with_mu || plan.selection.with_s;
-    plan.with_spositions = with_theta || plan.selection.with_theta || (with_mu && layout.los == LOS_ENDPOINT);
-    if (plan.with_positions) {
-        for (auto* coordinate : {&plan.x, &plan.y, &plan.z}) coordinate->resize(mesh2.total_nparticles);
-        for (size_t j = 0; j < mesh2.total_nparticles; j++) {
-            plan.x[j] = mesh_position(mesh2, j)[0];
-            plan.y[j] = mesh_position(mesh2, j)[1];
-            plan.z[j] = mesh_position(mesh2, j)[2];
-        }
-    }
-    if (plan.with_spositions) {
-        for (auto* coordinate : {&plan.sx, &plan.sy, &plan.sz}) coordinate->resize(mesh2.total_nparticles);
-        for (size_t j = 0; j < mesh2.total_nparticles; j++) {
-            plan.sx[j] = mesh_sposition(mesh2, j)[0];
-            plan.sy[j] = mesh_sposition(mesh2, j)[1];
-            plan.sz[j] = mesh_sposition(mesh2, j)[2];
-        }
+    plan.with_spositions = with_theta || plan.selection.with_theta || plan.with_angular || plan.with_spin || (with_mu && layout.los == LOS_ENDPOINT);
+    for (const bool second : {false, true}) {
+        const Mesh& mesh = second ? mesh2 : mesh1;
+        MeshColumns columns;
+        columns.positions = plan.with_positions;
+        columns.spositions = plan.with_spositions;
+        columns.weight = mesh.index_value.size_individual_weight;
+        columns.spin = mesh.index_value.size_spin;
+        columns.bitwise_weight = plan.with_bitwise;
+        columns.negative_weight = plan.with_negative;
+        columns.split = plan.with_splits;
+        (second ? plan.particles2 : plan.particles1) = copy_mesh(mesh, columns, nthreads);
     }
     return plan;
 }
 
-void flush_generic(const GenericPlan& plan, size_t i1, GenericScratch& scratch, size_t nbinned,
-                   size_t nambiguous, double* counts) {
-    const Mesh& mesh1 = *plan.mesh1;
-    const Mesh& mesh2 = *plan.mesh2;
+void add_ambiguous(const GenericPlan& plan, size_t i1, const GenericScratch& scratch, size_t nambiguous, double* counts) {
+    const Mesh &mesh1 = *plan.mesh1, &mesh2 = *plan.mesh2;
     const Count2Attrs& attrs = *plan.attrs;
     const double* position1 = mesh_position(mesh1, i1);
     const double* sposition1 = mesh_sposition(mesh1, i1);
-    const double* value1 = mesh_value(mesh1, i1);
 
     for (size_t ipair = 0; ipair < nambiguous; ipair++) {
         const size_t i2 = static_cast<size_t>(scratch.ambiguous[ipair]);
         if (!is_selected_pair(sposition1, mesh_sposition(mesh2, i2), position1, mesh_position(mesh2, i2),
                               attrs.sattrs, attrs.mattrs))
             continue;
-        pairmath::add_weight2(PlainAdd{counts}, Bessel{plan, scratch}, sposition1, mesh_sposition(mesh2, i2),
-                              position1, mesh_position(mesh2, i2), value1, mesh_value(mesh2, i2),
+        pairmath::add_weight2(GenericAdd{plan.layout, counts}, GenericBessel{plan}, sposition1, mesh_sposition(mesh2, i2),
+                              position1, mesh_position(mesh2, i2), mesh_value(mesh1, i1), mesh_value(mesh2, i2),
                               mesh1.index_value, mesh2.index_value, attrs.battrs, attrs.wattrs, attrs.mattrs,
                               attrs.spattrs, plan.layout);
-    }
-
-    if (plan.plain_weights) {
-        for (size_t ipair = 0; ipair < nbinned; ipair++)
-            counts[static_cast<size_t>(scratch.bin[ipair])] += scratch.weight[ipair];
-        return;
-    }
-    for (size_t ipair = 0; ipair < nbinned; ipair++) {
-        const size_t i2 = static_cast<size_t>(scratch.index[ipair]);
-        pairmath::accumulate_pair(PlainAdd{counts}, Bessel{plan, scratch}, static_cast<size_t>(scratch.bin[ipair]),
-                                  plan.tail_s ? scratch.s[ipair] : pairmath::kUnsetPairVariable,
-                                  plan.tail_mu ? scratch.mu[ipair] : pairmath::kUnsetPairVariable,
-                                  plan.tail_mu2 ? scratch.mu2[ipair] : pairmath::kUnsetPairVariable,
-                                  sposition1, mesh_sposition(mesh2, i2), value1, mesh_value(mesh2, i2),
-                                  mesh1.index_value, mesh2.index_value, attrs.wattrs, attrs.spattrs, plan.layout);
     }
 }
 
@@ -1258,7 +1276,7 @@ void count2_generic(const Count2Args& args) {
     const Count2PoleLayout layout =
         make_count2_pole_layout(mesh1.index_value, mesh2.index_value, args.attrs.battrs, args.attrs.spattrs);
     const size_t csize = layout.csize;
-    const GenericPlan plan = make_generic_plan(args.attrs, mesh1, mesh2, layout);
+    const GenericPlan plan = make_generic_plan(args.attrs, mesh1, mesh2, layout, args.nthreads);
 
     timer.meshed();
 
@@ -1281,7 +1299,7 @@ void count2_generic(const Count2Args& args) {
 #ifdef _OPENMP
 #pragma omp critical
 #endif
-            for (size_t ibin = 0; ibin < csize; ibin++) args.out[ibin] += local[ibin];
+            for (size_t ibin = 0; ibin < csize; ibin++) args.out[ibin] += local[get_generic_index(layout, ibin)];
         }
     }
 
@@ -1304,6 +1322,12 @@ template <> void count2_kernel_part<false, 1, BIN_CUSTOM>(const Count2KernelArgs
 template <> void count2_kernel_part<false, 2, BIN_LIN>(const Count2KernelArgs&);
 template <> void count2_kernel_part<false, 2, BIN_LOG>(const Count2KernelArgs&);
 template <> void count2_kernel_part<false, 2, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void count2_kernel_part<false, 3, BIN_LIN>(const Count2KernelArgs&);
+template <> void count2_kernel_part<false, 3, BIN_LOG>(const Count2KernelArgs&);
+template <> void count2_kernel_part<false, 3, BIN_CUSTOM>(const Count2KernelArgs&);
+template <> void count2_kernel_part<true, 3, BIN_LIN>(const Count2KernelArgs&);
+template <> void count2_kernel_part<true, 3, BIN_LOG>(const Count2KernelArgs&);
+template <> void count2_kernel_part<true, 3, BIN_CUSTOM>(const Count2KernelArgs&);
 template <> void count2_kernel_part<true, 0, BIN_LIN>(const Count2KernelArgs&);
 template <> void count2_kernel_part<true, 0, BIN_LOG>(const Count2KernelArgs&);
 template <> void count2_kernel_part<true, 0, BIN_CUSTOM>(const Count2KernelArgs&);
@@ -1328,7 +1352,8 @@ void count2_kernel_sbin(const Count2KernelArgs& args) {
 // (s, pole) has ndim 1, as s alone.
 template <bool Float32>
 void count2_kernel_shape(const Count2KernelArgs& args) {
-    if (args.config.ndim == 2) count2_kernel_sbin<Float32, 2>(args);
+    if (args.config.rp_pi) count2_kernel_sbin<Float32, 3>(args);
+    else if (args.config.ndim == 2) count2_kernel_sbin<Float32, 2>(args);
     else if (args.nells) count2_kernel_sbin<Float32, 1>(args);
     else count2_kernel_sbin<Float32, 0>(args);
 }
@@ -1402,26 +1427,29 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     const SelectionAttrs& sattrs = args.attrs.sattrs;
     const SplitAttrs& spattrs = args.attrs.spattrs;
 
-    // The vectorised kernel serves s, (s, mu) with linear mu bins and (s, pole)
-    // on a cartesian mesh. Which second axis: mu bins, or the multipoles.
-    // ndim == 2 alone is ambiguous, as (s, pole) has ndim 2 as well.
-    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
-    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_MU && battrs.bin[1] == BIN_LIN);
-    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_POLE);
-    bool vectorized = (mattrs.type == MESH_CARTESIAN) && (with_s || with_mu || with_poles);
-    if (spattrs.nsplits || particles1.index_value.size_split || particles2.index_value.size_split) {
-        // Jackknife splits choose the histogram of a pair, which the kernel
-        // does for the w1 * w2 weighting, without selections or multipoles.
-        const IndexValue &index_value1 = particles1.index_value, &index_value2 = particles2.index_value;
-        const bool with_splits = spattrs.mode == SPLIT_JACKKNIFE && spattrs.nsplits &&
-                                 index_value1.size_split && index_value2.size_split;
-        const bool plain = !(index_value1.size_spin || index_value2.size_spin ||
-                             (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight) ||
-                             (index_value1.size_negative_weight && index_value2.size_negative_weight) ||
-                             wattrs.angular.size || sattrs.ndim);
-        vectorized = vectorized && with_splits && plain && !with_poles;
+    // A label is an index into the histograms: one out of range would write out of them.
+    if (spattrs.nsplits) {
+        for (const Particles* particles : {&particles1, &particles2}) {
+            for (size_t i = 0; i < particles->size; i++) {
+                const long split = pairmath::get_split_label(&particles->values[i * particles->index_value.size], particles->index_value);
+                if (split < 0 || static_cast<size_t>(split) >= spattrs.nsplits)
+                    throw std::invalid_argument("count2: split labels must be in [0, nsplits)");
+            }
+        }
     }
-    // Anything the vectorised kernel does not cover (theta, rp, pi or k axes,
+
+    // The vectorised kernel serves s, (s, mu), (s, pole) and (rp, pi) on a
+    // cartesian mesh. Which second axis: ndim == 2 alone is ambiguous.
+    const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
+    const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_MU);
+    const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_POLE);
+    const bool with_rp_pi = (battrs.ndim == 2 && battrs.var[0] == VAR_RP && battrs.var[1] == VAR_PI
+                             && battrs.los[0] == battrs.los[1] && battrs.array[0][0] >= 0.);
+    bool vectorized = (mattrs.type == MESH_CARTESIAN) && (with_s || with_mu || with_poles || with_rp_pi);
+    // Splits choose the histogram of a pair, from the labels of its two particles.
+    if (spattrs.nsplits)
+        vectorized = vectorized && spattrs.mode != SPLIT_NONE && particles1.index_value.size_split && particles2.index_value.size_split;
+    // Anything the kernel does not cover (theta or k axes, rp or pi alone,
     // the angular mesh) goes to the generic path, which is slower but complete;
     // the tuning has no effect there.
     if (!vectorized) {
@@ -1485,7 +1513,7 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
 
     kernel_args.sedges = battrs.array[0];
     kernel_args.nsbins = battrs.shape[0];
-    if (with_mu) {
+    if (with_mu || with_rp_pi) {
         kernel_args.muedges = battrs.array[1];
         kernel_args.nmubins = battrs.shape[1];
     }
@@ -1513,15 +1541,21 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
         kernel_args.config.sbin = BIN_CUSTOM;
     }
 
-    kernel_args.config.ndim = with_mu ? 2 : 1;
-    if (with_mu || with_poles) kernel_args.config.los = battrs.los[1];
+    kernel_args.config.ndim = (with_mu || with_rp_pi) ? 2 : 1;
+    kernel_args.config.rp_pi = with_rp_pi;
+    if (with_mu || with_rp_pi) kernel_args.config.mubin = battrs.bin[1];
+    if (with_mu || with_poles || with_rp_pi) kernel_args.config.los = battrs.los[1];
     if (spattrs.nsplits) {
         kernel_args.split1 = columns1.split.data();
         kernel_args.split2 = columns2.split.data();
         kernel_args.nsplits = spattrs.nsplits;
+        kernel_args.split_matrix = (spattrs.mode == SPLIT_MATRIX);
     }
     kernel_args.symmetric = tuning.symmetric;
-    kernel_args.config.float32 = tuning.float32;
+    // In single precision, the bins over all histograms, MAX_NWEIGHT channels at most, are numbered in int32.
+    const size_t nhistograms = MAX_NWEIGHT * std::max(kernel_args.split_matrix ? spattrs.nsplits * spattrs.nsplits : 3 * spattrs.nsplits, size_t(1));
+    const size_t nbins_total = kernel_args.nsbins * std::max(kernel_args.nmubins, size_t(1)) * std::max(kernel_args.nells, size_t(1));
+    kernel_args.config.float32 = tuning.float32 && nhistograms * nbins_total <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
     kernel_args.config.scatter = tuning.scatter;
     kernel_args.nthreads = args.nthreads;
 

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "mesh.h"
+#include "weight2.h"
 
 namespace cucount {
 namespace cpu {
@@ -30,20 +31,15 @@ T* mesh_malloc(size_t count) {
 // The particles in cell order: the cumulative counts of the particles by cell
 // into cell_start (ncells + 1 entries), and the particles themselves,
 // returned. cell_of gives each particle's cell, ncells or more for none;
-// within a cell, the particles keep the order of visit, the input order if
-// empty.
-std::vector<size_t> sort_by_cell(const size_t* cell_of, size_t nparticles, size_t ncells, size_t* cell_start,
-                                 const std::vector<size_t>& visit = {}) {
+// within a cell, the particles keep the input order.
+std::vector<size_t> sort_by_cell(const size_t* cell_of, size_t nparticles, size_t ncells, size_t* cell_start) {
     std::fill(cell_start, cell_start + ncells + 1, size_t(0));
     for (size_t i = 0; i < nparticles; ++i)
         if (cell_of[i] < ncells) ++cell_start[cell_of[i] + 1];
     for (size_t icell = 0; icell < ncells; ++icell) cell_start[icell + 1] += cell_start[icell];
     std::vector<size_t> fill(cell_start, cell_start + ncells), order(cell_start[ncells]);
-    const size_t nvisits = visit.empty() ? nparticles : visit.size();
-    for (size_t ivisit = 0; ivisit < nvisits; ++ivisit) {
-        const size_t i = visit.empty() ? ivisit : visit[ivisit];
+    for (size_t i = 0; i < nparticles; ++i)
         if (cell_of[i] < ncells) order[fill[cell_of[i]]++] = i;
-    }
     return order;
 }
 
@@ -68,7 +64,7 @@ template <class Float>
 VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights, size_t nparticles,
                                   const MeshAttrs& mattrs, const double* spin, bool with_spositions,
                                   const double* bitwise_weights, size_t nbitwise, const double* negative_weights,
-                                  const size_t* split, size_t nsplits, int nthreads) {
+                                  const size_t* split, int nthreads) {
     VectorMesh<Float> mesh;
     const size_t ncells = mesh_ncells(mattrs);
     // A particle of zero weight is in cell ncells, out of the mesh.
@@ -79,14 +75,8 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
     for (long i = 0; i < static_cast<long>(nparticles); ++i)
         cell_of[i] = (weights && weights[i] == 0.) ? ncells : cell_index(mattrs, &positions[3 * i]);
 
-    // Particles by cell, then by split, then in the input order.
-    std::vector<size_t> by_split;
-    if (split) {
-        std::vector<size_t> split_start(nsplits + 1);
-        by_split = sort_by_cell(split, nparticles, nsplits, split_start.data());
-    }
     std::vector<size_t> cell_start(ncells + 1);
-    const std::vector<size_t> order = sort_by_cell(cell_of.data(), nparticles, ncells, cell_start.data(), by_split);
+    const std::vector<size_t> order = sort_by_cell(cell_of.data(), nparticles, ncells, cell_start.data());
     const size_t total_nparticles = cell_start[ncells];
 
     mesh.x.resize(total_nparticles);
@@ -102,8 +92,14 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
         mesh.e1.resize(total_nparticles);
         mesh.e2.resize(total_nparticles);
     }
-    if (bitwise_weights && nbitwise) mesh.bitwise_weight.resize(total_nparticles * nbitwise);
+    using Word = typename VectorMesh<Float>::Word;
+    constexpr size_t nwords = sizeof(uint64_t) / sizeof(Word);
+    if (bitwise_weights && nbitwise) {
+        mesh.bitwise_weight.resize(total_nparticles * nbitwise * nwords);
+        mesh.nbits.resize(total_nparticles);
+    }
     if (negative_weights) mesh.negative_weight.resize(total_nparticles);
+    if (split) mesh.split.resize(total_nparticles);
 
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(static)
@@ -128,22 +124,25 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
             mesh.e2[offset] = static_cast<Float>(spin[2 * i + 1]);
         }
         if (bitwise_weights && nbitwise) {
-            // Bit patterns: copied verbatim, never narrowed.
-            for (size_t ibitwise = 0; ibitwise < nbitwise; ++ibitwise)
-                mesh.bitwise_weight[offset * nbitwise + ibitwise] = bitwise_weights[i * nbitwise + ibitwise];
+            // Bit patterns: cut in words, never converted.
+            for (size_t ibitwise = 0; ibitwise < nbitwise; ++ibitwise) {
+                const uint64_t bits = static_cast<uint64_t>(pairmath::get_packed_long(&bitwise_weights[i * nbitwise + ibitwise]));
+                for (size_t iword = 0; iword < nwords; ++iword)
+                    mesh.bitwise_weight[(ibitwise * nwords + iword) * total_nparticles + offset] = static_cast<Word>(bits >> (iword * 8 * sizeof(Word)));
+                mesh.nbits[offset] += CUCOUNT_POPCOUNT(bits);
+            }
         }
         if (negative_weights) mesh.negative_weight[offset] = static_cast<Float>(negative_weights[i]);
+        if (split) mesh.split[offset] = static_cast<typename VectorMesh<Float>::Index>(split[i]);
     }
 
-    // Runs of one split in one cell, with their bounding boxes.
+    // The nonempty cells, with their bounding boxes.
     mesh.start.assign(ncells + 1, 0);
     for (size_t icell = 0; icell < ncells; ++icell) {
-        for (size_t offset = cell_start[icell]; offset < cell_start[icell + 1];) {
+        if (cell_start[icell] < cell_start[icell + 1]) {
             typename VectorMesh<Float>::Run run;
-            run.begin = offset;
-            run.split = split ? split[order[offset]] : 0;
-            while (offset < cell_start[icell + 1] && !(split && split[order[offset]] != run.split)) ++offset;
-            run.end = offset;
+            run.begin = cell_start[icell];
+            run.end = cell_start[icell + 1];
             set_run_box(mesh, run);
             mesh.runs.push_back(run);
         }
@@ -153,9 +152,9 @@ VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights
 }
 
 template VectorMesh<float> set_vector_mesh<float>(const double*, const double*, size_t, const MeshAttrs&, const double*, bool,
-                                                  const double*, size_t, const double*, const size_t*, size_t, int);
+                                                  const double*, size_t, const double*, const size_t*, int);
 template VectorMesh<double> set_vector_mesh<double>(const double*, const double*, size_t, const MeshAttrs&, const double*, bool,
-                                                    const double*, size_t, const double*, const size_t*, size_t, int);
+                                                    const double*, size_t, const double*, const size_t*, int);
 
 Mesh set_mesh(const Particles& particles, const MeshAttrs& mattrs, int nthreads) {
     Mesh mesh{};
@@ -218,35 +217,66 @@ Mesh set_mesh(const Particles& particles, const MeshAttrs& mattrs, int nthreads)
     return mesh;
 }
 
-VectorMesh<double> vector_mesh(const Mesh& mesh, bool with_spositions, int nthreads) {
+VectorMesh<double> copy_mesh(const Mesh& mesh, const MeshColumns& columns, int nthreads) {
     VectorMesh<double> soa;
-    soa.x.resize(mesh.total_nparticles);
-    soa.y.resize(mesh.total_nparticles);
-    soa.z.resize(mesh.total_nparticles);
-    soa.weight.resize(mesh.total_nparticles);
-    if (with_spositions) {
-        soa.sx.resize(mesh.total_nparticles);
-        soa.sy.resize(mesh.total_nparticles);
-        soa.sz.resize(mesh.total_nparticles);
+    const IndexValue& index_value = mesh.index_value;
+    const size_t nparticles = mesh.total_nparticles;
+    const size_t nbitwise = columns.bitwise_weight ? index_value.size_bitwise_weight : 0;
+    if (columns.positions) for (auto* column : {&soa.x, &soa.y, &soa.z}) column->resize(nparticles);
+    if (columns.spositions) for (auto* column : {&soa.sx, &soa.sy, &soa.sz}) column->resize(nparticles);
+    if (columns.weight) soa.weight.resize(nparticles);
+    if (columns.spin) for (auto* column : {&soa.e1, &soa.e2}) column->resize(nparticles);
+    if (nbitwise) {
+        soa.bitwise_weight.resize(nbitwise * nparticles);
+        soa.nbits.resize(nparticles);
     }
-    const long total = static_cast<long>(mesh.total_nparticles);
+    if (columns.negative_weight) soa.negative_weight.resize(nparticles);
+    if (columns.split) soa.split.resize(nparticles);
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(static)
 #endif
-    for (long i = 0; i < total; i++) {
-        const double* position = mesh_position(mesh, i);
+    for (long iparticle = 0; iparticle < static_cast<long>(nparticles); iparticle++) {
+        const size_t i = static_cast<size_t>(iparticle);
         const double* value = mesh_value(mesh, i);
-        soa.x[i] = position[0];
-        soa.y[i] = position[1];
-        soa.z[i] = position[2];
-        if (with_spositions) {
+        if (columns.positions) {
+            const double* position = mesh_position(mesh, i);
+            soa.x[i] = position[0];
+            soa.y[i] = position[1];
+            soa.z[i] = position[2];
+        }
+        if (columns.spositions) {
             const double* sposition = mesh_sposition(mesh, i);
             soa.sx[i] = sposition[0];
             soa.sy[i] = sposition[1];
             soa.sz[i] = sposition[2];
         }
-        soa.weight[i] = pairmath::get_particle_weight(value, mesh.index_value);
+        if (columns.weight) soa.weight[i] = index_value.size_individual_weight ? value[index_value.start_individual_weight] : 1.;
+        if (columns.spin) {
+            soa.e1[i] = value[index_value.start_spin];
+            soa.e2[i] = value[index_value.start_spin + 1];
+        }
+        for (size_t ibitwise = 0; ibitwise < nbitwise; ibitwise++) {
+            const uint64_t bits = static_cast<uint64_t>(pairmath::get_packed_long(&value[index_value.start_bitwise_weight + ibitwise]));
+            soa.bitwise_weight[ibitwise * nparticles + i] = bits;
+            soa.nbits[i] += CUCOUNT_POPCOUNT(bits);
+        }
+        if (columns.negative_weight) soa.negative_weight[i] = index_value.size_negative_weight ? value[index_value.start_negative_weight] : 0.;
+        if (columns.split) soa.split[i] = static_cast<double>(pairmath::get_split_label(value, index_value));
     }
+    return soa;
+}
+
+VectorMesh<double> vector_mesh(const Mesh& mesh, bool with_spositions, int nthreads) {
+    MeshColumns columns;
+    columns.positions = true;
+    columns.spositions = with_spositions;
+    VectorMesh<double> soa = copy_mesh(mesh, columns, nthreads);
+    soa.weight.resize(mesh.total_nparticles);
+    const long total = static_cast<long>(mesh.total_nparticles);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
+    for (long i = 0; i < total; i++) soa.weight[i] = pairmath::get_particle_weight(mesh_value(mesh, i), mesh.index_value);
     // The runs, numbered first, then bounded cell by cell.
     const size_t ncells = mesh.size;
     soa.start.assign(ncells + 1, 0);
@@ -261,7 +291,6 @@ VectorMesh<double> vector_mesh(const Mesh& mesh, bool with_spositions, int nthre
         VectorMesh<double>::Run& run = soa.runs[soa.start[icell]];
         run.begin = mesh.cumnparticles[icell];
         run.end = mesh.cumnparticles[icell + 1];
-        run.split = 0;
         set_run_box(soa, run);
     }
     return soa;

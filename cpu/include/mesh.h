@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <type_traits>
 #include <vector>
 
 // Particles, MeshAttrs and the rest of the shared vocabulary.
@@ -84,43 +85,56 @@ struct VectorMesh {
     // they exist.
     std::vector<Float> sx, sy, sz;
     std::vector<Float> e1, e2;
-    // Filled only for PIP weighting: nbitwise 64-bit realization masks per
-    // particle, interleaved, kept as doubles (the wire format's bit patterns)
-    // whatever the working precision; and the optional negative-weight column.
-    std::vector<double> bitwise_weight;
+    // Filled only for PIP weighting: the realization masks, cut in words as
+    // wide as Float, one column of all the particles after the other, and the
+    // number of bits set of each particle; and the optional negative-weight column.
+    using Word = std::conditional_t<sizeof(Float) == sizeof(uint64_t), uint64_t, uint32_t>;
+    std::vector<Word> bitwise_weight;
+    std::vector<std::make_signed_t<Word>> nbits;
     std::vector<Float> negative_weight;
-    // Particles of one cell that share a jackknife split (all those of the cell
-    // without splits), contiguous in x/y/z/weight, with the box that bounds them.
+    // Filled only with splits: the label of each particle, in the type in which
+    // the kernels compute the indices of the bins.
+    using Index = std::conditional_t<sizeof(Float) == sizeof(double), double, int32_t>;
+    std::vector<Index> split;
+    // The particles of one cell, contiguous in x/y/z/weight, with the box that
+    // bounds them.
     struct Run {
         size_t begin, end;
-        size_t split;
         Float lo[3], hi[3];
     };
     std::vector<Run> runs;
-    std::vector<size_t> start;  // ncells + 1 offsets into runs
+    std::vector<size_t> start;  // ncells + 1 offsets into runs, one per nonempty cell
 };
 
-// Bounds on the squared separation between two boxes, or between a particle
-// and a box, along the three axes: no pair is closer than what this returns.
-// With periodic boundaries, the bound is on the nearest images: the distance
-// to the center of the box minus its half width, with a margin for rounding.
+// Bound on the separation along one axis between two boxes, or between a
+// particle and a box: no pair is closer than what this returns. With periodic
+// boundaries, the bound is on the nearest images: the distance to the center
+// of the box minus its half width, with a margin for rounding.
+template <class Float>
+inline Float min_axis_separation(const Float lo1[3], const Float hi1[3],
+                                 const Float lo2[3], const Float hi2[3],
+                                 bool periodic, const Float boxsize[3], int axis) {
+    Float gap;
+    if (periodic) {
+        const Float boxsize_axis = boxsize[axis];
+        Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
+        dcenter -= boxsize_axis * std::rint(dcenter / boxsize_axis);
+        const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
+        gap = std::abs(dcenter) - half - Float(1e-6) * boxsize_axis;
+    } else {
+        gap = std::max(lo2[axis] - hi1[axis], lo1[axis] - hi2[axis]);
+    }
+    return std::max(gap, Float(0));
+}
+
+// The same bound on the squared separation, over the three axes.
 template <class Float>
 inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
                                   const Float lo2[3], const Float hi2[3],
                                   bool periodic, const Float boxsize[3]) {
     Float separation2 = 0;
     for (int axis = 0; axis < 3; ++axis) {
-        Float gap;
-        if (periodic) {
-            const Float boxsize_axis = boxsize[axis];
-            Float dcenter = Float(0.5) * ((lo2[axis] + hi2[axis]) - (lo1[axis] + hi1[axis]));
-            dcenter -= boxsize_axis * std::rint(dcenter / boxsize_axis);
-            const Float half = Float(0.5) * ((hi1[axis] - lo1[axis]) + (hi2[axis] - lo2[axis]));
-            gap = std::abs(dcenter) - half - Float(1e-6) * boxsize_axis;
-        } else {
-            gap = std::max(lo2[axis] - hi1[axis], lo1[axis] - hi2[axis]);
-        }
-        gap = std::max(gap, Float(0));
+        const Float gap = min_axis_separation(lo1, hi1, lo2, hi2, periodic, boxsize, axis);
         separation2 += gap * gap;
     }
     return separation2;
@@ -134,15 +148,14 @@ inline Float min_squared_separation(const Float lo1[3], const Float hi1[3],
 // side of the pair count carries spin (the projection frame uses both ends).
 // bitwise_weights, nbitwise: this catalogue's interleaved bitwise (PIP) columns, or null;
 // negative_weights: its negative-weight column, or null.
-// split: its jackknife labels, in [0, nsplits), or null.
+// split: its split labels, or null.
 // Instantiated for float and double.
 template <class Float>
 VectorMesh<Float> set_vector_mesh(const double* positions, const double* weights, size_t nparticles,
                                   const MeshAttrs& mattrs, const double* spin = nullptr,
                                   bool with_spositions = false, const double* bitwise_weights = nullptr,
                                   size_t nbitwise = 0, const double* negative_weights = nullptr,
-                                  const size_t* split = nullptr, size_t nsplits = 0,
-                                  int nthreads = 1);
+                                  const size_t* split = nullptr, int nthreads = 1);
 
 // The [mesh_seconds, count_seconds] of a count: the meshes are built from
 // construction to meshed(), and the count from then to write().
@@ -185,6 +198,15 @@ class FreeMeshesAtExit {
 // one pass over the particles, so that a cell holds its particles in the order
 // they are given, whatever nthreads. Free the mesh with free_mesh.
 Mesh set_mesh(const Particles& particles, const MeshAttrs& mattrs, int nthreads = 1);
+
+// The columns copy_mesh copies.
+struct MeshColumns {
+    bool positions = false, spositions = false, weight = false, spin = false, bitwise_weight = false, negative_weight = false, split = false;
+};
+
+// The SoA copy of columns of a mesh, in the same order, without runs: a
+// particle has weight 1 and negative weight 0 if its catalogue has none.
+VectorMesh<double> copy_mesh(const Mesh& mesh, const MeshColumns& columns, int nthreads = 1);
 
 // The SoA copy of a mesh, in the same cells and order, one run per
 // nonempty cell, for the vectorised triplet fill; with_spositions also copies

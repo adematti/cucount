@@ -26,7 +26,7 @@
 #include "count3_batch.h"
 // VectorMesh.
 #include "mesh.h"
-// GenericAxis, the vectorised binning in theta; the candidate walk.
+// GenericAxis, the vectorised binning; the candidate walk.
 #include "count2.h"
 
 namespace cucount {
@@ -80,8 +80,13 @@ struct Count3Leg {
     BIN_TYPE bin = BIN_LIN;
     const double* edges = nullptr;
     size_t nbins = 0;
-    // Binned in theta, the axis, with the guards of its edges.
-    GenericAxis theta_axis;
+    // With splits, each label of the secondaries has its own nbins bins in the
+    // row: split_bin is the first bin of the label of each particle of the
+    // mesh, empty without splits.
+    size_t nsplits = 1;
+    std::vector<int64_t> split_bin;
+    // The axis, in s or theta, with the guards of its edges.
+    GenericAxis axis;
     // Binned in s, the squared separations kept: those that rounding may
     // bring into the bins.
     double s2_min = 0., s2_max = 0.;
@@ -109,6 +114,8 @@ struct Count3Scratch {
     std::vector<double> dx, dy, dz, separation, weight;
     std::vector<double> sorted_dx, sorted_dy, sorted_dz, sorted_separation, sorted_weight;
     std::vector<int64_t> bin;
+    // The first bin of the label of each pair.
+    std::vector<int64_t> split_bin;
     std::vector<size_t> bin_start, bin_fill;
     std::vector<double> sums;
     // Binned in theta, the summed weight of each bin.

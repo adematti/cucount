@@ -88,7 +88,9 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     const auto weight1_vector = hn::Set(d, weight1);
     const SelectionRanges& selection = leg.selection;
     const SelectionRanges& veto = leg.veto;
-    if (binned_in_theta) scratch.bin_weight.assign(leg.nbins, 0.);
+    const size_t nbins_total = leg.nsplits * leg.nbins;
+    const bool with_splits = !leg.split_bin.empty();
+    if (binned_in_theta) scratch.bin_weight.assign(nbins_total, 0.);
     size_t npairs = 0;
     for_each_window_cell(mattrs, get_cell_window(mattrs, position1, sposition1), [&](size_t icell) {
         for (size_t irun = mesh.start[icell]; irun < mesh.start[icell + 1]; irun++) {
@@ -129,24 +131,25 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                 if (binned_in_theta) {
                     auto alive = keep, sure = keep;
                     auto flat = hn::Zero(d);
-                    BinAxis(d, leg.theta_axis, Theta(d, costheta), alive, sure, flat);
+                    BinAxis(d, leg.axis, Theta(d, costheta), alive, sure, flat);
                     keep = alive;
                     if (hn::AllFalse(d, keep)) continue;
                     const auto ibin = hn::IfThenElse(hn::RebindMask(di, sure), hn::ConvertTo(di, hn::IfThenElseZero(sure, flat)),
                                                      hn::Set(di, kRecheckBin));
                     // CompressStore may write a whole vector.
-                    HWY_ALIGN int64_t lane_bin[HWY_MAX_BYTES / sizeof(int64_t)];
+                    HWY_ALIGN int64_t lane_bin[HWY_MAX_BYTES / sizeof(int64_t)], lane_split_bin[HWY_MAX_BYTES / sizeof(int64_t)] = {};
                     HWY_ALIGN double lane_weight[HWY_MAX_BYTES / sizeof(double)], lane_costheta[HWY_MAX_BYTES / sizeof(double)];
                     const size_t nkept = hn::CompressStore(ibin, hn::RebindMask(di, keep), di, lane_bin);
                     hn::CompressStore(weight, keep, d, lane_weight);
                     hn::CompressStore(costheta, keep, d, lane_costheta);
+                    if (with_splits) hn::CompressStore(hn::LoadN(di, &leg.split_bin[j], n), hn::RebindMask(di, keep), di, lane_split_bin);
                     for (size_t ikept = 0; ikept < nkept; ikept++) {
                         int64_t bin = lane_bin[ikept];
                         if (bin == kRecheckBin) {
                             const double theta = std::acos(pairmath::clamp_unit(lane_costheta[ikept])) / DTORAD;
                             bin = pairmath::get_sep_bin_index(theta, leg.edges, static_cast<int>(leg.nbins), leg.bin, true);
                         }
-                        if (bin >= 0) scratch.bin_weight[static_cast<size_t>(bin)] += lane_weight[ikept];
+                        if (bin >= 0) scratch.bin_weight[static_cast<size_t>(lane_split_bin[ikept] + bin)] += lane_weight[ikept];
                     }
                     continue;
                 }
@@ -155,11 +158,13 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
                     const size_t size = 2 * (npairs + lanes);
                     for (auto* buffer : {&scratch.dx, &scratch.dy, &scratch.dz, &scratch.separation, &scratch.weight}) buffer->resize(size);
                     scratch.bin.resize(size);
+                    scratch.split_bin.resize(size);
                 }
                 hn::CompressStore(dx, keep, d, &scratch.dx[npairs]);
                 hn::CompressStore(dy, keep, d, &scratch.dy[npairs]);
                 hn::CompressStore(dz, keep, d, &scratch.dz[npairs]);
                 hn::CompressStore(s2, keep, d, &scratch.separation[npairs]);
+                if (with_splits) hn::CompressStore(hn::LoadN(di, &leg.split_bin[j], n), hn::RebindMask(di, keep), di, &scratch.split_bin[npairs]);
                 npairs += hn::CompressStore(weight, keep, d, &scratch.weight[npairs]);
             }
         }
@@ -167,12 +172,12 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     // Binned in theta, one pair per bin, of its summed weight and zero
     // separation, projected as each of its pairs is.
     if (binned_in_theta) {
-        if (scratch.dx.size() < leg.nbins + lanes) {
-            const size_t size = 2 * (leg.nbins + lanes);
+        if (scratch.dx.size() < nbins_total + lanes) {
+            const size_t size = 2 * (nbins_total + lanes);
             for (auto* buffer : {&scratch.dx, &scratch.dy, &scratch.dz, &scratch.separation, &scratch.weight}) buffer->resize(size);
             scratch.bin.resize(size);
         }
-        for (size_t ibin = 0; ibin < leg.nbins; ibin++) {
+        for (size_t ibin = 0; ibin < nbins_total; ibin++) {
             if (scratch.bin_weight[ibin] == 0.) continue;
             scratch.dx[npairs] = scratch.dy[npairs] = scratch.dz[npairs] = scratch.separation[npairs] = 0.;
             scratch.weight[npairs] = scratch.bin_weight[ibin];
@@ -201,9 +206,35 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
         }
     }
     else {
-        for (size_t ipair = 0; ipair < npairs; ipair++) {
-            scratch.separation[ipair] = std::sqrt(scratch.separation[ipair]);
-            scratch.bin[ipair] = pairmath::get_sep_bin_index(scratch.separation[ipair], leg.edges, static_cast<int>(leg.nbins), leg.bin, true);
+        // Log or irregular bins: the scalar code bins the separations within the guard of an edge.
+        for (size_t ipair = 0; ipair < npairs; ipair += lanes) {
+            const size_t n = std::min(lanes, npairs - ipair);
+            const auto separation = hn::Sqrt(hn::LoadN(d, &scratch.separation[ipair], n));
+            hn::StoreN(separation, d, &scratch.separation[ipair], n);
+            auto alive = hn::FirstN(d, n), sure = alive;
+            auto flat = hn::Zero(d);
+            BinAxis(d, leg.axis, separation, alive, sure, flat);
+            const auto binned = hn::And(alive, sure);
+            hn::StoreN(hn::IfThenElse(hn::RebindMask(di, binned), hn::ConvertTo(di, hn::IfThenElseZero(binned, flat)), hn::Set(di, int64_t{-1})),
+                       di, &scratch.bin[ipair], n);
+            const auto ambiguous = hn::AndNot(sure, alive);
+            if (hn::AllFalse(d, ambiguous)) continue;
+            HWY_ALIGN int64_t lane_pair[HWY_MAX_BYTES / sizeof(int64_t)];
+            const size_t nambiguous = hn::CompressStore(hn::Iota(di, static_cast<int64_t>(ipair)), hn::RebindMask(di, ambiguous), di, lane_pair);
+            for (size_t iambiguous = 0; iambiguous < nambiguous; iambiguous++) {
+                const size_t jpair = static_cast<size_t>(lane_pair[iambiguous]);
+                scratch.bin[jpair] = pairmath::get_sep_bin_index(scratch.separation[jpair], leg.edges, static_cast<int>(leg.nbins), leg.bin, true);
+            }
+        }
+    }
+
+    // From the bins of the separation to those of the label.
+    if (with_splits && !binned_in_theta) {
+        for (size_t ipair = 0; ipair < npairs; ipair += lanes) {
+            const size_t n = std::min(lanes, npairs - ipair);
+            const auto ibin = hn::LoadN(di, &scratch.bin[ipair], n);
+            const auto split_bin = hn::LoadN(di, &scratch.split_bin[ipair], n);
+            hn::StoreN(hn::IfThenElse(hn::Ge(ibin, hn::Zero(di)), ibin + split_bin, ibin), di, &scratch.bin[ipair], n);
         }
     }
 
@@ -218,10 +249,10 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     }
 
     // The pairs, sorted by bin.
-    scratch.bin_start.assign(leg.nbins + 1, 0);
+    scratch.bin_start.assign(nbins_total + 1, 0);
     for (size_t ipair = 0; ipair < npairs; ipair++)
         if (scratch.bin[ipair] >= 0) scratch.bin_start[static_cast<size_t>(scratch.bin[ipair]) + 1]++;
-    for (size_t ibin = 0; ibin < leg.nbins; ibin++) scratch.bin_start[ibin + 1] += scratch.bin_start[ibin];
+    for (size_t ibin = 0; ibin < nbins_total; ibin++) scratch.bin_start[ibin + 1] += scratch.bin_start[ibin];
     if (scratch.sorted_dx.size() < npairs) {
         for (auto* buffer : {&scratch.sorted_dx, &scratch.sorted_dy, &scratch.sorted_dz, &scratch.sorted_separation, &scratch.sorted_weight})
             buffer->resize(scratch.dx.size());
@@ -249,7 +280,7 @@ void SweepLeg(const Count3Leg& leg, const double* position1, const double* sposi
     const auto ey_x = hn::Set(d, local_frame[2][0]), ey_y = hn::Set(d, local_frame[2][1]), ey_z = hn::Set(d, local_frame[2][2]);
     const auto zero = hn::Zero(d), one = hn::Set(d, 1.);
     const Count3PbarRecursion& pbar_recursion = leg.pbar_recursion;
-    for (size_t ibin = 0; ibin < leg.nbins; ibin++) {
+    for (size_t ibin = 0; ibin < nbins_total; ibin++) {
         const size_t begin = scratch.bin_start[ibin], end = scratch.bin_start[ibin + 1];
         if (begin == end) continue;
         std::fill(sums, sums + nslots * lanes, 0.);
@@ -552,11 +583,13 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
     leg.bin = battrs.bin[0];
     leg.edges = battrs.array[0];
     leg.nbins = battrs.shape[0];
+    leg.nsplits = batch.nsplits;
     double cull_s2 = INFINITY;
     if (leg.var == VAR_THETA) {
-        leg.theta_axis = make_generic_axis(VAR_THETA, leg.bin, leg.edges, leg.nbins);
+        leg.axis = make_generic_axis(VAR_THETA, leg.bin, leg.edges, leg.nbins);
     }
     else {
+        leg.axis = make_generic_axis(VAR_S, leg.bin, leg.edges, leg.nbins);
         // Most candidates of the cells within reach are out of the bins: those
         // that no rounding can bring into them are left before the square root.
         const double smin = leg.edges[0], smax = leg.edges[leg.nbins];
@@ -591,6 +624,14 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
     return leg;
 }
 
+// The first bin of the label of each particle of the mesh (Count3Leg::split_bin).
+std::vector<int64_t> get_split_bin(const Mesh& mesh, size_t nbins) {
+    std::vector<int64_t> split_bin(mesh.total_nparticles);
+    for (size_t i = 0; i < mesh.total_nparticles; i++)
+        split_bin[i] = pairmath::get_split_label(mesh_value(mesh, i), mesh.index_value) * static_cast<int64_t>(nbins);
+    return split_bin;
+}
+
 }  // namespace
 
 void count3(const Count3Args& args) {
@@ -608,29 +649,51 @@ void count3(const Count3Args& args) {
     timer.meshed();
 
     BinAttrs battrs23{};
+    const bool with_splits = args.attrs.spattrs.mode == SPLIT_MATRIX;
+    const size_t nsplits = with_splits ? args.attrs.spattrs.nsplits : 1;
     const Count3PoleLayout layout =
         make_count3_pole_layout(args.attrs.battrs12, args.attrs.battrs13, battrs23, args.attrs.ells);
-    const Count3Batch batch = make_count3_batch(layout, args.attrs.battrs12, args.attrs.battrs13, count3_same_legs(args.attrs));
+    const Count3Batch batch = make_count3_batch(layout, args.attrs.battrs12, args.attrs.battrs13, count3_same_legs(args.attrs), nsplits);
     const Count3Plan plan = make_count3_plan(batch, layout);
     const LOS_TYPE los = pairmath::get_count3_los(args.attrs.battrs12, args.attrs.battrs13);
 
     // The primaries that count: those of nonzero weight (a subset of the
-    // randoms is often passed as the rest at zero weight).
+    // randoms is often passed as the rest at zero weight), label by label with
+    // splits, those of label isplit from split_start[isplit].
     std::vector<size_t> primaries;
     std::vector<double> weights1;
+    std::vector<size_t> split_start = {0};
     for (size_t i1 = 0; i1 < mesh1.total_nparticles; i1++) {
         const double weight1 = pairmath::get_particle_weight(mesh_value(mesh1, i1), mesh1.index_value);
         if (weight1 == 0.) continue;
         primaries.push_back(i1);
         weights1.push_back(weight1);
     }
+    if (with_splits) {
+        std::vector<size_t> labels(primaries.size());
+        split_start.assign(nsplits + 1, 0);
+        for (size_t irow = 0; irow < primaries.size(); irow++) {
+            labels[irow] = static_cast<size_t>(pairmath::get_split_label(mesh_value(mesh1, primaries[irow]), mesh1.index_value));
+            split_start[labels[irow] + 1]++;
+        }
+        for (size_t isplit = 0; isplit < nsplits; isplit++) split_start[isplit + 1] += split_start[isplit];
+        std::vector<size_t> fill(split_start.begin(), split_start.end() - 1), sorted_primaries(primaries.size());
+        std::vector<double> sorted_weights1(primaries.size());
+        for (size_t irow = 0; irow < primaries.size(); irow++) {
+            const size_t isorted = fill[labels[irow]]++;
+            sorted_primaries[isorted] = primaries[irow];
+            sorted_weights1[isorted] = weights1[irow];
+        }
+        primaries = std::move(sorted_primaries);
+        weights1 = std::move(sorted_weights1);
+    }
+    else split_start.push_back(primaries.size());
 
     if (batch.norders > 0 && !primaries.empty()) {
         const size_t nrows = count3_batch_rows(batch, primaries.size());
         const size_t ncols2 = batch.ncols[0], ncols3 = batch.ncols[1];
         std::vector<double> hist2(nrows * ncols2), hist3(nrows * ncols3);
         std::vector<double> products(plan.size, 0.);
-
 
         // The leg (1, 2) is not swept with the same legs.
         Count3Leg leg12;
@@ -648,44 +711,55 @@ void count3(const Count3Args& args) {
             if (swept12) leg12.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(mesh2, leg12.with_theta, args.nthreads));
             if (swept13) leg13.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(same_mesh23 ? mesh2 : mesh3, leg13.with_theta, args.nthreads));
         }
+        if (with_splits) {
+            if (swept12) leg12.split_bin = get_split_bin(mesh2, leg12.nbins);
+            if (swept13) leg13.split_bin = get_split_bin(same_mesh23 ? mesh2 : mesh3, leg13.nbins);
+        }
         std::vector<Count3Scratch> scratches(static_cast<size_t>(std::max(args.nthreads, 1)));
         Count3GemmWorkspace workspace;
 
-        for (size_t start = 0; start < primaries.size(); start += nrows) {
-            const long nbatch = static_cast<long>(std::min(nrows, primaries.size() - start));
+        // The counts of one label of the primaries.
+        size_t split_size = nsplits * nsplits * args.attrs.battrs12.shape[0] * args.attrs.battrs13.shape[0];
+        if (layout.nprojs) split_size *= layout.nprojs;
+        for (size_t isplit = 0; isplit + 1 < split_start.size(); isplit++) {
+            if (split_start[isplit] == split_start[isplit + 1]) continue;
+            std::fill(products.begin(), products.end(), 0.);
+            for (size_t start = split_start[isplit]; start < split_start[isplit + 1]; start += nrows) {
+                const long nbatch = static_cast<long>(std::min(nrows, split_start[isplit + 1] - start));
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) num_threads(args.nthreads)
 #endif
-            for (long irow = 0; irow < nbatch; irow++) {
+                for (long irow = 0; irow < nbatch; irow++) {
 #ifdef _OPENMP
-                Count3Scratch& scratch = scratches[static_cast<size_t>(omp_get_thread_num())];
+                    Count3Scratch& scratch = scratches[static_cast<size_t>(omp_get_thread_num())];
 #else
-                Count3Scratch& scratch = scratches[0];
+                    Count3Scratch& scratch = scratches[0];
 #endif
-                const size_t i1 = primaries[start + static_cast<size_t>(irow)];
-                const double weight1 = weights1[start + static_cast<size_t>(irow)];
-                const double* position1 = mesh_position(mesh1, i1);
-                const double* sposition1 = mesh_sposition(mesh1, i1);
-                double* row2 = hist2.data() + static_cast<size_t>(irow) * ncols2;
-                double* row3 = hist3.data() + static_cast<size_t>(irow) * ncols3;
-                std::fill(row2, row2 + ncols2, 0.);
-                std::fill(row3, row3 + ncols3, 0.);
+                    const size_t i1 = primaries[start + static_cast<size_t>(irow)];
+                    const double weight1 = weights1[start + static_cast<size_t>(irow)];
+                    const double* position1 = mesh_position(mesh1, i1);
+                    const double* sposition1 = mesh_sposition(mesh1, i1);
+                    double* row2 = hist2.data() + static_cast<size_t>(irow) * ncols2;
+                    double* row3 = hist3.data() + static_cast<size_t>(irow) * ncols3;
+                    std::fill(row2, row2 + ncols2, 0.);
+                    std::fill(row3, row3 + ncols3, 0.);
 
-                double local_frame[3][3];
-                pairmath::build_los_frame(sposition1, los, local_frame);
+                    double local_frame[3][3];
+                    pairmath::build_los_frame(sposition1, los, local_frame);
 
-                if (!batch.same_legs) sweep_leg(leg12, position1, sposition1, local_frame, weight1, row2, scratch);
-                sweep_leg(leg13, position1, sposition1, local_frame, 1., row3, scratch);
-                if (batch.same_legs)
-                    for (size_t icol = 0; icol < ncols3; icol++) row2[icol] = weight1 * row3[icol];
+                    if (!batch.same_legs) sweep_leg(leg12, position1, sposition1, local_frame, weight1, row2, scratch);
+                    sweep_leg(leg13, position1, sposition1, local_frame, 1., row3, scratch);
+                    if (batch.same_legs)
+                        for (size_t icol = 0; icol < ncols3; icol++) row2[icol] = weight1 * row3[icol];
+                }
+
+                count3_gemm(plan.products.data(), plan.products.size(), hist2.data(), ncols2, hist3.data(), ncols3,
+                            static_cast<size_t>(nbatch), products.data(), args.nthreads, workspace);
             }
 
-            count3_gemm(plan.products.data(), plan.products.size(), hist2.data(), ncols2, hist3.data(), ncols3,
-                        static_cast<size_t>(nbatch), products.data(), args.nthreads, workspace);
+            count3_contract(batch, layout, plan, products.data(), args.out + isplit * split_size);
         }
-
-        count3_contract(batch, layout, plan, products.data(), args.out);
     }
 
     timer.write(args.timings);

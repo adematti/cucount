@@ -77,18 +77,23 @@ py::object count3_py(Particles_py& particles1, Particles_py& particles2, Particl
                      BinAttrs_py battrs12, BinAttrs_py battrs13, WeightAttrs_py wattrs,
                      const SelectionAttrs_py sattrs12, const SelectionAttrs_py sattrs13,
                      const SelectionAttrs_py veto12, const SelectionAttrs_py veto13,
-                     const std::vector<std::array<int, 3>>& ells, const bool symmetric,
+                     const std::vector<std::array<int, 3>>& ells, const bool symmetric, const SplitAttrs_py spattrs,
                      const int nthreads, const std::string& isa, const bool return_timings) {
     Count3Call call{{particles1.data(), particles2.data(), particles3.data()},
                     get_count3_attrs(mattrs1, mattrs2, mattrs3, battrs12, battrs13, nullptr, wattrs, sattrs12, sattrs13,
                                      nullptr, veto12, veto13, nullptr, false, ells, symmetric)};
+    call.attrs.spattrs = spattrs.data();
     call.nthreads = nthreads;
     call.isa = isa;
     // Before any device call, so that a malformed request is refused the same
     // way on a machine without a GPU.
     validate_count3(call.attrs, false);
+    for (const Particles& particles : call.particles) {
+        if (call.attrs.spattrs.nsplits && particles.index_value.size_split != 1)
+            throw std::invalid_argument("count3: splits need one split label on the three catalogues");
+    }
     const CountLayout layout = get_count3_layout(call.attrs.battrs12, call.attrs.battrs13, call.attrs.battrs23,
-                                                  call.attrs.ells);
+                                                  call.attrs.ells, call.attrs.spattrs);
     return run_counts(layout, return_timings, [&](const CountOutput& output) { Backend::count3(call, output); });
 }
 
@@ -131,6 +136,7 @@ void def_triplet_counts(py::module_& m, const char* count3_doc, const char* coun
           py::arg("veto13") = SelectionAttrs_py(),
           py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("symmetric") = false,
+          py::arg("spattrs") = SplitAttrs_py(),
           py::arg("nthreads") = 1,
           py::arg("isa") = "",
           py::arg("return_timings") = false);

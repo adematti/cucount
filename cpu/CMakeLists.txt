@@ -95,7 +95,7 @@ target_compile_options(cucount_cpu_count2 PRIVATE -ffp-contract=off)
 # unit, they took 28 min on one core (gcc 14, every attainable target).
 set(CUCOUNT_COUNT2_PARTS)
 foreach(float32 0 1)
-  foreach(shape 0 1 2)
+  foreach(shape 0 1 2 3)
     foreach(sbin BIN_LIN BIN_LOG BIN_CUSTOM)
       set(part cucount_count2_part_${float32}_${shape}_${sbin})
       add_library(${part} OBJECT src/count2.cpp)

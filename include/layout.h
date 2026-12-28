@@ -45,7 +45,11 @@ inline CountLayout get_count2_layout(
     const SplitAttrs& spattrs)
 {
     std::vector<ssize_t> shape;
-    if (spattrs.nsplits) {
+    if (spattrs.nsplits && spattrs.mode == SPLIT_MATRIX) {
+        shape.push_back(static_cast<ssize_t>(spattrs.nsplits));
+        shape.push_back(static_cast<ssize_t>(spattrs.nsplits));
+    }
+    else if (spattrs.nsplits) {
         shape.push_back(static_cast<ssize_t>(spattrs.size));
     }
 
@@ -263,10 +267,12 @@ inline Count3PoleLayout make_count3_pole_layout(const BinAttrs& battrs12,
 inline CountLayout get_count3_layout(const BinAttrs& battrs12,
                                      const BinAttrs& battrs13,
                                      const BinAttrs& battrs23,
-                                     const std::vector<std::array<int, 3>>& ells = {}) {
+                                     const std::vector<std::array<int, 3>>& ells = {},
+                                     const SplitAttrs& spattrs = {}) {
     const Count3PoleLayout pole_layout = make_count3_pole_layout(battrs12, battrs13, battrs23, ells);
 
     std::vector<ssize_t> shape;
+    if (spattrs.mode == SPLIT_MATRIX) shape.assign(3, static_cast<ssize_t>(spattrs.nsplits));
     for (const BinAttrs* battrs : {&battrs12, &battrs13, &battrs23}) {
         for (size_t idim = 0; idim < battrs->ndim; ++idim) {
             if (battrs->var[idim] == VAR_POLE) continue;

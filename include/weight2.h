@@ -29,16 +29,21 @@ CUCOUNT_HOST_DEVICE inline long get_split_label(const double *value, const Index
 }
 
 
-// The jackknife splits a pair is added to, in split_targets: none without
-// jackknife labels on both particles; the split itself when both share it;
-// else the first half of the cross splits for the label of particle 1, and the
-// second half for that of particle 2. Returns their number.
+// The splits a pair is added to, in split_targets: none without labels on
+// both particles; in matrix mode, the one of the two labels; in jackknife
+// mode, the split itself when both share it, else the first half of the cross
+// splits for the label of particle 1, and the second half for that of
+// particle 2. Returns their number.
 CUCOUNT_HOST_DEVICE inline int get_split_targets(const double *value1, const double *value2,
                                                  const IndexValue &index_value1, const IndexValue &index_value2,
                                                  const SplitAttrs &spattrs, size_t *split_targets) {
-    if (!(index_value1.size_split && index_value2.size_split) || spattrs.mode != SPLIT_JACKKNIFE) return 0;
+    if (!(index_value1.size_split && index_value2.size_split) || spattrs.mode == SPLIT_NONE) return 0;
     const long split1 = get_split_label(value1, index_value1);
     const long split2 = get_split_label(value2, index_value2);
+    if (spattrs.mode == SPLIT_MATRIX) {
+        split_targets[0] = static_cast<size_t>(split1) * static_cast<size_t>(spattrs.nsplits) + static_cast<size_t>(split2);
+        return 1;
+    }
     if (split2 == split1) {
         split_targets[0] = static_cast<size_t>(split1);
         return 1;
@@ -62,7 +67,9 @@ CUCOUNT_HOST_DEVICE inline double get_pair_weight(const double *sposition1, cons
     if (index_value1.size_bitwise_weight && index_value2.size_bitwise_weight)
         pair_weight *= pair_bitwise_weight(value1, value2, index_value1, index_value2, wattrs.bitwise);
     if (wattrs.angular.size) {
-        const double costheta[1] = {dot3(sposition1, sposition2)};
+        // Clamped as in add_weight2: a self pair rounded above 1 would miss a
+        // table that starts at theta = 0, and take the weight 1.
+        const double costheta[1] = {clamp_unit(dot3(sposition1, sposition2))};
         pair_weight *= lookup_angular_weight<1>(costheta, wattrs.angular);
     }
     if (index_value1.size_negative_weight && index_value2.size_negative_weight)

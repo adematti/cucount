@@ -28,7 +28,7 @@ void log_message(LogLevel level, const char *format, ...);
 enum MESH_TYPE {MESH_NONE, MESH_CARTESIAN, MESH_ANGULAR};
 enum VAR_TYPE {VAR_NONE, VAR_S, VAR_MU, VAR_RP, VAR_PI, VAR_THETA, VAR_POLE, VAR_K};
 enum LOS_TYPE {LOS_NONE, LOS_FIRSTPOINT, LOS_ENDPOINT, LOS_MIDPOINT, LOS_X, LOS_Y, LOS_Z};
-enum SPLIT_TYPE {SPLIT_NONE, SPLIT_JACKKNIFE};
+enum SPLIT_TYPE {SPLIT_NONE, SPLIT_JACKKNIFE, SPLIT_MATRIX};
 enum BIN_TYPE {BIN_CUSTOM, BIN_LIN, BIN_LOG};
 
 // How the CPU count2 kernel writes its histogram back; the CUDA backend has no
