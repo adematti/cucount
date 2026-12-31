@@ -130,6 +130,7 @@ the position of its own particle, next to the pair weights in channel `weight`),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
 theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
 vetoes, matrix splits (`count3` only), and the 3-dimensional angular upweight.
+`countn`, the N-point counts, is for now on the CPU backend only, in the numpy API.
 
 The CPU backend declines nothing the CUDA one serves. What neither serves --
 multipoles above the kernels' cache, N-dimensional angular weights in `count2`,
@@ -314,6 +315,43 @@ counts = count3close(particles, particles, particles,
 
 For periodic boxes, `count3_analytic(battrs12, battrs13, mattrs)` gives the analytic (random) counts.
 As above, `cucount.jax` provides the same functions for device arrays.
+
+---
+
+## N-point Counts
+
+`countn` counts n-tuplets, for n = 3 to 6: around each particle of catalog 1, one particle for each of the
+n - 1 other points (the *legs*), in bins of its separation to particle 1, projected on functions of the n - 1 directions.
+Its cost grows as the number of pairs, not of n-tuplets, as the counts are obtained from the spherical harmonics of the pairs
+around each particle ([Slepian & Eisenstein 2015](https://arxiv.org/abs/1506.02040),
+[Philcox et al. 2021](https://arxiv.org/abs/2105.08722)). It is implemented in `cucount.numpy`, on the CPU backend.
+
+```python
+import numpy as np
+from cucount.numpy import countn, countn_bins, countn_ells, Particles, BinAttrs
+
+particles = Particles(positions, weights)
+battrs = BinAttrs(s=np.linspace(0., 160., 11))
+
+# Isotropic functions of 3 directions, with multipoles (ell1, ell2, ell3) up to 4
+ells = countn_ells(4, ellmax=4, parity='even')
+counts = countn(particles, particles, n=4, battrs=battrs, ells=ells, backend='cpu')['weight']
+# counts[i, j]: bins countn_bins(battrs, 4)[i] of the 3 separations, function ells[j]
+```
+
+- **Functions.** Without line of sight, they are the isotropic functions of [Cahn & Slepian 2020](https://arxiv.org/abs/2010.14418),
+  which do not change when all the directions are rotated, with the labels of [encore](https://github.com/oliverphilcox/encore).
+  `parity='odd'` selects those that change sign in a mirror, and `parity='all'` returns both. They are normalised such that the
+  function of zero multipoles is 1: its counts are those of the n-tuplets, `(4 pi)^((n - 1) / 2)` times those of encore.
+- **Line of sight.** With `los='firstpoint'`, `'x'`, `'y'` or `'z'`, the functions also depend on the direction of the line of sight,
+  through one more multipole, the last one of the label: `countn_ells(4, ellmax=2, poles=[0, 2, 4])`.
+- **Cross-correlations.** With n catalogs, `countn(particles1, particles2, particles3, particles4, n=4, ...)`, each leg has its own.
+- **Bins.** The bins of the legs of a same catalog are different, and increasing. This avoids counting a particle twice in a same
+  n-tuplet. `gap` further imposes a minimum distance between the bins, hence between the particles of the legs.
+- **Survey geometry.** The counts of the data minus the randoms are those of a single catalog, of both with negative weights
+  for the randoms. The correction for the shape of the survey (the mixing of the multipoles) is not provided yet.
+
+The number of functions increases steeply with n and `ellmax`: for `ellmax=5`, there are 6, 69, 1406 even ones for n = 3, 4, 5.
 
 ---
 

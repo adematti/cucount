@@ -13,6 +13,7 @@
 #include <vector>
 #include <sys/types.h>
 
+#include "args.h"
 #include "common.h"
 
 
@@ -285,4 +286,12 @@ inline CountLayout get_count3_layout(const BinAttrs& battrs12,
     for (ssize_t length : shape) size *= static_cast<size_t>(length);
 
     return {{"weight"}, std::move(shape), size};
+}
+
+
+// The layout of the N-point counts: one "weight" channel, the sets of
+// separation bins, then the multiplets.
+inline CountLayout get_countn_layout(const CountNAttrs& attrs) {
+    const std::vector<ssize_t> shape = {static_cast<ssize_t>(attrs.bins.size()), static_cast<ssize_t>(attrs.ells.size())};
+    return {{"weight"}, shape, attrs.bins.size() * attrs.ells.size()};
 }

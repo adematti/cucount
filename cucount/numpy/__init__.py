@@ -77,6 +77,10 @@ KERNEL_ELLMAX = 7
 """Mirrors ELLMAX in include/common.h, the largest multipole of the triplet counts."""
 
 
+COUNTN_ORDERS = (3, 4, 5, 6)
+"""Numbers of points of the N-point counts."""
+
+
 def check_kernel_ells(*battrs_or_ells):
     """
     Raise if any requested multipole exceeds what the triplet counts compute.
@@ -1797,6 +1801,221 @@ def count3(*particles: Particles,
     return _dispatch(mode, 'count3', (*cparticles, mattrs1._to_c(), mattrs2._to_c(), mattrs3._to_c(), battrs12, battrs13),
                      dict(wattrs=wattrs._to_c(), sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13,
                           ells=[] if ells is None else ells, symmetric=particles[1] is particles[2], **split_kwargs),
+                     cuda_tuning, cpu_tuning)
+
+
+def countn_ells(n: int, ellmax: int, parity: str = 'even', poles: list = None):
+    """
+    Return the functions of n - 1 directions with multipoles up to ``ellmax``, as :func:`countn` takes them.
+
+    Parameters
+    ----------
+    n : int
+        Number of points, from 3 to 6.
+    ellmax : int
+        Largest multipole of each leg. The intermediate multipoles go up to their sum.
+    parity : str, default='even'
+        'even' for the functions with an even sum of the multipoles of the legs and of the line of sight, 'odd' for the others,
+        which change sign in a mirror, and 'all' for both.
+    poles : list, default=None
+        Multipoles of the line of sight. If ``None``, the functions do not depend on it.
+
+    Returns
+    -------
+    ells : list of tuples
+        Without line of sight, :math:`(\\ell, \\ell)` for ``n = 3``, :math:`(\\ell_1, \\ell_2, \\ell_3)` for ``n = 4``,
+        :math:`(\\ell_1, \\ell_2, \\ell_{12}, \\ell_3, \\ell_4)` for ``n = 5`` and
+        :math:`(\\ell_1, \\ell_2, \\ell_{12}, \\ell_3, \\ell_{123}, \\ell_4, \\ell_5)` for ``n = 6``.
+        With the multipole :math:`\\ell` of the line of sight, :math:`(\\ell_1, \\ell_2, \\ell)` for ``n = 3``,
+        :math:`(\\ell_1, \\ell_2, \\ell_{12}, \\ell_3, \\ell)` for ``n = 4``,
+        :math:`(\\ell_1, \\ell_2, \\ell_{12}, \\ell_3, \\ell_4, \\ell_{34}, \\ell)` for ``n = 5`` and
+        :math:`(\\ell_1, \\ell_2, \\ell_{12}, \\ell_3, \\ell_{123}, \\ell_4, \\ell_5, \\ell_{45}, \\ell)` for ``n = 6``.
+    """
+    if n not in COUNTN_ORDERS:
+        raise ValueError(f'n must be one of {COUNTN_ORDERS}, got {n}')
+    if parity not in ['even', 'odd', 'all']:
+        raise ValueError(f"parity must be 'even', 'odd' or 'all', got {parity!r}")
+
+    # The multipoles of the legs of each half, coupled one after the other
+    halves = []
+    for nlegs in [n // 2, n - 1 - n // 2]:
+        chains = [(ell,) for ell in range(ellmax + 1)]
+        for _ in range(nlegs - 1):
+            chains = [(*chain, ell, total) for chain in chains for ell in range(ellmax + 1) for total in range(abs(chain[-1] - ell), chain[-1] + ell + 1)]
+        halves.append(chains)
+    ells = []
+    for first in halves[0]:
+        for second in halves[1]:
+            for pole in [0] if poles is None else poles:
+                if not abs(first[-1] - second[-1]) <= pole <= first[-1] + second[-1]: continue
+                total = first[0] + sum(first[1::2]) + second[0] + sum(second[1::2]) + pole
+                if parity != 'all' and total % 2 != ['even', 'odd'].index(parity): continue
+                if poles is not None: ells.append((*first, *second, pole))
+                # Without line of sight, the last multipole of the second half is that of the first one
+                elif n == 3: ells.append((*first, *second))
+                else: ells.append((*first, *second[:-1]))
+    return ells
+
+
+def countn_bins(battrs: BinAttrs, n: int, gap: float = 0., catalogs: tuple = None):
+    """
+    Return the sets of n - 1 separation bins that :func:`countn` counts.
+
+    The bins increase among the legs of a same catalog, as these are interchangeable, and as a particle would be counted twice in a
+    same n-tuplet if two of them had the same bin. The legs of different catalogs take all bins, the same one included.
+
+    Parameters
+    ----------
+    battrs : BinAttrs
+        Binning in ``s``.
+    n : int
+        Number of points.
+    gap : float, default=0.
+        Smallest separation between two bins of a set, from the upper edge of one to the lower edge of the other.
+    catalogs : tuple, default=None
+        Catalog of each of the n - 1 legs. If ``None``, they all have the same.
+
+    Returns
+    -------
+    bins : array
+        Indices of the bins, of shape (number of sets, n - 1).
+    """
+    edges = battrs.edges('s')
+    if catalogs is None: catalogs = (0,) * (n - 1)
+    # Whether a bin (second axis) can follow another one (first axis). Rounding must not reject bins that are exactly the gap apart
+    increasing = edges[:, 0] - edges[:, 1:] >= gap - 1e-9 * edges[-1, 1]
+    increasing &= np.arange(len(edges)) > np.arange(len(edges))[:, None]
+    different = increasing | increasing.T
+    if gap <= 0.: different[...] = True
+    bins = np.arange(len(edges))[:, None]
+    for ileg in range(1, n - 1):
+        allowed = np.ones((len(bins), len(edges)), dtype=bool)
+        for jleg in range(ileg): allowed &= (increasing if catalogs[jleg] == catalogs[ileg] else different)[bins[:, jleg]]
+        iset, ibin = np.nonzero(allowed)
+        bins = np.column_stack([bins[iset], ibin])
+    return bins
+
+
+def countn(*particles: Particles,
+           n: int,
+           battrs: BinAttrs,
+           ells: list | dict,
+           los: str = None,
+           gap: float = 0.,
+           wattrs: WeightAttrs = None,
+           sattrs: SelectionAttrs = None,
+           veto: SelectionAttrs = None,
+           mattrs: list = None,
+           backend: str = None,
+           tuning: dict = None):
+    """
+    Perform N-point counts on multipoles, for n = 3 to 6, with the CPU backend.
+
+    Around each particle of catalog 1, one particle is taken for each of the n - 1 legs, in a separation bin, and the
+    product of the weights is accumulated on functions of the n - 1 directions that do not change when they are all rotated
+    (`Cahn & Slepian 2020 <https://arxiv.org/abs/2010.14418>`_), as `encore <https://arxiv.org/abs/2105.08722>`_ does. For
+    example, for ``n = 4``:
+
+    .. math::
+
+        (4 \\pi)^{3 / 2} \\sum_{m_1 m_2 m_3} \\begin{pmatrix} \\ell_1 & \\ell_2 & \\ell_3 \\\\ m_1 & m_2 & m_3 \\end{pmatrix}
+        w_1 \\, w_2 Y_{\\ell_1 m_1}(\\hat{r}_{12}) \\, w_3 Y_{\\ell_2 m_2}(\\hat{r}_{13}) \\, w_4 Y_{\\ell_3 m_3}(\\hat{r}_{14})
+
+    With a line of sight :math:`\\hat{\\eta}`, the functions are those of n directions, the last one being
+    :math:`\\hat{\\eta}`, of multipole :math:`\\ell`. For example, for ``n = 3``:
+
+    .. math::
+
+        (4 \\pi)^{3 / 2} \\sum_{m_1 m_2 m} \\begin{pmatrix} \\ell_1 & \\ell_2 & \\ell \\\\ m_1 & m_2 & m \\end{pmatrix}
+        w_1 \\, w_2 Y_{\\ell_1 m_1}(\\hat{r}_{12}) \\, w_3 Y_{\\ell_2 m_2}(\\hat{r}_{13}) \\, Y_{\\ell m}(\\hat{\\eta})
+
+    For more legs, the first two are coupled into :math:`\\ell_{12}`, then the next one, and for ``n = 5`` and ``n = 6`` the last two
+    into :math:`\\ell_{34}` and :math:`\\ell_{45}`, which are coupled with the multipole of the others into that of the line of sight.
+    The functions of zero multipole of the line of sight are those without line of sight.
+
+    The function of zero multipoles is 1, so that its counts are those of the n-tuplets. The functions with an odd sum of the
+    multipoles of the legs and of the line of sight are imaginary: the counts are then their imaginary part.
+    There is no binning or selection of the separations between the particles of the legs, but ``gap`` bounds them from below.
+
+    The correlation function of a survey is obtained from the counts of a single field, the data with the randoms at
+    negative weights, given for all the catalogs, over the counts of the randoms.
+
+    Parameters
+    ----------
+    *particles : Particles
+        Either two ``Particles`` instances, the second one for all the legs, or ``n`` of them, the first one then one for each leg.
+        The legs given the same instance are interchangeable, see :func:`countn_bins`.
+        Pairs at zero separation, such as a particle with itself, are left out.
+    n : int
+        Number of points, from 3 to 6.
+    battrs : BinAttrs
+        Binning in ``s`` of the separations to particle 1.
+    ells : list of tuples, dict
+        Functions, as returned by :func:`countn_ells`, or a dictionary of its arguments ``ellmax``, ``parity`` and ``poles``.
+    los : str, default=None
+        Line of sight: 'firstpoint' for the direction of particle 1, 'x', 'y' or 'z'. If ``None``, the functions do not depend on it.
+        The functions have a multipole of the line of sight if and only if there is one.
+    gap : float, default=0.
+        Smallest separation between the bins of a set, see :func:`countn_bins`. The particles of the legs are then at least this
+        far from each other.
+    wattrs : WeightAttrs, optional
+        Weight attributes. If ``None``, defaults to ``WeightAttrs()``. Angular and bitwise weights are not supported.
+    sattrs : SelectionAttrs, optional
+        Selection attributes for the pairs of a particle 1 and a particle of a leg.
+    veto : SelectionAttrs, optional
+        Veto selection for the same pairs.
+    mattrs : list of MeshAttrs, optional
+        Mesh attributes used for each of ``particles``.
+    backend : str, optional
+        As for :func:`count2`, but only 'cpu' is implemented.
+    tuning : dict, optional
+        Tuning options for the selected backend, as for :func:`count2` but
+        without ``scatter`` and ``float32``.
+
+    Returns
+    -------
+    dict
+        ``{"weight": array}``, of shape (sets of bins of :func:`countn_bins`, functions).
+    """
+    if n not in COUNTN_ORDERS:
+        raise ValueError(f'n must be one of {COUNTN_ORDERS}, got {n}')
+    if len(particles) not in [2, n]:
+        raise ValueError(f'countn takes 2 or n = {n} particles, got {len(particles)}')
+    if list(battrs.varnames) != ['s']:
+        raise ValueError(f'battrs bins in {list(battrs.varnames)}, but the N-point counts bin in s only')
+    if wattrs is None: wattrs = WeightAttrs()
+    if getattr(wattrs.angular, 'weight', None) is not None or getattr(wattrs.bitwise, 'weights', None):
+        raise ValueError('the N-point counts apply neither angular nor bitwise weights')
+    if any(particle.index_value('split') for particle in particles):
+        raise ValueError('the N-point counts take no split labels')
+    wattrs.check(*particles)
+    if isinstance(ells, dict): ells = countn_ells(n, **ells)
+    nells = max(2 * n - 5, 2) if los is None else 2 * n - 3
+    for ell in ells:
+        if len(ell) != nells: raise ValueError(f'with los = {los}, the functions of n = {n} have {nells} multipoles, got {tuple(ell)}')
+    if los is None:
+        # The kernel takes the multipole of the second half, that of the first one, and a zero multipole of the line of sight
+        ells = [(*ell, 0) if n == 3 else (*ell, ell[2 * (n // 2) - 2], 0) for ell in ells]
+    mode = _resolve_backend(backend)
+    if mode != 'cpu':
+        raise NotImplementedError("the N-point counts run on the CPU backend only: pass backend='cpu'")
+    cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, count2=False)
+
+    # An unset selection keeps every pair, an unset veto drops none
+    sattrs, veto = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs, veto)]
+    if mattrs is None: mattrs = [MeshAttrs(particle, sattrs=sattrs, battrs=battrs, backend=mode) for particle in particles]
+    # Each different catalog of the legs, given once
+    legs = particles[1:] if len(particles) == n else particles[1:] * (n - 1)
+    secondaries, mattrs2 = [], []
+    for particle, mattr in zip(particles[1:], mattrs[1:]):
+        if any(particle is other for other in secondaries): continue
+        secondaries.append(particle)
+        mattrs2.append(mattr)
+    catalogs = [next(index for index, other in enumerate(secondaries) if particle is other) for particle in legs]
+
+    return _dispatch(mode, 'countn', (_to_c_particles(particles[0]), [_to_c_particles(particle) for particle in secondaries], mattrs[0]._to_c(), [mattr._to_c() for mattr in mattrs2], battrs),
+                     dict(n=n, ells=[list(ell) for ell in ells], bins=countn_bins(battrs, n, gap=gap, catalogs=catalogs).tolist(), catalogs=catalogs, los=los or '',
+                          wattrs=wattrs._to_c(), sattrs=sattrs, veto=veto),
                      cuda_tuning, cpu_tuning)
 
 

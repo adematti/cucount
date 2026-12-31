@@ -1,7 +1,7 @@
 # CPU backend
 
 The CPU backend of cucount: `count2`, `count3` and `count3close` on the same
-attrs and meshes as the CUDA backend, built with
+attrs and meshes as the CUDA backend, and `countn`, which has no CUDA counterpart yet, built with
 [Google Highway](https://github.com/google/highway) multi-ISA compilation and
 runtime dispatch, compile-time binning specialisation, `Float` templating, and
 SIMD traversal.
@@ -231,6 +231,17 @@ legs (1, 2) and (1, 3), so the strategies (1, 2) and (1, 3), which walk from par
 sum those of the third particles bin by bin for each close pair: with
 multipoles, they are 3 to 6 times faster than (2, 3).
 
+N-point counts, n = 3 to 6: `countn` fills the histograms of the spherical
+harmonics around each primary with the sweep of `count3` (`sweep_leg`), then
+couples them in two halves, of one to three legs each. The counts are the
+products of the two halves, summed over the primaries: matrix products again.
+`include/countn_plan.h` describes the method, and decides which tensors are computed and
+multiplied for the functions and the bins requested; `src/countn.cpp` runs this plan
+on batches of primaries, stored such that each SIMD lane is a primary. With 10 bins
+of 16 Mpc/h and multipoles up to 5, on 16 cores of an AMD Milan CPU, 531,000 points
+at the density of a galaxy survey take 3 s for n = 3, 4 s for n = 4 and 10 s for n = 5 (functions of even parity).
+`tests/test_countn.py` compares the counts to sums over the n-tuplets.
+
 JAX: [src/ffi_bind.cpp](src/ffi_bind.cpp) builds `cucountlib.ffi_cpu`, the
 same three FFI entry points the CUDA arm provides, registered on the `cpu`
 platform as `count2_cpu` / `count3_cpu` / `count3close_cpu`. `cucount.jax`
@@ -268,11 +279,12 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 | | shared header | used by |
 |---|---|---|
 | descriptors | `common.h` — `Particles`, `Mesh`, `BinAttrs`, `MeshAttrs`, `WeightAttrs`, `SelectionAttrs`, `SplitAttrs`, `IndexValue` | both |
-| request | `args.h` — `Count2Attrs`, `Count3Attrs` | both |
+| request | `args.h` — `Count2Attrs`, `Count3Attrs`, `CountNAttrs` | both |
 | output layout | `layout.h` — `CountLayout` | both bindings |
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
 | pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 near the edges of bins |
+| N-point plan | `countn_plan.h` — the functions, the coupling of the legs, the matrix products to compute and the counts they make | CPU `countn` |
 | checks | `validate.h` — what both backends implement, checked by every binding | all bindings |
 | cell meshes | `mesh_math.h` — cell index, `mesh_ncells`, the particles of a `Mesh` (`mesh_position`, `mesh_sposition`, `mesh_value`), the window of cells around a particle and its walk (`get_cell_window`, `for_each_window_cell`, `get_window_cell`), pair geometry | both |
 
@@ -312,6 +324,7 @@ entry point:
 | `cuda/src/count2.cu`, `cuda/include/count2.h` | `src/count2.cpp`, `include/count2.h` (+ `include/count2-inl.h`) | `count2`, and the walk over the cells within reach of a particle |
 | `cuda/src/count3.cu`, `cuda/include/count3.h` | `src/count3.cpp`, `include/count3.h` | `count3`; on the CPU, `sweep_leg` and the matrix products |
 | `cuda/src/count3close.cu`, `cuda/include/count3close.h` | `src/count3close.cpp`, `include/count3close.h` | `count3close` |
+| | `src/countn.cpp`, `include/countn.h` | `countn` |
 | `cuda/include/cucount.h` | `include/cucount.h` | what the bindings share on top of the kernels |
 
 A source holds both its entry point, compiled once, and its Highway kernels,

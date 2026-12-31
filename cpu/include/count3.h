@@ -104,20 +104,33 @@ struct Count3Leg {
     int norders = 1, ellmax = 0;
     int slot[MMAX_SIZE][MMAX_SIZE][2] = {};
     std::vector<size_t> slot_column, slot_stride;
-    Count3PbarRecursion pbar_recursion;
+    // Pbar_ell^m(mu) = (1 - mu^2)^(m / 2) times the sum over the powers of
+    // power_coefficients[ell][m][power] mu^power.
+    double power_coefficients[MMAX_SIZE][MMAX_SIZE][MMAX_SIZE] = {};
 };
 
+// The leg as the vectorised fill sweeps it, but for its mesh. column[ell][m] is
+// the column of bin 0 of the cos (0) and sin (1) parts of the multipole ell,
+// order m < norders, in a primary's histogram row, -1 if not histogrammed, and
+// bin_stride[m] the stride from bin to bin; without multipoles, norders = 1 and
+// ellmax = 0. The leg refers to the edges of battrs.
+Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const SelectionAttrs& sattrs, const SelectionAttrs& veto,
+                   const int (*column)[MMAX_SIZE][2], const size_t* bin_stride, int norders, int ellmax, size_t nsplits = 1);
+
 // A thread's buffers for the vectorised fill, kept from primary to primary:
-// the pairs in range as swept, then sorted by bin. The sweep leaves the bin
+// the pairs in range as swept, then their directions and weights, four values a
+// pair, in the blocks of their bin: each bin has its number of pairs and its last block,
+// and each block the previous one of its bin. The sweep leaves the bin
 // kRecheckBin where the scalar code decides it.
 struct Count3Scratch {
     std::vector<double> dx, dy, dz, separation, weight;
-    std::vector<double> sorted_dx, sorted_dy, sorted_dz, sorted_separation, sorted_weight;
     std::vector<int64_t> bin;
     // The first bin of the label of each pair.
     std::vector<int64_t> split_bin;
-    std::vector<size_t> bin_start, bin_fill;
-    std::vector<double> sums;
+    std::vector<size_t> bin_npairs, bin_block, previous_block;
+    hwy::AlignedFreeUniquePtr<double[]> directions;
+    size_t directions_size = 0;
+    std::vector<double> moments;
     // Binned in theta, the summed weight of each bin.
     std::vector<double> bin_weight;
 };

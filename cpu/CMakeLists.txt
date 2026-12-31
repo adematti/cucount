@@ -75,7 +75,7 @@ endfunction()
 # of the module-local state below.
 # ../src/logger.cpp: register_attrs binds setup_logging, which needs the
 # module-local global_log_level.
-add_library(cucount_cpu_kernels OBJECT src/common.cpp src/mesh.cpp src/count3.cpp src/count3close.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
+add_library(cucount_cpu_kernels OBJECT src/common.cpp src/mesh.cpp src/count3.cpp src/count3close.cpp src/countn.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp)
 cucount_cpu_objects(cucount_cpu_kernels)
 
 # src/count2.cpp, compiled in two roles. Without CUCOUNT_COUNT2_PART: the

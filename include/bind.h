@@ -46,6 +46,16 @@ struct Count3Call {
     std::string isa;
 };
 
+// The same for the N-point counts: particles 1, and the catalogues of the
+// particles around them.
+struct CountNCall {
+    Particles particles1;
+    std::vector<Particles> particles2;
+    CountNAttrs attrs;
+    int nthreads = 1;
+    std::string isa;
+};
+
 // Runs count(output) on the zeroed histogram of the layout, without the GIL
 // (the counts touch no Python object), and returns one array per channel,
 // named and shaped by the layout, with the timings if asked for. Zero
@@ -156,6 +166,36 @@ void def_triplet_counts(py::module_& m, const char* count3_doc, const char* coun
           py::arg("close_pair") = py::make_tuple(1, 2),
           py::arg("nearer") = false,
           py::arg("ells") = std::vector<std::array<int, 3>>{},
+          py::arg("nthreads") = 1,
+          py::arg("isa") = "",
+          py::arg("return_timings") = false);
+}
+
+template <typename Backend>
+py::object countn_py(Particles_py& particles1, const std::vector<Particles_py>& particles2, MeshAttrs_py mattrs1, const std::vector<MeshAttrs_py>& mattrs2,
+                     BinAttrs_py battrs, const int n, const std::vector<std::vector<int>>& ells, const std::vector<std::vector<int>>& bins,
+                     const std::vector<int>& catalogs, const std::string& los, WeightAttrs_py wattrs, const SelectionAttrs_py sattrs, const SelectionAttrs_py veto,
+                     const int nthreads, const std::string& isa, const bool return_timings) {
+    CountNCall call{particles1.data(), {}, {}, nthreads, isa};
+    for (const Particles_py& particles : particles2) call.particles2.push_back(particles.data());
+    call.attrs = {n, mattrs1.data(), {}, catalogs, battrs.data(), wattrs.data(), sattrs.data(), veto.data(), string_to_los_type(los), ells, bins};
+    for (const MeshAttrs_py& mattrs : mattrs2) call.attrs.mattrs2.push_back(mattrs.data());
+    if (particles2.size() != mattrs2.size()) throw std::invalid_argument("countn: each catalogue must have a mesh");
+    validate_countn(call.attrs);
+    return run_counts(get_countn_layout(call.attrs), return_timings, [&](const CountOutput& output) { Backend::countn(call, output); });
+}
+
+// Defines countn, with the docstring of the extension.
+template <typename Backend>
+void def_countn(py::module_& m, const char* countn_doc) {
+    m.def("countn", &countn_py<Backend>, countn_doc,
+          py::arg("particles1"), py::arg("particles2"),
+          py::arg("mattrs1"), py::arg("mattrs2"),
+          py::arg("battrs"), py::arg("n"), py::arg("ells"), py::arg("bins"),
+          py::arg("catalogs"), py::arg("los") = "",
+          py::arg("wattrs") = WeightAttrs_py(),
+          py::arg("sattrs") = SelectionAttrs_py(),
+          py::arg("veto") = SelectionAttrs_py(),
           py::arg("nthreads") = 1,
           py::arg("isa") = "",
           py::arg("return_timings") = false);

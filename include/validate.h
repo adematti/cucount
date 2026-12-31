@@ -16,6 +16,7 @@
 
 #include "common.h"
 #include "args.h"
+#include "countn_plan.h"
 
 // The scatter of the CPU count2 kernel, from its name, the value of the
 // tuning key of the Python frontends.
@@ -111,5 +112,50 @@ inline void validate_count3(const Count3Attrs& attrs, const bool close) {
     if (close && attrs.battrs23.ndim > 0) {
         if (attrs.battrs23.ndim != 1 || (attrs.battrs23.var[0] != VAR_S && attrs.battrs23.var[0] != VAR_THETA))
             throw std::invalid_argument("count3close: the (2, 3) triplet axis bins in s or theta only");
+    }
+}
+
+
+// The N-point counts: bins in s only, a line of sight that is that of the first
+// particle or an axis, multiplets that couple to a scalar, and, among the legs
+// of a same catalogue, increasing bins.
+inline void validate_countn(const CountNAttrs& attrs) {
+    if (attrs.n < 3 || attrs.n > COUNTN_MAX)
+        throw std::invalid_argument("countn: n must be between 3 and " + std::to_string(COUNTN_MAX));
+    const size_t nlegs = static_cast<size_t>(attrs.n - 1);
+    if (attrs.catalogs.size() != nlegs) throw std::invalid_argument("countn: each of the n - 1 legs must have a catalogue");
+    for (const int catalog : attrs.catalogs)
+        if (catalog < 0 || catalog >= static_cast<int>(attrs.mattrs2.size())) throw std::invalid_argument("countn: a leg has no such catalogue");
+    if (attrs.battrs.ndim != 1 || attrs.battrs.var[0] != VAR_S)
+        throw std::invalid_argument("countn: the only binning is in s");
+    if (attrs.los == LOS_MIDPOINT || attrs.los == LOS_ENDPOINT)
+        throw std::invalid_argument("countn: the line of sight must be 'firstpoint', 'x', 'y' or 'z'");
+    for (const std::vector<int>& ells : attrs.ells) {
+        std::string name;
+        for (const int ell : ells) name += (name.empty() ? "" : ", ") + std::to_string(ell);
+        name = "countn: the multiplet (" + name + ")";
+        if (ells.size() != get_countn_nells(attrs.n))
+            throw std::invalid_argument(name + " does not have the " + std::to_string(get_countn_nells(attrs.n)) + " multipoles of n = " + std::to_string(attrs.n));
+        const CountNMultiplet multiplet = split_countn_ells(attrs.n, ells);
+        bool triangle = true;
+        for (const CountNChain& chain : multiplet.chains) {
+            for (size_t index = 0; index < chain.size(); index += (index == 0) ? 1 : 2)
+                if (chain[index] < 0 || chain[index] > ELLMAX)
+                    throw std::invalid_argument(name + " has a leg out of the multipoles implemented, 0 to " + std::to_string(ELLMAX));
+            for (size_t index = 2; index < chain.size(); index += 2)
+                triangle = triangle && chain[index] >= std::abs(chain[index - 2] - chain[index - 1]) && chain[index] <= chain[index - 2] + chain[index - 1];
+        }
+        const int ell1 = multiplet.chains[0].back(), ell2 = multiplet.chains[1].back();
+        triangle = triangle && multiplet.ell >= std::abs(ell1 - ell2) && multiplet.ell <= ell1 + ell2;
+        if (!triangle) throw std::invalid_argument(name + " violates the triangle conditions");
+        if (attrs.los == LOS_NONE && multiplet.ell != 0) throw std::invalid_argument(name + " needs a line of sight");
+    }
+    for (const std::vector<int>& bins : attrs.bins) {
+        bool valid = (bins.size() == nlegs);
+        for (size_t ileg = 0; valid && ileg < nlegs; ileg++) {
+            valid = bins[ileg] >= 0 && bins[ileg] < static_cast<int>(attrs.battrs.shape[0]);
+            for (size_t jleg = 0; jleg < ileg; jleg++) valid = valid && (attrs.catalogs[ileg] != attrs.catalogs[jleg] || bins[jleg] < bins[ileg]);
+        }
+        if (!valid) throw std::invalid_argument("countn: a set of bins must be n - 1 separation bins, increasing among the legs of a same catalogue");
     }
 }

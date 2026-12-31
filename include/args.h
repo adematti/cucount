@@ -66,3 +66,38 @@ struct Count3Attrs {
     // the labels of particles 1, 2 and 3.
     SplitAttrs spattrs{};
 };
+
+
+// The N-point counts: n - 1 particles around each particle 1, the legs, with
+// one binning and selection of their separations from it.
+struct CountNAttrs {
+    int n = 4;
+
+    // The mesh of particles 1, and those of the other catalogues.
+    MeshAttrs mattrs1;
+    std::vector<MeshAttrs> mattrs2;
+
+    // The catalogue of each leg, the index of its mesh in mattrs2.
+    std::vector<int> catalogs;
+
+    BinAttrs battrs;
+
+    WeightAttrs wattrs;
+
+    SelectionAttrs sattrs;
+    SelectionAttrs veto;
+
+    // LOS_NONE for the isotropic counts, of zero multipole of the line of sight.
+    LOS_TYPE los = LOS_NONE;
+
+    // The multiplets, in the order of the output: (ell1, ell2, ell) for n = 3,
+    // (ell1, ell2, ell12, ell3, ell) for n = 4,
+    // (ell1, ell2, ell12, ell3, ell4, ell34, ell) for n = 5 and
+    // (ell1, ell2, ell12, ell3, ell123, ell4, ell5, ell45, ell) for n = 6,
+    // the last one being the multipole of the line of sight.
+    std::vector<std::vector<int>> ells;
+
+    // The sets of n - 1 separation bins, in the order of the output, increasing
+    // among the legs of a same catalogue.
+    std::vector<std::vector<int>> bins;
+};

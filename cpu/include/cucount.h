@@ -14,6 +14,7 @@
 #include "count2.h"
 #include "count3.h"
 #include "count3close.h"
+#include "countn.h"
 
 namespace cucount {
 namespace cpu {
