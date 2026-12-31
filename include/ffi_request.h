@@ -33,6 +33,7 @@
 #include "common.h"
 #include "args.h"
 #include "attrs.h"
+#include "cells.h"
 #include "layout.h"
 #include "validate.h"
 
@@ -76,6 +77,12 @@ struct Count3Request {
     // CPU threads and the Highway target.
     int nthreads = 1;
     TargetName isa{};
+};
+
+// The settings of the grouping of particles (CUDA handlers only).
+struct GroupRequest {
+    CellAttrs attrs;
+    IndexValue index_value;
 };
 
 // The arrays a struct points to, with their lengths, read from the struct
@@ -136,10 +143,23 @@ inline void encode_fields(Codec& codec, Count3Request& request) {
     codec(request.isa);
 }
 
-// Tells a count2 request from a count3 one, and both from stray bytes.
+template <class Codec>
+inline void encode_fields(Codec& codec, GroupRequest& request) {
+    CellAttrs& attrs = request.attrs;
+    // One by one: the bytes that pad the struct are not set
+    codec(attrs.angular);
+    codec(attrs.cellsize);
+    for (FLOAT& boxsize : attrs.boxsize) codec(boxsize);
+    codec(attrs.spin);
+    codec(attrs.seed);
+    codec(request.index_value);
+}
+
+// Tells the requests from each other, and from stray bytes.
 template <class Request> constexpr uint64_t request_tag();
 template <> constexpr uint64_t request_tag<Count2Request>() { return 0x6375636f756e7432ULL; }
 template <> constexpr uint64_t request_tag<Count3Request>() { return 0x6375636f756e7433ULL; }
+template <> constexpr uint64_t request_tag<GroupRequest>() { return 0x637567726f757073ULL; }
 
 class Encoder {
 public:

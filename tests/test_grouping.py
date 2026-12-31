@@ -7,6 +7,7 @@ up to the size of the clumps.
 
 import logging
 import os
+import re
 
 # Several CPU devices for the sharded counts, before the first jax import, as in test_cpu_jax.py
 if 'xla_force_host_platform_device_count' not in os.environ.get('XLA_FLAGS', ''):
@@ -115,12 +116,55 @@ def test_group_nested_and_threads():
     rng = np.random.default_rng(1)
     particles = Particles(rng.uniform(-400., 400., (40000, 3)), rng.uniform(0.5, 1.5, 40000), spin_values=rng.normal(size=(40000, 2)))
     for name, cellsizes in [('s', (20., 40.)), ('theta', (3., 6.))]:
-        groups = [particles.group(**{name: cellsizes[1]}, nthreads=nthreads) for nthreads in [1, 7]]
+        groups = [particles.group(**{name: cellsizes[1]}, backend='cpu', nthreads=nthreads) for nthreads in [1, 7]]
         assert np.array_equal(groups[0].positions, groups[1].positions)
         assert all(np.array_equal(*values) for values in zip(*[group.values for group in groups]))
         regrouped = particles.group(**{name: cellsizes[0]}).group(**{name: cellsizes[1]})
         assert regrouped.size == groups[0].size
         np.testing.assert_allclose(*[np.sort(group.get('individual_weight')[0]) for group in [regrouped, groups[0]]], rtol=1e-12)
+
+
+@needs_cuda
+@pytest.mark.parametrize('frontend', ['numpy', 'jax', 'jax-sharded'])
+@pytest.mark.parametrize('size', [0, 1, 3000, 200000])
+@pytest.mark.parametrize('kwargs', [dict(s=7.), dict(s=300.), dict(s=20., boxsize=300.), dict(s=20., boxsize=(300., 400., 350.)), dict(theta=0.5), dict(theta=80.)])
+def test_group_backends(kwargs, size, frontend):
+    """The GPU makes the groups of the CPU, in the same order, and groups of groups too."""
+    rng = np.random.default_rng(5)
+    # Cells of very different numbers of particles, and particles of zero weight, as those that pad the catalogs of several devices
+    positions, weights = rng.normal(0., 1., (size, 3)) * rng.choice([1., 30., 400.], (size, 1)) + [100., 200., -50.], rng.normal(0.5, 1., size)
+    weights[rng.uniform(size=size) < 0.4] = 0.
+    bitwise = [rng.integers(-2**62, 2**62, size) for _ in range(2)]
+    particles = Particles(positions, [weights] + bitwise, spin_values=rng.normal(size=(size, 2)), splits=rng.integers(-2, 5, size))
+    if frontend == 'numpy': device_particles = particles
+    else:
+        jax = pytest.importorskip('jax')
+        jax.config.update('jax_enable_x64', True)
+        import cucount.jax as cj
+        if jax.default_backend() != 'gpu': pytest.skip('jax must run on the GPU')
+        device_particles = cj.Particles(positions, [weights] + bitwise, spin_values=particles.get('spin'), splits=particles.get('split')[0])
+    kwargs = dict(kwargs, spin=2, seed=3)
+
+    def group(*args, **kwargs):
+        if frontend != 'jax-sharded': return device_particles.group(*args, **kwargs)
+        with cj.create_sharding_mesh(): return device_particles.group(*args, **kwargs)
+
+    groups, device_groups = particles.group(**kwargs, backend='cpu'), group(**kwargs, backend='cuda')
+    for _ in range(2):
+        npad = device_groups.size - groups.size
+        assert 0 <= npad < (len(jax.devices()) if frontend == 'jax-sharded' else 1)
+        assert np.array_equal(np.asarray(device_groups.positions)[:groups.size], groups.positions)
+        assert np.all(np.asarray(device_groups.get('individual_weight')[0])[groups.size:] == 0.)
+        for name in ['individual_weight', 'split', 'bitwise_weight']:
+            assert all(np.array_equal(np.asarray(value)[:groups.size], reference) for value, reference in zip(device_groups.get(name), groups.get(name), strict=True))
+        for value, reference in zip(device_groups.get('spin'), groups.get('spin'), strict=True):
+            # The sums of the spins come close to cancel out between weights of different spins
+            np.testing.assert_allclose(np.asarray(value)[:groups.size], reference, rtol=1e-9, atol=1e-9)
+        # The groups of the larger cells that the counts take next
+        name = next(iter(kwargs))
+        kwargs[name] *= 2.
+        groups, device_particles = groups.group(**kwargs, backend='cpu'), device_groups
+        device_groups = group(**kwargs, backend='cuda')
 
 
 @pytest.mark.parametrize('spin', [1, 2])
@@ -150,7 +194,7 @@ def test_group_refusals():
     for fraction in [0.6, 0., -0.1]:
         with pytest.raises(ValueError, match='fraction'): GroupAttrs(fraction=fraction)
     with pytest.raises(ValueError, match='without k'):
-        count2(particles, particles, battrs=BinAttrs(k=np.linspace(0.01, 0.1, 3), pole=(np.array([0, 2]), 'firstpoint')), gattrs=GroupAttrs(fraction=0.1))
+        count2(particles, particles, battrs=BinAttrs(k=np.linspace(0.01, 0.1, 3), pole=(np.array([0, 2]), 'firstpoint')), gattrs=GroupAttrs(fraction=0.1, min_size=1))
 
 
 COUNT2 = {
@@ -180,7 +224,7 @@ def test_count2(case, same, backend, caplog):
     if same: particles = particles[:1] * 2
     reference = count2(*particles, **kwargs, backend=backend)
     with caplog.at_level(logging.INFO, logger='cucount'):
-        counts = count2(*particles, **kwargs, backend=backend, gattrs=GroupAttrs(fraction=0.1))
+        counts = count2(*particles, **kwargs, backend=backend, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -191,7 +235,7 @@ def test_count2_splits(mode, backend, caplog):
     particles = [catalog(0, splits=2), catalog(1, splits=2)]
     kwargs = dict(battrs=BinAttrs(s=SEDGES, pole=(np.arange(3), 'firstpoint')), spattrs=SplitAttrs(mode=mode, nsplits=2), backend=backend)
     reference = count2(*particles, **kwargs)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -204,7 +248,7 @@ def test_count2_spins(spins, axis, backend, caplog):
     else: particles = [catalog(seed, spin=bool(spin), sky=axis == 'theta') for seed, spin in enumerate(spins)]
     kwargs = dict(battrs=BinAttrs(**{axis: {'theta': THETA, 's': SEDGES}[axis]}), wattrs=WeightAttrs(spin=spins), backend=backend)
     reference = count2(*particles, **kwargs)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -216,7 +260,7 @@ def test_count2_periodic(backend, caplog):
     mattrs = MeshAttrs(*particles, battrs=battrs, boxsize=BOX, periodic=True, backend=backend)
     kwargs = dict(battrs=battrs, mattrs=mattrs, backend=backend)
     reference = count2(*particles, **kwargs)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -227,7 +271,7 @@ def test_count2_negative_weights(caplog):
     particles[1] = particles[1].clone(weights=np.random.default_rng(5).choice([-1., 1.], particles[1].size) * particles[1].get('individual_weight')[0])
     kwargs = dict(battrs=BinAttrs(s=SEDGES, pole=(np.arange(3), 'firstpoint')))
     reference = count2(*particles, **kwargs)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -239,17 +283,47 @@ def test_error_decreases_with_the_cells(axis):
     particles = Particles(rng.uniform(0., 300., (20000, 3)) + OFFSET, rng.uniform(0.5, 1.5, 20000))
     edges = {'theta': np.linspace(0., 5., 6), 's': np.linspace(0., 150., 6)}[axis]
     reference = count2(particles, particles, battrs=BinAttrs(**{axis: edges}))['weight']
-    counts = {fraction: count2(particles, particles, battrs=BinAttrs(**{axis: edges}), gattrs=GroupAttrs(fraction=fraction))['weight'] for fraction in [0.15, 0.5]}
+    counts = {fraction: count2(particles, particles, battrs=BinAttrs(**{axis: edges}), gattrs=GroupAttrs(fraction=fraction, min_size=1))['weight'] for fraction in [0.15, 0.5]}
     errors = {fraction: np.abs(counts[fraction] / reference - 1.) for fraction in counts}
     assert np.all(errors[0.15] < 1e-2) and np.all(errors[0.5] < 0.1) and errors[0.5].max() > 2. * errors[0.15].max()
     assert all(error[0] < 1e-12 for error in errors.values())
+
+
+@pytest.mark.parametrize('axis', ['s', 'theta'])
+def test_first_edge_close_to_zero(axis, caplog):
+    """The bins that start next to 0 would need more cells than can be numbered: they are counted with the particles."""
+    caplog.set_level(logging.INFO)
+    particles = [catalog(seed, sky=axis == 'theta') for seed in [0, 1]]
+    edges = {'s': SEDGES, 'theta': THETA}[axis].copy()
+    edges[0] = 1e-8
+    kwargs = dict(battrs=BinAttrs(**{axis: edges}), backend='cpu')
+    assert_same(count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.2, min_size=1)), count2(*particles, **kwargs))
+    assert_grouped(caplog)
+
+
+def test_min_size(caplog):
+    """The cells stop growing with the separation before a catalog has less than min_size groups: the noise at large separations is lower."""
+    rng = np.random.default_rng(9)
+    particles = [Particles(rng.uniform(0., BOX, (20000, 3)), np.ones(20000)) for _ in range(2)]
+    kwargs = dict(battrs=BinAttrs(s=np.linspace(0., 1000., 51)), backend='cpu')
+    exact, errors = count2(*particles, **kwargs)['weight'], {}
+    for min_size in [1, 2000]:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger='cucount'): counts = [count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.3, min_size=min_size, seed=seed))['weight'] for seed in range(4)]
+        assert_grouped(caplog)
+        sizes = [int(size) for record in caplog.records for size in re.findall(r'(\d+) groups', record.getMessage())]
+        assert min_size <= min(sizes) and (min(sizes) < 1000) == (min_size == 1)
+        errors[min_size] = np.sqrt(np.mean((np.array(counts) / exact - 1.)[:, 25:45]**2))
+    assert errors[2000] < errors[1] / 4., errors
+    # Catalogs too small are not grouped
+    np.testing.assert_allclose(count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.3, min_size=10001))['weight'], exact, rtol=1e-12)
 
 
 def test_nothing_to_group():
     """No cell holds enough particles: the counts are exactly those of the particles."""
     particles = [catalog(seed)[::CLUMP] for seed in range(2)]
     kwargs = dict(battrs=BinAttrs(s=SEDGES))
-    assert_same(count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.01)), count2(*particles, **kwargs), rtol=1e-12)
+    assert_same(count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.01, min_size=1)), count2(*particles, **kwargs), rtol=1e-12)
 
 
 COUNT3 = {
@@ -269,7 +343,7 @@ def test_count3(case, same, backend, caplog):
     particles = [catalog(seed, sky=case == 'theta') for seed in range(3)]
     if same: particles[2] = particles[1]
     reference = count3(*particles, **kwargs, backend=backend)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count3(*particles, **kwargs, backend=backend, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count3(*particles, **kwargs, backend=backend, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -279,7 +353,7 @@ def test_count3_splits(backend, caplog):
     particles = [catalog(seed, splits=2) for seed in range(3)]
     kwargs = dict(battrs12=BinAttrs(s=SEDGES), battrs13=BinAttrs(s=SEDGES[1:]), spattrs=SplitAttrs(mode='matrix', nsplits=2), backend=backend)
     reference = count3(*particles, **kwargs)
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count3(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count3(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -310,14 +384,14 @@ def test_count3close(case, close_pair, backend, caplog):
     particles = [catalog(seed, sky=name == 'theta') for seed in range(3)]
     reference = count3close(*particles, **kwargs, close_pair=close_pair, backend=backend)
     with caplog.at_level(logging.INFO, logger='cucount'):
-        counts = count3close(*particles, **kwargs, close_pair=close_pair, backend=backend, gattrs=GroupAttrs(fraction=0.1))
+        counts = count3close(*particles, **kwargs, close_pair=close_pair, backend=backend, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
 
 def get_draws(count, particles, fraction, **kwargs):
     """The counts for 100 draws of the positions of the groups."""
-    return np.array([count(*particles, **kwargs, gattrs=GroupAttrs(fraction=fraction, seed=seed))['weight'] for seed in range(100)])
+    return np.array([count(*particles, **kwargs, gattrs=GroupAttrs(fraction=fraction, min_size=1, seed=seed))['weight'] for seed in range(100)])
 
 
 def assert_unbiased(draws, reference):
@@ -397,9 +471,9 @@ def test_jax(name, sharded, caplog):
                 sharding = NamedSharding(sharding_mesh, PartitionSpec(sharding_mesh.axis_names))
                 assert jax_particles[0].size % ndevices == 0
                 jax_particles = [jax.device_put(p, sharding) for p in jax_particles]
-                counts = getattr(cj, function)(*jax_particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+                counts = getattr(cj, function)(*jax_particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
         else:
-            counts = getattr(cj, function)(*jax_particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))
+            counts = getattr(cj, function)(*jax_particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))
     assert_grouped(caplog)
     assert_same(counts, reference)
 
@@ -411,6 +485,6 @@ def test_types(caplog):
     particles = catalog(0)
     kwargs = dict(battrs=BinAttrs(s=SEDGES))
     reference = count2(particles, **kwargs)['weight']
-    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(particles, **kwargs, gattrs=GroupAttrs(fraction=0.1))['weight']
+    with caplog.at_level(logging.INFO, logger='cucount'): counts = count2(particles, **kwargs, gattrs=GroupAttrs(fraction=0.1, min_size=1))['weight']
     assert_grouped(caplog)
     np.testing.assert_allclose(counts.value(), reference.value(), rtol=1e-9)

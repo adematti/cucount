@@ -62,12 +62,27 @@ def _resolve_backend(backend=None):
 # The module and the XLA platform of each backend.
 _FFI_BACKENDS = {'cuda': (ffi_cudalib, 'CUDA'), 'cpu': (ffi_cpulib, 'cpu')}
 
-for _name in ('count2', 'count3', 'count3close'):
+for _name in ('count2', 'count3', 'count3close', 'group'):
     for _mode, (_module, _platform) in _FFI_BACKENDS.items():
-        if _module is None:
+        # The groups of the CPU backend are made on the host, without jax
+        if _module is None or (_name, _mode) == ('group', 'cpu'):
             continue
         jax.ffi.register_ffi_target(f'{_name}_{_mode}', getattr(_module, _name)(), platform=_platform)
 del _name, _mode, _module, _platform
+
+
+def _get_ffi_module(mode):
+    """Return the FFI module of the backend ``mode``, with the log level of the cucount logger."""
+    if mode not in BACKENDS:
+        raise ValueError(f'backend must be one of {BACKENDS}, got {mode!r}')
+    ffi_module = _FFI_BACKENDS[mode][0]
+    if ffi_module is None:
+        raise NotImplementedError(
+            f'the {mode} JAX FFI module is not built; it needs the matching backend '
+            f'(-DCUCOUNT_BUILD_{mode.upper()}=ON) and jax\'s FFI headers at build time')
+    # Each FFI module keeps its own copy of the log level, so the one that runs takes that of the cucount logger
+    ffi_module.setup_logging(logging.getLevelName(numpy.logger.getEffectiveLevel()).lower())
+    return ffi_module
 
 
 def _dispatch(backend, name, args, kwargs, tuning, *particles):
@@ -77,19 +92,11 @@ def _dispatch(backend, name, args, kwargs, tuning, *particles):
     layouts of the particles and the keys of ``tuning``, checked as by :mod:`cucount.numpy`.
     """
     mode = _resolve_backend(backend)
-    if mode not in BACKENDS:
-        raise ValueError(f'backend must be one of {BACKENDS}, got {mode!r}')
-    ffi_module = _FFI_BACKENDS[mode][0]
-    if ffi_module is None:
-        raise NotImplementedError(
-            f'the {mode} JAX FFI module is not built; it needs the matching backend '
-            f'(-DCUCOUNT_BUILD_{mode.upper()}=ON) and jax\'s FFI headers at build time')
+    ffi_module = _get_ffi_module(mode)
     cuda_tuning, cpu_tuning = numpy._resolve_tuning(mode, tuning, count2=name == 'count2')
     if cuda_tuning.get('nthreads', 1) != 1:
         raise ValueError("CUDA backend tuning: an FFI call runs on one GPU; shard the particles over several "
                          "with sharding_mesh instead of tuning={'nthreads': ...}")
-    # Each FFI module keeps its own copy of the log level, so the one that runs takes that of the cucount logger
-    ffi_module.setup_logging(logging.getLevelName(numpy.logger.getEffectiveLevel()).lower())
     # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
     build_request = ffi_module.count2_request if name == 'count2' else ffi_module.count3_request
     nthreads = (cpu_tuning.get('nthreads') or get_cpu_nthreads()) if mode == 'cpu' else 1
@@ -287,16 +294,58 @@ class Particles(numpy.Particles):
         In the context of a sharding mesh, the particles of all the devices are grouped together, and each device holds all the
         groups, with particles of zero weight added for their number to be a multiple of that of the devices.
         """
-        if not sharding_mesh.axis_names:
+        with sharding_mesh:
             return super().group(*args, **kwargs)
-        replicated = jax.sharding.NamedSharding(sharding_mesh, spec=P(None))
-        # Each process groups its own copy of all the particles, with the same result
-        particles = jax.jit(lambda particles: particles, out_shardings=replicated)(self)
-        particles = numpy.Particles.group(particles, *args, **kwargs)
-        npad = -particles.size % sharding_mesh.size
-        particles.positions = jnp.pad(particles.positions, ((0, npad), (0, 0)), mode='edge')
-        particles.values = [jnp.pad(value, (0, npad)) for value in particles.values]
-        return jax.tree.map(lambda array: jax.make_array_from_process_local_data(replicated, np.asarray(array)), particles)
+
+    @default_sharding_mesh
+    def _group(self, backend, nthreads, sharding_mesh=None, **kwargs):
+        """Return the positions and the list of values of the groups, on all the devices of ``sharding_mesh``, else of the particles."""
+        mode = _resolve_backend(backend)
+        # The positions have no sharding if they are a numpy array
+        sharding = getattr(self.positions, 'sharding', None)
+        if not sharding_mesh.axis_names and isinstance(sharding, jax.sharding.NamedSharding): sharding_mesh = sharding.mesh
+        # The size of a mesh without axes is 0
+        ndevices = max(sharding_mesh.size, 1)
+        # Each process, or each GPU, groups its own copy of all the particles, with the same result
+        if mode == 'cpu':
+            particles, put = self, jnp.asarray
+            if sharding_mesh.axis_names:
+                replicated = jax.sharding.NamedSharding(sharding_mesh, spec=P())
+                particles = jax.jit(lambda particles: particles, out_shardings=replicated)(self)
+                put = partial(jax.make_array_from_process_local_data, replicated)
+            positions, values = numpy.Particles._group(jax.tree.map(np.asarray, particles), mode, nthreads, **kwargs)
+            npad = -len(positions) % ndevices
+            return put(np.pad(positions, ((0, npad), (0, 0)), mode='edge')), [put(np.pad(value, (0, npad))) for value in values]
+        ffi_module = _get_ffi_module(mode)
+        request = ffi_module.group_request(self.index_value._to_c(), **kwargs)
+        # XLA does not run sharded functions of empty arrays
+        if self.size == 0: return jnp.asarray(self.positions), list(self.values)
+        positions, values, size = _run_group(self.positions, self.values, request.tobytes(), ffi_module.group_scratch_size(self.size), sharding_mesh)
+        size = int(size)
+        return _format_groups(positions, values, size, -size % ndevices, tuple(value.dtype for value in self.values))
+
+
+# The groups of a catalog have their own number, hence their own shape: in two functions, they take two compilations rather than one per operation.
+
+@partial(jax.jit, static_argnames=['request', 'bufsize', 'sharding_mesh'])
+def _run_group(positions, values, request, bufsize, sharding_mesh):
+    """Return the positions and stacked values of the groups, in arrays as long as the particles, and their number, with the CUDA backend."""
+    values = _stack_values(values, np=jnp)
+    # The last array is the device memory the handler carves its allocations out of
+    call = jax.ffi.ffi_call('group_cuda', [jax.ShapeDtypeStruct(positions.shape, jnp.float64), jax.ShapeDtypeStruct(values.shape, jnp.float64),
+                                           jax.ShapeDtypeStruct((), jnp.int64), jax.ShapeDtypeStruct((bufsize,), jnp.float64)])
+    run = lambda positions, values: call(positions, values, request=np.frombuffer(request, dtype=np.uint8))[:3]
+    if sharding_mesh.axis_names: run = shard_map(run, mesh=sharding_mesh, in_specs=P(), out_specs=P())
+    return run(positions, values)
+
+
+@partial(jax.jit, static_argnames=['size', 'npad', 'dtypes'])
+def _format_groups(positions, values, size, npad, dtypes):
+    """Return the positions and the list of values of the first ``size`` groups, followed by ``npad`` ones of zero weight."""
+    positions = jnp.pad(positions[:size], ((0, npad), (0, 0)), mode='edge')
+    values = jnp.pad(values[:size], ((0, npad), (0, 0)))
+    # The labels and bitwise weights are integers, stored bit for bit
+    return positions, [values[:, icolumn].view(dtype) for icolumn, dtype in enumerate(dtypes)]
 
 
 symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)

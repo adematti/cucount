@@ -91,11 +91,13 @@ counts = count2(particles1, particles2, battrs=battrs, gattrs=GroupAttrs(fractio
 ```
 
 The separation bins are counted by ranges, each with the largest cells they allow, down to the particles
-themselves for the first bins and wherever the cells do not hold enough of them. A group has the total weight
+themselves for the first bins and wherever the cells do not hold enough of them. The cells stop growing with
+the separation before a catalog has fewer than `min_size` groups, 10000 by default: a few hundred groups would
+be too few for the counts at the size of the survey, and counting more of them takes little time. A group has the total weight
 of its particles, at the position of one of them, drawn in proportion to its weight: the counts are then those
 of the particles in expectation, for any binning, line of sight, selection, angular weight and backend. The
-error is a noise, that decreases with `fraction`, and is larger in bins narrower than the cells: it is the
-scatter of the counts between values of `GroupAttrs(..., seed=)`. This suits window functions, angular
+error is a noise, that decreases with `fraction` and with more groups (`min_size`), and is larger in bins narrower
+than the cells: it is the scatter of the counts between values of `GroupAttrs(..., seed=)`. This suits window functions, angular
 upweights and shear, but not the clustering of data: a correlation function is a small difference of counts,
 and the noise can exceed its jackknife errors, and inflate them. Particles with different split labels
 (jackknife or matrix) are never in the same group, so that a group belongs to one split. Spin values are
@@ -103,13 +105,14 @@ averaged, once carried along great circles to the position of the group. For exa
 
 | Counts | exact | grouped | rms difference |
 |---|---|---|---|
-| randoms x randoms, 3.6e6 each, multipoles to 8, s < 200 | 261 s | 15 s with `fraction=0.2` | 1e-4 of RR for the monopole, 2e-4 and 7e-4 for ell = 2 and 4 |
-| randoms, triplets, 3.6e5 each, multipoles to 2, s < 500 | 121 s | 16 s with `fraction=0.2` | 2e-4 of RRR |
+| randoms x randoms, 3.6e6 each, multipoles to 8, s < 200 | 261 s | 18 s with `fraction=0.2` | 1e-4 of RR for the monopole, 2e-4 and 7e-4 for ell = 2 and 4 |
+| randoms, triplets, 3.6e5 each, multipoles to 2, s < 500 | 121 s | 20 s with `fraction=0.2` | 2e-4 of RRR |
 | shear x shear, 4e5 sources at 18.5 per arcmin^2, 0.5 to 80 arcmin | 21 s | 1.5 s with `fraction=0.05` | 0.4 of the shape noise |
 
 `Particles.group` returns the groups for a given size of the cells, in space (`s=`) or on the sky (`theta=`,
-in degrees). In the JAX API, both have to be called outside of jitted functions, as the number of groups
-depends on the positions. See [examples/grouping.py](examples/grouping.py).
+in degrees). The backend of the counts makes the groups, the same ones on the GPU as on the CPU; for a catalog that
+the memory of the GPU cannot hold, `GroupAttrs(..., backend='cpu')` leaves this to the CPU. In the JAX API, both have to be
+called outside of jitted functions, as the number of groups depends on the positions. See [examples/grouping.py](examples/grouping.py).
 
 ### CPU Backend
 Every count of the NumPy and JAX APIs also runs on an experimental CPU backend:

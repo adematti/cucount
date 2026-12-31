@@ -28,6 +28,7 @@ add_library(cucount_cuda_kernels OBJECT
     src/common.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/logger.cpp
     src/mesh.cu
+    src/group.cu
     src/count2.cu
     src/count3close.cu
     src/count3.cu)

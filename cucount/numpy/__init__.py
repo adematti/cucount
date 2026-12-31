@@ -228,17 +228,22 @@ def _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close, spattr
                 raise ValueError(f'split labels must be in [0, {nsplits})')
 
 
-def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None):
-    """Run the count ``name`` of the extension of the backend ``mode``, and return its named counts.
-
-    ``args`` and ``kwargs`` go to the call on either backend, ``cpu_kwargs`` to the CPU one only.
-    """
-    lib = {'cuda': cudalib, 'cpu': cpulib}[mode]
+def _get_lib(mode, lib):
+    """Return the extension ``lib`` of the backend ``mode``, with the log level of the cucount logger."""
     # A backend that is not built is refused rather than replaced by the other one
     if lib is None:
         raise NotImplementedError(f'{mode.upper()} backend: not built (-DCUCOUNT_BUILD_{mode.upper()}=ON)')
     # Each extension keeps its own copy of the log level, so the one that runs takes that of the cucount logger
     lib.setup_logging(logging.getLevelName(logger.getEffectiveLevel()).lower())
+    return lib
+
+
+def _dispatch(mode, name, args, kwargs, cuda_tuning, cpu_tuning, cpu_kwargs=None):
+    """Run the count ``name`` of the extension of the backend ``mode``, and return its named counts.
+
+    ``args`` and ``kwargs`` go to the call on either backend, ``cpu_kwargs`` to the CPU one only.
+    """
+    lib = _get_lib(mode, {'cuda': cudalib, 'cpu': cpulib}[mode])
     if mode == 'cuda':
         # nthreads counts GPUs on the CUDA backend
         backend_kwargs = dict(nthreads=cuda_tuning.get('nthreads', 1))
@@ -666,8 +671,8 @@ class GroupAttrs(object):
     """
     Provide group attributes, to count groups of particles (:meth:`Particles.group`) rather than the particles, in a fraction of the time.
 
-    Each separation bin (theta, s or rp) is counted with the largest cells that ``fraction`` allows, or with the particles themselves in the first
-    bins and wherever the cells do not hold enough of them. The counts are those of the particles in expectation, whatever the bins,
+    Each separation bin (theta, s or rp) is counted with the largest cells that ``fraction`` and ``min_size`` allow, or with the particles themselves
+    in the first bins and wherever the cells do not hold enough of them. The counts are those of the particles in expectation, whatever the bins,
     selections, weights and split labels, which the particles of a group share: the error is a noise, that decreases with ``fraction``, and is
     larger in bins narrower than the cells. For spin values, the signal is also averaged over the cells.
     This suits window functions, the pairs of randoms or angular upweights at large separations, and shear, whose noise is larger. It does not suit
@@ -676,11 +681,17 @@ class GroupAttrs(object):
 
     - fraction = largest side of the cells relative to the separation, i.e. to the lower edge of each separation bin and to the upper limits
       of the selections, in (0, 0.5]. For example, 0.2 for randoms in linear bins, 0.05 for shear in 20 logarithmic bins from 0.5 to 80 arcmin
+    - min_size = smallest number of groups of a catalog: the cells stop growing with the separation before there are fewer groups, which would be too few
+      for the noise at large separations, and a catalog of less than twice this size is not grouped
     - seed = seed of the draws of the positions of the groups; the scatter of the counts between seeds is the noise of the grouping
-    - nthreads = number of CPU threads, which do the grouping whatever the backend of the counts; default: :func:`cpu_nthreads`
+    - backend = 'cuda' or 'cpu', the backend that groups the particles, with the same groups; default: that of the counts. The CPU one can group
+      catalogs that the memory of a GPU cannot hold
+    - nthreads = number of threads of the CPU backend; default: :func:`cpu_nthreads`
     """
     fraction: float
+    min_size: int = 10000
     seed: int = 0
+    backend: str = None
     nthreads: int = None
 
     def __post_init__(self):
@@ -1192,7 +1203,7 @@ class Particles(object):
             return weights
         return self.values[self.index_value(name, return_type=slice)]
 
-    def group(self, s=None, theta=None, boxsize=None, spin=2, seed=0, nthreads=None):
+    def group(self, s=None, theta=None, boxsize=None, spin=2, seed=0, backend=None, nthreads=None):
         """
         Return the particles grouped in cells, with one particle per cell, of the total weight.
 
@@ -1217,8 +1228,10 @@ class Particles(object):
             Spin of the spin values, if any.
         seed : int, default=0
             Seed of the draws.
+        backend : str, optional
+            'cuda' or 'cpu', with the same result; default: that of the counts, see :func:`count2`.
         nthreads : int, optional
-            Number of CPU threads, which do the grouping whatever the backend of the counts; default: :func:`cpu_nthreads`.
+            Number of threads of the CPU backend; default: :func:`cpu_nthreads`.
 
         Returns
         -------
@@ -1229,16 +1242,19 @@ class Particles(object):
         if self.get('negative_weight'):
             raise ValueError('particles with negative weights (after bitwise weights) cannot be grouped')
         particles = self if self.get('individual_weight') else self.clone(weights=[self._np.ones(self.size)] + self.get('weights'))
-        positions, values = cucount_attrs.group(cucount_attrs.Particles(np.asarray(particles.positions), values=_stack_values([np.asarray(value) for value in particles.values], np=np),
-                                                                        **particles.index_value._to_c()),
-                                                cellsize=s if theta is None else theta, angular=theta is not None,
-                                                boxsize=np.broadcast_to(0. if boxsize is None else np.asarray(boxsize), 3), spin=spin, seed=seed,
-                                                nthreads=nthreads or cpu_nthreads())
         new = particles.copy()
-        new.positions = self._np.asarray(positions)
-        # The labels and bitwise weights are integers, stored bit for bit
-        new.values = [self._np.asarray(column.copy().view(value.dtype)) for column, value in zip(values.T, particles.values)]
+        new.positions, new.values = particles._group(backend, nthreads, cellsize=s if theta is None else theta, angular=theta is not None,
+                                                     boxsize=np.broadcast_to(0. if boxsize is None else np.asarray(boxsize), 3), spin=spin, seed=seed)
         return new
+
+    def _group(self, backend, nthreads, **kwargs):
+        """Return the positions and the list of values of the groups, with ``kwargs`` for the group function of the extensions."""
+        mode = _resolve_backend(backend)
+        # The CPU grouping is in the extension of the attrs, which is always built
+        lib = _get_lib(mode, {'cuda': cudalib, 'cpu': cucount_attrs}[mode])
+        positions, values = lib.group(_to_c_particles(self), nthreads=nthreads or cpu_nthreads(), **kwargs)
+        # The labels and bitwise weights are integers, stored bit for bit
+        return positions, [values[:, icolumn].copy().view(value.dtype) for icolumn, value in enumerate(self.values)]
 
     def __getitem__(self, name):
         if isinstance(name, str):
@@ -1310,6 +1326,8 @@ def _count_grouped(count, *particles, gattrs, **kwargs):
     # Sides that differ by powers of 2, so that the groups of a side are made of whole groups of the smaller ones
     mattrs = [kwargs[name] for name in ['mattrs', 'mattrs1', 'mattrs2', 'mattrs3'] if kwargs.get(name, None) is not None]
     boxsize = next((np.asarray(mesh.boxsize) for mesh in mattrs if mesh.periodic), None)
+    if group_name == 's':
+        extent = boxsize if boxsize is not None else functools.reduce(np.maximum, [np.asarray(particle._np.ptp(particle.positions, axis=0)) for particle in particles])
     if group_name == 'theta': largest = 90.
     elif boxsize is not None: largest = boxsize.max()
     else:
@@ -1319,14 +1337,18 @@ def _count_grouped(count, *particles, gattrs, **kwargs):
     for leg, cellsize in cellsizes.items():
         mask = cellsize > 0.
         cellsize[mask] = largest / 2.**np.maximum(np.ceil(np.log2(largest / cellsize[mask])), 0.)
+        # The particles themselves rather than cells too small to be numbered along with the split labels
+        if group_name == 'theta': ncells = 6. * (90. / cellsize[mask])**2
+        else: ncells = np.prod(extent / cellsize[mask][:, None] + 1., axis=-1)
+        cellsize[mask] = np.where(ncells < 2.**48, cellsize[mask], 0.)
 
-    # For each catalog and side, the groups and their side, if they halve the number of particles, else those of the smaller side
+    # For each catalog and side, the groups and their side, if they halve the number of particles and are at least min_size, else those of the smaller side
     groups, cache = {}, {}
     for iparticle in sorted(set(sum(legs.values(), start=()))):
         spins = getattr(kwargs['wattrs'], 'spin', None)
         # The third particle has its own draws, for those of two particles in the same cell to be independent
         kw_group = dict(boxsize=boxsize if group_name == 's' else None, spin=0 if spins is None else spins[iparticle],
-                        seed=2 * gattrs.seed + int(iparticle == 2), nthreads=gattrs.nthreads)
+                        seed=2 * gattrs.seed + int(iparticle == 2), backend=gattrs.backend or kwargs['backend'], nthreads=gattrs.nthreads)
         key = (id(particles[iparticle]), kw_group['spin'], kw_group['seed'])
         # Catalogs that are the same object remain so, for the counts to know that they are
         if key not in cache:
@@ -1335,7 +1357,7 @@ def _count_grouped(count, *particles, gattrs, **kwargs):
             for cellsize in np.unique(np.concatenate(list(cellsizes.values()))):
                 if cellsize == 0.: continue
                 grouped = current[1].group(**{group_name: float(cellsize)}, **kw_group)
-                if 2 * grouped.size <= current[1].size: current = (cellsize, grouped)
+                if gattrs.min_size <= grouped.size <= current[1].size / 2: current = (cellsize, grouped)
                 cache[key][float(cellsize)] = current
         groups[iparticle] = cache[key]
 

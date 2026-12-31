@@ -5,7 +5,8 @@ The window function of a survey is made of the counts of its randoms, pairs for 
 triplets for the bispectrum, up to the size of the survey: nearly all of them are at large separations, where
 the exact position of each particle hardly matters. With ``gattrs=GroupAttrs(fraction=0.2)``, the counts are those
 of groups of particles, in cells of side at most 0.2 times the lower edge of each separation bin. The smallest
-separations are still counted with the particles themselves.
+separations are still counted with the particles themselves, and the cells stop growing at the largest ones, for each catalog to have
+at least ``min_size`` groups, 10000 by default.
 
 A group has the total weight of its particles, at the position of one of them, drawn in proportion to its
 weight. The counts are therefore exact in expectation, whatever the bins, and differ from the exact ones by a noise

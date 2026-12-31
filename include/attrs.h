@@ -788,12 +788,13 @@ struct Particles_py {
         return positions.shape(0);
     }
 
-    Particles data() {
+    // The arrays are only read, so that those that cannot be written, such as the arrays of JAX, are accepted
+    Particles data() const {
         Particles particles{};  // no values: values stays null
         particles.index_value = index_value;
         particles.size = size();
-        particles.positions = positions.mutable_data();
-        if (values.data() != nullptr) particles.values = values.mutable_data();
+        particles.positions = const_cast<FLOAT*>(positions.data());
+        particles.values = const_cast<FLOAT*>(values.data());
         return particles;
     }
 };

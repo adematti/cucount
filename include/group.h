@@ -1,22 +1,13 @@
 #pragma once
 
 // The grouping of particles in cells, for the counts that take groups of
-// particles in place of the particles, on either backend.
+// particles in place of the particles, on CPU threads. That of the CUDA
+// backend, cuda/src/group.cu, returns the same groups.
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 
-#include "common.h"
-
-
-struct CellAttrs {
-    bool angular;          // cells on the sky, else cubic cells in space
-    FLOAT cellsize;        // side of the cells, in degrees on the sky
-    FLOAT boxsize[NDIM];   // size of the periodic box, 0 if not periodic
-    int spin;              // spin of the spin components of the particles
-    uint64_t seed;         // of the draw of one particle per group
-};
+#include "cells.h"
 
 
 // The groups: positions of shape (size, NDIM), and values laid out as those of the particles.

@@ -15,7 +15,9 @@
 #include "count3close.h"
 #include "count3.h"
 #include "cucount.h"
+#include "group_cuda.h"
 #include "bind.h"
+#include "bind_group.h"
 
 namespace py = pybind11;
 using namespace cucount::cuda;
@@ -172,6 +174,24 @@ struct CudaBackend {
 };
 
 
+// The groups of host particles, made on the current GPU: nthreads is ignored.
+Groups group_on_gpu(const Particles& particles, const CellAttrs& attrs, int nthreads) {
+    const CudaStream owner;
+    DeviceMemoryBuffer membuffer;
+    const Particles device_particles = copy_particles_to_device(particles, &membuffer);
+    const size_t position_nbytes = NDIM * sizeof(FLOAT), value_nbytes = particles.index_value.size * sizeof(FLOAT);
+    FLOAT* positions = static_cast<FLOAT *>(my_device_malloc(particles.size * position_nbytes, &membuffer));
+    FLOAT* values = static_cast<FLOAT *>(my_device_malloc(particles.size * value_nbytes, &membuffer));
+    Groups groups;
+    groups.size = group_particles(device_particles, attrs, positions, values, &membuffer, owner.stream);
+    groups.positions.reset(new FLOAT[groups.size * NDIM]);
+    groups.values.reset(new FLOAT[groups.size * particles.index_value.size]);
+    CUDA_CHECK(cudaMemcpy(groups.positions.get(), positions, groups.size * position_nbytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(groups.values.get(), values, groups.size * value_nbytes, cudaMemcpyDeviceToHost));
+    return groups;
+}
+
+
 // GPUs this process can use, honouring CUDA_VISIBLE_DEVICES. No device or no
 // usable driver is an answer, 0, not an error: this is how a frontend decides
 // whether to run on the GPU at all, including on nodes that have none.
@@ -204,6 +224,8 @@ PYBIND11_MODULE(cuda, m) {
         py::arg("spattrs") = SplitAttrs_py(),
         py::arg("nthreads") = 1,
         py::arg("return_timings") = false);
+
+    def_group(m, group_on_gpu, "This runs on one GPU: nthreads is ignored.");
 
     def_triplet_counts<CudaBackend>(m,
         "Take three particle catalogs, run factorized 3-point counts on the GPU and return numpy arrays; "

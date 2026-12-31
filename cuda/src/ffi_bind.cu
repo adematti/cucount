@@ -13,6 +13,7 @@
 #include "count3close.h"
 #include "count3.h"
 #include "cucount.h"
+#include "group_cuda.h"
 #include "ffi_handler.h"
 
 namespace py = pybind11;
@@ -137,6 +138,46 @@ ffi::Error count3_handler(
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<true>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<false>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
+
+// The request of the grouping of particles, the "request" attribute of its FFI call.
+py::array_t<uint8_t> group_request_py(const py::dict& index_value, FLOAT cellsize, bool angular, std::array<FLOAT, NDIM> boxsize, int spin, uint64_t seed)
+{
+    const GroupRequest request{{angular, cellsize, {boxsize[0], boxsize[1], boxsize[2]}, spin, seed}, index_value_from_dict(index_value)};
+    cucount::cells::validate_cells(request.attrs, request.index_value);
+    return bytes_array(encode_request(request));
+}
+
+// The scratch buffer (float64 values) the group handler takes for nparticles particles.
+size_t group_scratch_size_py(size_t nparticles)
+{
+    return (group_scratch_size(nparticles) + sizeof(double) - 1) / sizeof(double);
+}
+
+// The groups go to the first entries of group_positions and group_values, as long as the particles; the others are not set.
+ffi::Error group_handler(
+    cudaStream_t stream,
+    F64Buffer positions, F64Buffer values,
+    ffi::ResultBuffer<ffi::F64> group_positions,
+    ffi::ResultBuffer<ffi::F64> group_values,
+    ffi::ResultBuffer<ffi::S64> size,
+    ffi::ResultBuffer<ffi::F64> buffer,
+    ffi::Span<const uint8_t> request_bytes)
+{
+    return run_request<GroupRequest>(request_bytes, [&](const GroupRequest& request) {
+        DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK);
+        const int64_t ngroups = group_particles(ffi_particles(positions, values, request.index_value), request.attrs,
+                                                group_positions->typed_data(), group_values->typed_data(), &membuffer, stream);
+        CUDA_CHECK(cudaMemcpyAsync(size->typed_data(), &ngroups, sizeof(ngroups), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return cuda_status();
+    });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(groupffi, group_handler,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Arg<F64Buffer>().Arg<F64Buffer>()
+                                  .Ret<F64Buffer>().Ret<F64Buffer>().Ret<ffi::Buffer<ffi::S64>>().Ret<F64Buffer>()
+                                  .Attr<ffi::Span<const uint8_t>>("request"));
 }  // namespace
 
 
@@ -146,6 +187,13 @@ PYBIND11_MODULE(ffi_cuda, m) {
     m.def("count2", []() { return encapsulate(count2ffi); });
     m.def("count3close", []() { return encapsulate(count3closeffi); });
     m.def("count3", []() { return encapsulate(count3ffi); });
+    m.def("group", []() { return encapsulate(groupffi); });
+    m.def("group_request", &group_request_py,
+          "The request of a group call, for particles of layout index_value: the FFI call's 'request' attribute.",
+          py::arg("index_value"), py::arg("cellsize"), py::arg("angular") = false, py::arg("boxsize") = std::array<FLOAT, NDIM>{},
+          py::arg("spin") = 0, py::arg("seed") = 0);
+    m.def("group_scratch_size", &group_scratch_size_py, "The scratch buffer (float64 values) of a group call on nparticles particles.",
+          py::arg("nparticles"));
     m.def("count2_scratch_size", &count2_scratch_size_py,
           "The scratch buffer (float64 values) of a count2 call on catalogues of nparticles particles, with the settings of a request.",
           py::arg("request"), py::arg("nparticles"));
