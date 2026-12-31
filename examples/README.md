@@ -16,6 +16,7 @@ python examples/box_correlation.py --plot box_correlation.png
 | [angular_shear.py](angular_shear.py) | Angular clustering w(theta), galaxy-shear (spin 0 x 2) and shear-shear (spin 2 x 2) correlations, with the sign convention of the ellipticities, and an optional comparison with TreeCorr |
 | [pip_weights.py](pip_weights.py) | Bitwise (PIP) weights and angular upweights correcting a toy fibre assignment |
 | [three_point.py](three_point.py) | 3PCF multipoles of a periodic box with `count3`, Landy-Szalay with randoms, against the analytic value; `count3close` binning the third side |
+| [grouping.py](grouping.py) | Pair and triplet counts of the randoms of a survey with groups of particles (`GroupAttrs`): time and error against the exact counts |
 | [jax_counts.py](jax_counts.py) | The JAX API: jitted counts on one device, and sharded over several |
 
 All but `jax_counts.py` use [lsstypes](https://github.com/cosmodesi/lsstypes) to form the

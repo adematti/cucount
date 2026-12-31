@@ -15,12 +15,17 @@ set(CMAKE_CXX_STANDARD 17)  # Use C++17
 
 # Backend-neutral attrs extension: always built, no nvcc. This is what lets
 # cucount.numpy import on a CUDA-less build and serve backend='cpu'.
-pybind11_add_module(cucount_attrs src/attrs.cpp src/logger.cpp)
+pybind11_add_module(cucount_attrs src/attrs.cpp src/group.cpp src/logger.cpp)
 # Target names carry a cucount_ prefix (a bare `cuda` target invites
 # collisions); OUTPUT_NAME is the import name: cucountlib.attrs etc.
 set_target_properties(cucount_attrs PROPERTIES OUTPUT_NAME attrs)
 target_include_directories(cucount_attrs PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include)
 target_link_libraries(cucount_attrs PRIVATE pybind11::module)
+# The grouping of particles is threaded where OpenMP is available
+find_package(OpenMP COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(cucount_attrs PRIVATE OpenMP::OpenMP_CXX)
+endif()
 # Every extension lands in a build-tree cucountlib/, so PYTHONPATH=<build dir>
 # imports the same layout the installed package has.
 set_target_properties(cucount_attrs PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/cucountlib)

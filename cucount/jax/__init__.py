@@ -29,7 +29,7 @@ try:
 except ImportError:
     ffi_cpulib = None
 # _make_list_weights is not used here: jaxpower imports it from cucount.jax (particle2.convert_particles, particle3).
-from cucount.numpy import BinAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values, count2_analytic, setup_logging
+from cucount.numpy import BinAttrs, GroupAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values, count2_analytic, setup_logging
 from cucount import numpy
 
 
@@ -245,6 +245,8 @@ def _local_concatenate(arrays, axis=0, sharding_mesh: jax.sharding.Mesh=None):
 @tree_util.register_pytree_node_class
 class Particles(numpy.Particles):
 
+    _np = jnp
+
     @default_sharding_mesh
     def __init__(self, positions, weights=None, spin_values=None, splits=None, positions_type='pos', index_value=None, exchange=False, sharding_mesh=None):
         self.positions = _format_positions(positions, positions_type=positions_type, np=jnp)
@@ -277,12 +279,32 @@ class Particles(numpy.Particles):
         return new
 
 
+    @default_sharding_mesh
+    def group(self, *args, sharding_mesh=None, **kwargs):
+        """
+        Return the particles grouped in cells, as :meth:`cucount.numpy.Particles.group`.
+
+        In the context of a sharding mesh, the particles of all the devices are grouped together, and each device holds all the
+        groups, with particles of zero weight added for their number to be a multiple of that of the devices.
+        """
+        if not sharding_mesh.axis_names:
+            return super().group(*args, **kwargs)
+        replicated = jax.sharding.NamedSharding(sharding_mesh, spec=P(None))
+        # Each process groups its own copy of all the particles, with the same result
+        particles = jax.jit(lambda particles: particles, out_shardings=replicated)(self)
+        particles = numpy.Particles.group(particles, *args, **kwargs)
+        npad = -particles.size % sharding_mesh.size
+        particles.positions = jnp.pad(particles.positions, ((0, npad), (0, 0)), mode='edge')
+        particles.values = [jnp.pad(value, (0, npad)) for value in particles.values]
+        return jax.tree.map(lambda array: jax.make_array_from_process_local_data(replicated, np.asarray(array)), particles)
+
+
 symmetrize_poles = partial(numpy.symmetrize_poles, np=jnp)
 
 
 @default_sharding_mesh
 def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, sattrs: SelectionAttrs = None,
-           spattrs: SplitAttrs = None, mattrs: MeshAttrs = None, backend=None, tuning: dict = None, sharding_mesh=None):
+           spattrs: SplitAttrs = None, mattrs: MeshAttrs = None, backend=None, tuning: dict = None, gattrs: GroupAttrs = None, sharding_mesh=None):
     """
     Perform two-point pair counts with the CUDA or CPU FFI backend, following jax's platform.
 
@@ -309,6 +331,8 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
         Tuning options for the selected backend, as for :func:`cucount.numpy.count2`, except that an FFI call runs on
         one GPU: the CUDA backend takes ``nthreads`` 1 only, and several GPUs are reached by sharding.
         The CPU threads default to :func:`get_cpu_nthreads`.
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles rather than the particles, as in :func:`cucount.numpy.count2`. Not in a jitted function.
 
     Returns
     -------
@@ -335,10 +359,13 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs = None, 
         sattrs = SelectionAttrs()
     if spattrs is None:
         spattrs = SplitAttrs()
-    if mattrs is None:
-        mattrs = MeshAttrs(*particles, sattrs=sattrs, battrs=battrs, backend=backend)
     wattrs.check(*particles)
     spattrs.check(*particles)
+    if gattrs is not None:
+        return numpy._count_grouped(count2, *particles, gattrs=gattrs, battrs=battrs, wattrs=wattrs, sattrs=sattrs, spattrs=spattrs, mattrs=mattrs,
+                                    backend=backend, tuning=tuning, sharding_mesh=sharding_mesh)
+    if mattrs is None:
+        mattrs = MeshAttrs(*particles, sattrs=sattrs, battrs=battrs, backend=backend)
     count = partial(_dispatch, backend, 'count2', (mattrs._to_c(), battrs),
                     dict(wattrs=wattrs._to_c(), sattrs=sattrs, spattrs=spattrs, symmetric=particles[0] is particles[1]), tuning)
     if not sharding_mesh.axis_names:
@@ -368,6 +395,7 @@ def count3close(
     mattrs3: MeshAttrs = None,
     backend=None,
     tuning: dict = None,
+    gattrs: GroupAttrs = None,
     sharding_mesh=None,
     shard_particle: int = 1,
 ):
@@ -375,7 +403,7 @@ def count3close(
     Perform close-triplet counts with the CUDA or CPU FFI backend, following jax's platform.
 
     The arguments are those of :func:`cucount.numpy.count3close`, without ``nthreads``; ``tuning`` is as for
-    :func:`count2`.
+    :func:`count2`. No ``gattrs`` in a jitted function.
 
     Parameters
     ----------
@@ -397,6 +425,11 @@ def count3close(
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
+    if gattrs is not None:
+        return numpy._count_grouped(count3close, *particles, gattrs=gattrs, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23, wattrs=wattrs,
+                                    sattrs12=sattrs12, sattrs13=sattrs13, sattrs23=sattrs23, veto12=veto12, veto13=veto13, veto23=veto23,
+                                    close_pair=close_pair, nearer=nearer, ells=ells, mattrs1=mattrs1, mattrs2=mattrs2, mattrs3=mattrs3,
+                                    backend=backend, tuning=tuning, sharding_mesh=sharding_mesh, shard_particle=shard_particle)
     # An unset selection keeps every pair, an unset veto drops none
     sattrs12, sattrs13, sattrs23, veto12, veto13, veto23 = [SelectionAttrs() if attrs is None else attrs
                                                            for attrs in (sattrs12, sattrs13, sattrs23, veto12, veto13, veto23)]
@@ -431,6 +464,7 @@ def count3(
     ells: list = None,
     backend=None,
     tuning: dict = None,
+    gattrs: GroupAttrs = None,
     sharding_mesh=None,
     shard_particle: int = 1,
 ):
@@ -495,6 +529,8 @@ def count3(
         'cuda' or 'cpu' (default: the CUCOUNT_BACKEND variable, else the backend of jax's platform).
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2`.
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles rather than the particles, as in :func:`cucount.numpy.count3`. Not in a jitted function.
     sharding_mesh : optional
         JAX sharding mesh used for distributed execution.
     shard_particle : int, default=1
@@ -512,6 +548,10 @@ def count3(
 
     if wattrs is None: wattrs = WeightAttrs()
     wattrs.check(*particles)
+    if gattrs is not None:
+        return numpy._count_grouped(count3, *particles, gattrs=gattrs, battrs12=battrs12, battrs13=battrs13, wattrs=wattrs, sattrs12=sattrs12, sattrs13=sattrs13,
+                                    veto12=veto12, veto13=veto13, mattrs1=mattrs1, mattrs2=mattrs2, mattrs3=mattrs3, ells=ells,
+                                    backend=backend, tuning=tuning, sharding_mesh=sharding_mesh, shard_particle=shard_particle)
     # An unset selection keeps every pair, an unset veto drops none
     sattrs12, sattrs13, veto12, veto13 = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs12, sattrs13, veto12, veto13)]
     if mattrs1 is None: mattrs1 = MeshAttrs(particles[0], sattrs=sattrs12, battrs=battrs12, backend=backend)

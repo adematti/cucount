@@ -2,6 +2,7 @@ import sys
 import time
 import logging
 import functools
+import itertools
 import math
 import operator
 import os
@@ -660,6 +661,34 @@ class BinAttrs(cucount_attrs.BinAttrs):
         return tuple(super().shape)
 
 
+@dataclass(frozen=True)
+class GroupAttrs(object):
+    """
+    Provide group attributes, to count groups of particles (:meth:`Particles.group`) rather than the particles, in a fraction of the time.
+
+    Each separation bin (theta, s or rp) is counted with the largest cells that ``fraction`` allows, or with the particles themselves in the first
+    bins and wherever the cells do not hold enough of them. The counts are those of the particles in expectation, whatever the bins,
+    selections, weights and split labels, which the particles of a group share: the error is a noise, that decreases with ``fraction``, and is
+    larger in bins narrower than the cells. For spin values, the signal is also averaged over the cells.
+    This suits window functions, the pairs of randoms or angular upweights at large separations, and shear, whose noise is larger. It does not suit
+    the clustering of data: a correlation function is a small difference of counts, and the noise can exceed its jackknife errors, and inflate them.
+    Not for negative weights after bitwise weights, nor for bins in k.
+
+    - fraction = largest side of the cells relative to the separation, i.e. to the lower edge of each separation bin and to the upper limits
+      of the selections, in (0, 0.5]. For example, 0.2 for randoms in linear bins, 0.05 for shear in 20 logarithmic bins from 0.5 to 80 arcmin
+    - seed = seed of the draws of the positions of the groups; the scatter of the counts between seeds is the noise of the grouping
+    - nthreads = number of CPU threads, which do the grouping whatever the backend of the counts; default: :func:`cpu_nthreads`
+    """
+    fraction: float
+    seed: int = 0
+    nthreads: int = None
+
+    def __post_init__(self):
+        # Beyond 1 / sqrt(3), the two particles of a pair could be in the same cell
+        if not 0. < self.fraction <= 0.5:
+            raise ValueError(f'fraction must be in (0, 0.5], got {self.fraction}')
+
+
 def _mesh_reach(sattrs=None, battrs=None):
     """Return the (mesh type, smax) a leg bounded by these attrs needs.
 
@@ -1114,6 +1143,7 @@ class Particles(object):
     positions: np.ndarray
     values: np.ndarray
     index_value: IndexValue
+    _np = np
 
     def __init__(self, positions, weights=None, spin_values=None, splits=None, positions_type='pos', index_value=None):
         # To check/modify when adding new weighting scheme
@@ -1162,6 +1192,54 @@ class Particles(object):
             return weights
         return self.values[self.index_value(name, return_type=slice)]
 
+    def group(self, s=None, theta=None, boxsize=None, spin=2, seed=0, nthreads=None):
+        """
+        Return the particles grouped in cells, with one particle per cell, of the total weight.
+
+        A group is at the position of one of its particles, drawn in proportion to its weight. The counts of groups are then those of
+        the particles in expectation, in any bin and with any selection and pair weight, as long as the two particles of a pair are never in
+        the same cell, i.e. for separations beyond sqrt(3) times the side of the cells.
+        Particles of different split labels, or of positive and negative weights, are kept in different groups; those of zero weight are
+        dropped. The spin values of a group are the weighted mean of those of its particles, carried along great circles to its position.
+        The other values (bitwise weights) are those of the drawn particle.
+
+        The number of groups depends on the positions: this cannot be called in a jitted function.
+
+        Parameters
+        ----------
+        s : float, optional
+            Side of cubic cells, in the unit of the positions. Provide either ``s`` or ``theta``.
+        theta : float, optional
+            Largest side of cells on the sky, in degrees, reduced to 90 degrees divided by a power of 2.
+        boxsize : float, array, optional
+            Size of the periodic box, for ``s``: the side of the cells is reduced to the size of the box divided by a power of 2, along each axis.
+        spin : int, default=2
+            Spin of the spin values, if any.
+        seed : int, default=0
+            Seed of the draws.
+        nthreads : int, optional
+            Number of CPU threads, which do the grouping whatever the backend of the counts; default: :func:`cpu_nthreads`.
+
+        Returns
+        -------
+        particles : Particles
+        """
+        if (s is None) == (theta is None):
+            raise ValueError('provide either s or theta')
+        if self.get('negative_weight'):
+            raise ValueError('particles with negative weights (after bitwise weights) cannot be grouped')
+        particles = self if self.get('individual_weight') else self.clone(weights=[self._np.ones(self.size)] + self.get('weights'))
+        positions, values = cucount_attrs.group(cucount_attrs.Particles(np.asarray(particles.positions), values=_stack_values([np.asarray(value) for value in particles.values], np=np),
+                                                                        **particles.index_value._to_c()),
+                                                cellsize=s if theta is None else theta, angular=theta is not None,
+                                                boxsize=np.broadcast_to(0. if boxsize is None else np.asarray(boxsize), 3), spin=spin, seed=seed,
+                                                nthreads=nthreads or cpu_nthreads())
+        new = particles.copy()
+        new.positions = self._np.asarray(positions)
+        # The labels and bitwise weights are integers, stored bit for bit
+        new.values = [self._np.asarray(column.copy().view(value.dtype)) for column, value in zip(values.T, particles.values)]
+        return new
+
     def __getitem__(self, name):
         if isinstance(name, str):
             return self.get(name)
@@ -1190,9 +1268,124 @@ def _to_c_particles(particle):
     return cucount_attrs.Particles(particle.positions, values=_stack_values(particle.values, np=np), **particle.index_value._to_c())
 
 
+def _count_grouped(count, *particles, gattrs, **kwargs):
+    """
+    Return the counts of ``count``, one of the counts of :mod:`cucount.numpy` or :mod:`cucount.jax`, with the particles grouped in cells.
+
+    The separation bins are counted by ranges, each with the largest cells they allow, of sides that differ by powers of 2, or with
+    the particles themselves where the cells do not hold enough of them.
+    """
+    close_pair = kwargs.get('close_pair', None)
+    # For each leg whose separation bins set the size of the cells, the particles to group
+    if len(particles) == 2: legs = {'': (0, 1)}
+    elif close_pair is None: legs = {'12': (0, 1), '13': (0, 2)}
+    else:
+        # The particle outside of the close pair, by the bins of its first leg
+        ithird, = {0, 1, 2} - {iparticle - 1 for iparticle in close_pair}
+        legs = {'13' if ithird == 2 else '12': (ithird,)}
+
+    names, separations = {}, {}
+    for leg in legs:
+        edges = kwargs[f'battrs{leg}'].edges()
+        names[leg] = name = next((name for name in ['theta', 's', 'rp'] if name in edges), None)
+        if name is None or 'k' in edges:
+            raise ValueError(f'the particles can only be grouped for counts in bins of theta, s or rp, without k, got {list(edges)}')
+        # The smallest separations of each bin, and the largest that the selections of the particles to group leave
+        separations[leg] = {name: edges[name][:, 0]}
+        for other_leg in ['', '12', '13', '23']:
+            sattrs = kwargs.get(f'sattrs{other_leg}', None)
+            if sattrs is None or (close_pair is None and other_leg != leg) or other_leg == ''.join(map(str, close_pair or ())): continue
+            for name, limit in zip(sattrs.varnames, sattrs.max):
+                if name in ['theta', 's', 'rp', 'pi'] and limit < (180. if name == 'theta' else np.inf):
+                    separations[leg][name] = np.minimum(separations[leg].get(name, np.inf), limit)
+
+    # Cells on the sky if only angles are at play, else in space, where the angles are distances at the closest particle
+    group_name = 'theta' if all(set(separation) == {'theta'} for separation in separations.values()) else 's'
+    if group_name == 's' and any('theta' in separation for separation in separations.values()):
+        distance = min(float(particle._np.min(particle._np.sum(particle.positions**2, axis=-1))) for particle in particles)**0.5
+        for separation in separations.values():
+            if 'theta' in separation: separation['theta'] = 2. * np.sin(np.radians(separation['theta']) / 2.) * distance
+    cellsizes = {leg: gattrs.fraction * functools.reduce(np.minimum, separation.values()) for leg, separation in separations.items()}
+
+    # Sides that differ by powers of 2, so that the groups of a side are made of whole groups of the smaller ones
+    mattrs = [kwargs[name] for name in ['mattrs', 'mattrs1', 'mattrs2', 'mattrs3'] if kwargs.get(name, None) is not None]
+    boxsize = next((np.asarray(mesh.boxsize) for mesh in mattrs if mesh.periodic), None)
+    if group_name == 'theta': largest = 90.
+    elif boxsize is not None: largest = boxsize.max()
+    else:
+        # The largest cells are those of the first bin within a factor 2 of the last one, rather than of the last one only
+        largest = np.concatenate(list(cellsizes.values()))
+        largest = largest[largest >= largest.max() / 2.].min()
+    for leg, cellsize in cellsizes.items():
+        mask = cellsize > 0.
+        cellsize[mask] = largest / 2.**np.maximum(np.ceil(np.log2(largest / cellsize[mask])), 0.)
+
+    # For each catalog and side, the groups and their side, if they halve the number of particles, else those of the smaller side
+    groups, cache = {}, {}
+    for iparticle in sorted(set(sum(legs.values(), start=()))):
+        spins = getattr(kwargs['wattrs'], 'spin', None)
+        # The third particle has its own draws, for those of two particles in the same cell to be independent
+        kw_group = dict(boxsize=boxsize if group_name == 's' else None, spin=0 if spins is None else spins[iparticle],
+                        seed=2 * gattrs.seed + int(iparticle == 2), nthreads=gattrs.nthreads)
+        key = (id(particles[iparticle]), kw_group['spin'], kw_group['seed'])
+        # Catalogs that are the same object remain so, for the counts to know that they are
+        if key not in cache:
+            current = (0., particles[iparticle])
+            cache[key] = {0.: current}
+            for cellsize in np.unique(np.concatenate(list(cellsizes.values()))):
+                if cellsize == 0.: continue
+                grouped = current[1].group(**{group_name: float(cellsize)}, **kw_group)
+                if 2 * grouped.size <= current[1].size: current = (cellsize, grouped)
+                cache[key][float(cellsize)] = current
+        groups[iparticle] = cache[key]
+
+    # For each leg, the ranges of bins (start, stop, cell size) with the same groups
+    ranges = {}
+    for leg, iparticles in legs.items():
+        ranges[leg] = []
+        for _, ibins in itertools.groupby(range(len(cellsizes[leg])), key=lambda ibin: [groups[iparticle][cellsizes[leg][ibin]][0] for iparticle in iparticles]):
+            ibins = list(ibins)
+            ranges[leg].append((ibins[0], ibins[-1] + 1, cellsizes[leg][ibins].min()))
+
+    def count_ranges(chosen):
+        """Return the counts for the ranges of bins ``chosen``, a dictionary, of the first legs, and for all the bins of the others."""
+        leg = next((leg for leg in legs if leg not in chosen), None)
+        if leg is not None:
+            counts = [count_ranges({**chosen, leg: bins}) for bins in ranges[leg]]
+            if len(counts) == 1: return counts[0]
+            if len(particles) == 2:
+                axis = list(kwargs['battrs'].varnames).index(names[leg]) - len(kwargs['battrs'].varnames)
+            else:
+                # The split labels of the 3 particles, if any, then the separation bins of the legs
+                axis = 3 * bool(getattr(kwargs.get('spattrs', None), 'nsplits', 0)) + ['12', '13'].index(leg)
+            return {name: particles[0]._np.concatenate([count[name] for count in counts], axis=axis) for name in counts[0]}
+
+        count_kwargs, count_particles, sides = dict(kwargs), list(particles), [0.] * len(particles)
+        for leg, (start, stop, cellsize) in chosen.items():
+            battrs = {}
+            for name, array, los in zip(*[getattr(kwargs[f'battrs{leg}'], attr) for attr in ['varnames', 'array', 'losnames']]):
+                if name == names[leg]: array = array[start:stop + 1]
+                battrs[name] = (array, los) if los else array
+            count_kwargs[f'battrs{leg}'] = BinAttrs(**battrs)
+        for iparticle in groups:
+            sides[iparticle], count_particles[iparticle] = groups[iparticle][min(chosen[leg][2] for leg in legs if iparticle in legs[leg])]
+        # The meshes given keep their box, with cells for these particles and bins
+        for name, leg, iparticles in [('mattrs', '', (0, 1)), ('mattrs1', '12', (0,)), ('mattrs2', '12', (1,)), ('mattrs3', '13', (2,))]:
+            mesh = kwargs.get(name, None)
+            if mesh is None or not set(iparticles) & set(groups): continue
+            count_kwargs[name] = type(mesh)(*[count_particles[iparticle] for iparticle in iparticles], battrs=count_kwargs[f'battrs{leg}'], sattrs=kwargs[f'sattrs{leg}'],
+                                            backend=kwargs['backend'], boxsize=mesh.boxsize, boxcenter=mesh.boxcenter, periodic=mesh.periodic)
+        bins = [(leg, *kwargs[f'battrs{leg}'].edges(names[leg])[[start, stop - 1], [0, 1]]) for leg, (start, stop, _) in chosen.items()]
+        logger.info('Grouping: ' + ', '.join(f'{names[leg]}{leg} in [{low:.4g}, {high:.4g})' for leg, low, high in bins) + ': '
+                    + ', '.join(f'{particle.size} ' + (f'groups in cells of {side:.3g}' if side else 'particles') for side, particle in zip(sides, count_particles)))
+        return count(*count_particles, **count_kwargs)
+
+    return count_ranges({})
+
+
 def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sattrs: SelectionAttrs=None,
            spattrs: SplitAttrs=None, mattrs: MeshAttrs=None, nthreads: int=1, backend: str=None,
-           tuning: dict=None):
+           tuning: dict=None, gattrs: GroupAttrs=None):
     """
     Perform two-point pair counts with the CUDA or CPU backend.
 
@@ -1239,6 +1432,9 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
         angular weights, a selection and multipoles all give a pair its own
         weight, which one number per (bin, lane) cannot hold, so those go to
         'scalar' regardless of what is asked for.
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles rather than the particles, in a fraction of the time and with some noise.
+        By default, no grouping: the counts are exact.
 
     Returns
     -------
@@ -1254,6 +1450,9 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
     spattrs.check(*particles)
 
     _check_count2(particles, battrs, wattrs, spattrs)
+    if gattrs is not None:
+        return _count_grouped(count2, *particles, gattrs=gattrs, battrs=battrs, wattrs=wattrs, sattrs=sattrs, spattrs=spattrs, mattrs=mattrs,
+                              nthreads=nthreads, backend=backend, tuning=tuning)
 
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads)
@@ -1361,7 +1560,8 @@ def count3close(*particles: Particles,
                 ells: list = None,
                 nthreads: int = 1,
                 backend: str = None,
-                tuning: dict = None):
+                tuning: dict = None,
+                gattrs: GroupAttrs = None):
     """
     Perform close-triplet counts with the CUDA or CPU backend.
 
@@ -1431,6 +1631,10 @@ def count3close(*particles: Particles,
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2` but
         without ``scatter`` and ``float32``.
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles, as in :func:`count2`: for the particle outside of ``close_pair`` only, in cells
+        set by the bins of its first leg, (1, 3) or (1, 2), and by the upper limits of the selections of its two legs.
+        By default, no grouping: the counts are exact.
 
     Returns
     -------
@@ -1443,6 +1647,11 @@ def count3close(*particles: Particles,
     _check_count3(particles, battrs12, battrs13, battrs23, wattrs, close=True)
     assert len(particles) == 3
     assert close_pair in [(1, 2), (1, 3), (2, 3)]
+    if gattrs is not None:
+        return _count_grouped(count3close, *particles, gattrs=gattrs, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23,
+                              wattrs=WeightAttrs() if wattrs is None else wattrs, sattrs12=sattrs12, sattrs13=sattrs13, sattrs23=sattrs23,
+                              veto12=veto12, veto13=veto13, veto23=veto23, mattrs1=mattrs1, mattrs2=mattrs2, mattrs3=mattrs3,
+                              close_pair=close_pair, nearer=nearer, ells=ells, nthreads=nthreads, backend=backend, tuning=tuning)
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
 
@@ -1477,7 +1686,8 @@ def count3(*particles: Particles,
            spattrs: SplitAttrs = None,
            nthreads: int = 1,
            backend: str = None,
-           tuning: dict = None):
+           tuning: dict = None,
+           gattrs: GroupAttrs = None):
     """
     Perform factorized triplet counts with the CUDA or CPU backend.
 
@@ -1531,6 +1741,10 @@ def count3(*particles: Particles,
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2` but
         without ``scatter`` and ``float32``.
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles, as in :func:`count2`: particles 2 and 3 in cells set by the bins of
+        their legs, and particle 1 in the smallest of the two.
+        By default, no grouping: the counts are exact.
 
     Returns
     -------
@@ -1540,6 +1754,10 @@ def count3(*particles: Particles,
     if spattrs is None: spattrs = SplitAttrs()
     _check_count3(particles, battrs12, battrs13, None, wattrs, close=False, spattrs=spattrs)
     assert len(particles) == 3
+    if gattrs is not None:
+        return _count_grouped(count3, *particles, gattrs=gattrs, battrs12=battrs12, battrs13=battrs13, wattrs=WeightAttrs() if wattrs is None else wattrs,
+                              sattrs12=sattrs12, sattrs13=sattrs13, veto12=veto12, veto13=veto13, mattrs1=mattrs1, mattrs2=mattrs2, mattrs3=mattrs3,
+                              ells=ells, spattrs=spattrs, nthreads=nthreads, backend=backend, tuning=tuning)
     mode = _resolve_backend(backend)
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, nthreads=nthreads, count2=False)
 

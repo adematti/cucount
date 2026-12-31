@@ -81,6 +81,8 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
         Split attributes (for jackknife). If None, defaults to SplitAttrs().
     mattrs : MeshAttrs, optional
         Mesh attributes (periodic, cellsize). If None, defaults to MeshAttrs().
+    gattrs : GroupAttrs, optional
+        Group attributes, to count groups of particles. By default, no grouping: the counts are exact.
     **kwargs : int, optional
         Optional arguments for count2.
 
