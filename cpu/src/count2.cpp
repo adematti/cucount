@@ -213,7 +213,7 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
     const LOS_TYPE los = (LOS == LOS_NONE) ? args.config.los : LOS;
     const bool axis_los = (los == LOS_X) || (los == LOS_Y) || (los == LOS_Z);
     const bool swap_flips_mu = axis_los || (los == LOS_MIDPOINT);
-    // The spins are projected in the frame of the first particle of the pair.
+    // With spin, the pairs are visited in both orders.
     bool symmetric = Buffered && swap_flips_mu && Weighting != PairWeighting::Spin && args.symmetric;
     const size_t nsplits = Buffered ? args.nsplits : 0;
     const size_t nhistograms = nsplits ? (args.split_matrix ? nsplits : 3) * nsplits : 1;
@@ -384,10 +384,6 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 sy1 = hn::Set(d, mesh1.sy[i]);
                                 sz1 = hn::Set(d, mesh1.sz[i]);
                             }
-
-                            [[maybe_unused]] SpinFrame<Float> spin_frame;
-                            if constexpr (Weighting == PairWeighting::Spin)
-                                spin_frame.set(mesh1.sx[i], mesh1.sy[i], mesh1.sz[i]);
 
                             // The pairs of particle i with the vector of particles
                             // from j: the full vectors of the run, then the partial
@@ -614,7 +610,7 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                     };
                                     if constexpr (Weighting == PairWeighting::Spin) {
                                         HWY_ALIGN Float channels[MAX_NWEIGHT * HWY_MAX_LANES_D(decltype(d))];
-                                        const size_t nchannels = SetSpinWeights<Partial>(d, pair_weight, spin_frame, mesh1, i, args.spin_order1, mesh2, j, args.spin_order2, nactive, channels);
+                                        const size_t nchannels = SetSpinWeights<Partial>(d, pair_weight, mesh1, i, args.spin_order1, mesh2, j, args.spin_order2, nactive, channels);
                                         for (size_t ichannel = 0; ichannel < nchannels; ++ichannel) {
                                             // The bins of a channel follow those of all the histograms of the previous one.
                                             const auto index = ibin + hn::Set(di, static_cast<Index>(ichannel * nhistograms * nbins_geom));
@@ -871,8 +867,6 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
     const V weight1 = hn::Set(d, particles1.weight.empty() ? 1. : particles1.weight[i1]);
     const V negative1 = hn::Set(d, plan.with_negative ? particles1.negative_weight[i1] : 0.);
     const V split1 = hn::Set(d, plan.with_splits ? particles1.split[i1] : 0.);
-    SpinFrame<double> spin_frame;
-    if (plan.with_spin) spin_frame.set(sposition1[0], sposition1[1], sposition1[2]);
     const V nsplits = hn::Set(d, static_cast<double>(plan.attrs->spattrs.nsplits));
     const V nbins = hn::Set(d, static_cast<double>(layout.nbins));
     const V nbins_per_flat = hn::Set(d, static_cast<double>(std::max(layout.nells, size_t(1)) * std::max(layout.nk, size_t(1))));
@@ -1000,7 +994,7 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
             if (plan.with_bitwise) pair_weight = pair_weight * BitwiseFactor<true>(d, plan.bitwise, particles1, i1, particles2, j, nactive);
             if (plan.with_angular) pair_weight = pair_weight * AngularFactor(d, plan.angular, hn::Min(costheta, hn::Set(d, 1.)), binned);
             if (plan.with_negative) pair_weight = pair_weight - negative1 * hn::LoadN(d, &particles2.negative_weight[j], nactive);
-            const size_t nchannels = SetSpinWeights<true>(d, pair_weight, spin_frame, particles1, i1, static_cast<int>(wattrs.spin[0]),
+            const size_t nchannels = SetSpinWeights<true>(d, pair_weight, particles1, i1, static_cast<int>(wattrs.spin[0]),
                                                           particles2, j, static_cast<int>(wattrs.spin[1]), nactive, channels);
             if (layout.nells) SetLegendre(d, legendre, ellmin, ellmax, layout.ells_even ? 2 : 1, mu, mu2);
 

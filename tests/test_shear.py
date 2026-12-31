@@ -113,69 +113,46 @@ def test(backend='numpy', write=False):
     assert np.allclose(counts, counts_ref)
 
 
-def test_treecorr():
+@pytest.mark.parametrize('dec', [(0., 10.), (55., 65.), (-85., -75.)])
+def test_treecorr(dec):
+    """The pair counts, galaxy-shear and shear-shear sums are those of TreeCorr's brute-force counts, far from the equator too."""
     from cucount.numpy import BinAttrs, WeightAttrs, Particles, count2
     treecorr = pytest.importorskip('treecorr')
 
-    def get_cartesian(ra, dec):
-        """Convert RA/Dec to unit sphere Cartesian coordinates"""
-        conv = np.pi / 180.
-        theta, phi = dec * conv, ra * conv
-        x = np.cos(theta) * np.cos(phi)
-        y = np.cos(theta) * np.sin(phi)
-        z = np.sin(theta)
-        return np.column_stack([x, y, z])
+    edges = np.geomspace(0.1, 5., 11)
+    catalogs = generate_catalogs(size=1000, limits=((0., 10. / np.cos(np.radians(np.mean(dec)))), dec))
+    # Not the same ellipticities in both
+    catalogs[1][2:4] = generate_ellipticities(1000, seed=43)
+    particles = [Particles([ra, dec], weights, positions_type='rd') for ra, dec, _, _, weights in catalogs]
+    # The two ellipticity components are of the opposite sign convention to TreeCorr's
+    particles_with_spin = [particle.clone(spin_values=-np.column_stack(catalog[2:4])) for particle, catalog in zip(particles, catalogs)]
+    treecorr_catalogs = [treecorr.Catalog(ra=ra, dec=dec, w=weights, g1=e1, g2=e2, ra_units='deg', dec_units='deg') for ra, dec, e1, e2, weights in catalogs]
+    # brute: bin_slop = 0 alone still approximates the angles of the pairs, to angle_slop
+    config = dict(min_sep=edges[0], max_sep=edges[-1], nbins=edges.size - 1, sep_units='deg', metric='Arc', brute=True)
 
-    def create_cucount_particles(catalog, with_ellipticities=True):
-        ra, dec, e1, e2, weights = catalog
-        # The spin projection takes the positions on the unit sphere and the two ellipticity components,
-        # of the opposite sign convention to treecorr's
-        spin_values = - np.column_stack([e1, e2]) if with_ellipticities else None
-        return Particles(get_cartesian(ra, dec), weights=weights, spin_values=spin_values)
+    def check(counts, reference, weight):
+        assert np.any(reference)
+        # TreeCorr stores the weights and the shears in single precision
+        assert np.all(np.abs(counts - reference) < 1e-8 * weight)
 
-    def create_treecorr_catalog(catalog):
-        ra, dec, e1, e2, weights = catalog
-        return treecorr.Catalog(ra=ra, dec=dec, w=weights, g1=e1, g2=e2, ra_units='deg', dec_units='deg')
-
-    edges = np.logspace(-3., -1., 30)
     battrs = BinAttrs(theta=edges)
-    catalogs = generate_catalogs()
+    nn = treecorr.NNCorrelation(**config)
+    nn.process(*treecorr_catalogs)
+    check(count2(*particles, battrs=battrs)['weight'], nn.weight, nn.weight)
 
-    # Convert theta edges to arcmin for TreeCorr
-    min_sep = edges[0] * 60.0
-    max_sep = edges[-1] * 60.0
-    nbins = len(edges) - 1
+    ng = treecorr.NGCorrelation(**config)
+    ng.process(*treecorr_catalogs)
+    counts = count2(particles[0], particles_with_spin[1], battrs=battrs, wattrs=WeightAttrs(spin=(0, 2)))
+    check(counts['weight_plus'], ng.xi * ng.weight, ng.weight)
+    check(counts['weight_cross'], ng.xi_im * ng.weight, ng.weight)
 
-    # gg
-    wattrs = WeightAttrs(spin=(0, 0))
-    particles = [create_cucount_particles(catalog, with_ellipticities=False) for catalog in catalogs]
-    counts = count2(*particles, battrs=battrs, wattrs=wattrs)
-
-    tc = treecorr.NNCorrelation(min_sep=min_sep, max_sep=max_sep, nbins=nbins,
-                                sep_units='arcmin', bin_type='Log', bin_slop=0., metric='Euclidean')
-    tc.process(*[create_treecorr_catalog(catalog) for catalog in catalogs])
-    assert np.allclose(counts['weight'], tc.weight)
-
-    # gs
-    wattrs = WeightAttrs(spin=(0, 2))
-    particles = [create_cucount_particles(catalog) for catalog in catalogs]
-    counts = count2(*particles, battrs=battrs, wattrs=wattrs)
-
-    tc = treecorr.NGCorrelation(min_sep=min_sep, max_sep=max_sep, nbins=nbins,
-                                sep_units='arcmin', bin_type='Log', bin_slop=0., metric='Euclidean')
-    tc.process(*[create_treecorr_catalog(catalog) for catalog in catalogs])
-    counts['plus'], counts['cross']
-    # tc.xi, tc.xi_im
-
-    # ss
-    wattrs = WeightAttrs(spin=(2, 2))
-    particles = [create_cucount_particles(catalog, with_ellipticities=True) for catalog in catalogs]
-    counts = count2(*particles, battrs=battrs, wattrs=wattrs)
-    tc = treecorr.GGCorrelation(min_sep=min_sep, max_sep=max_sep, nbins=nbins,
-                                sep_units='arcmin', bin_type='Log', bin_slop=0., metric='Euclidean')
-    tc.process(*[create_treecorr_catalog(catalog) for catalog in catalogs])
-    xi_tt = 0.5 * (tc.xip + tc.xim)  # "++" = ⟨γ_t γ_t'⟩
-    xi_xx = 0.5 * (tc.xip - tc.xim)  # "xx" = ⟨γ_x γ_x'⟩
+    gg = treecorr.GGCorrelation(**config)
+    gg.process(*treecorr_catalogs)
+    counts = count2(*particles_with_spin, battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)))
+    check(counts['weight_plus_plus'], (gg.xip + gg.xim) / 2. * gg.weight, gg.weight)
+    # cross of particle 1 times plus of particle 2
+    check(counts['weight_plus_cross'], (gg.xip_im + gg.xim_im) / 2. * gg.weight, gg.weight)
+    check(counts['weight_cross_cross'], (gg.xip - gg.xim) / 2. * gg.weight, gg.weight)
 
 
 if __name__ == '__main__':

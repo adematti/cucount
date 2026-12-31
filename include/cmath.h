@@ -139,67 +139,51 @@ CUCOUNT_HOST_DEVICE inline Float get_bessel(int ell, Float x) {
 }
 
 
-// Project spin-`spin` components s = (s1, s2) onto the (+, x) frame the pair
-// defines: east/north at unit vector r1 (basis fixed by the z pole), rotated by
-// `spin` times the position angle of r2 seen from r1. Both backends call this
-// with (r1, r2) in the same order for either particle's components. A particle
-// has no position angle seen from itself: it takes 0.
-//
-// A particle exactly at a pole has no defined east: the projection then
-// returns non-finite values rather than guessing.
+// The cosine and sine of `spin` times the position angle, from north through
+// east, of the direction diff (tangent to the sphere, to first order) at the
+// unit vector position. In terms of the east and north components of diff, each
+// times the norm of (x, y), which cancels out: no square root for an even spin.
+// A direction without position angle (two particles at the same position, or
+// antipodal) takes 0. A particle exactly at a pole has no defined east: the
+// result is then not finite, rather than a guess.
 template <typename Float>
-CUCOUNT_HOST_DEVICE inline void compute_spin_projection_cartesian(
-    const Float *r1,
-    const Float *r2,
-    const Float *s,
-    int spin,
-    Float *splus_out,
-    Float *scross_out)
-{
-    if (spin != 0) {
-        const Float zhat[3] = {0.0, 0.0, 1.0};
-
-        Float east[3] = {
-            zhat[1] * r1[2] - zhat[2] * r1[1],
-            zhat[2] * r1[0] - zhat[0] * r1[2],
-            zhat[0] * r1[1] - zhat[1] * r1[0]
-        };
-
-        Float east_norm = Float(1) / sqrt(east[0] * east[0] + east[1] * east[1] + east[2] * east[2]);
-        east[0] *= east_norm;
-        east[1] *= east_norm;
-        east[2] *= east_norm;
-
-        Float north[3] = {
-            r1[1] * east[2] - r1[2] * east[1],
-            r1[2] * east[0] - r1[0] * east[2],
-            r1[0] * east[1] - r1[1] * east[0]
-        };
-
-        Float dot12 = r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2];
-
-        // The direction of r2 in the tangent plane at r1, and its east and north components.
-        Float tangent[3] = {
-            r2[0] - dot12 * r1[0],
-            r2[1] - dot12 * r1[1],
-            r2[2] - dot12 * r1[2]
-        };
-
-        Float tangent_east = tangent[0] * east[0] + tangent[1] * east[1] + tangent[2] * east[2];
-        Float tangent_north = tangent[0] * north[0] + tangent[1] * north[1] + tangent[2] * north[2];
-        const bool coincident = (r1[0] == r2[0]) && (r1[1] == r2[1]) && (r1[2] == r2[2]);
-        Float phi = coincident ? Float(0) : atan2(tangent_east, tangent_north);
-
-        Float sphi = sin(spin * phi);
-        Float cphi = cos(spin * phi);
-
-        *splus_out  = -(s[0] * cphi + s[1] * sphi);
-        *scross_out =  (s[0] * sphi - s[1] * cphi);
+CUCOUNT_HOST_DEVICE inline void get_spin_rotation(const Float *position, const Float *diff, int spin, Float *cos_out, Float *sin_out) {
+    *cos_out = Float(1);
+    *sin_out = Float(0);
+    if (spin == 0) return;
+    const Float x = position[0], y = position[1], z = position[2];
+    const Float rho2 = x * x + y * y;
+    const Float east = x * diff[1] - y * diff[0];
+    const Float north = rho2 * diff[2] - z * (x * diff[0] + y * diff[1]);
+    const Float norm2 = north * north + east * east;
+    if (norm2 == Float(0) && rho2 > Float(0)) return;
+    // The rotation by the angle, or by twice the angle for an even spin.
+    const bool even = (spin % 2 == 0);
+    const Float inverse_norm = Float(1) / (even ? norm2 : Float(sqrt(norm2)));
+    const Float cos_step = even ? (north * north - east * east) * inverse_norm : north * inverse_norm;
+    const Float sin_step = even ? Float(2) * north * east * inverse_norm : east * inverse_norm;
+    const int nsteps = even ? spin / 2 : spin;
+    Float cos_spin = cos_step, sin_spin = sin_step;
+    for (int istep = 1; istep < nsteps; istep++) {
+        const Float cos_next = cos_spin * cos_step - sin_spin * sin_step;
+        sin_spin = sin_spin * cos_step + cos_spin * sin_step;
+        cos_spin = cos_next;
     }
-    else {
-        *splus_out = -s[0];
-        *scross_out = -s[1];
-    }
+    *cos_out = cos_spin;
+    *sin_out = sin_spin;
+}
+
+
+// The (plus, cross) components of the spin-`spin` components components = (e1, e2)
+// of the particle at the unit vector position, in the frame of the direction diff
+// there. e1 and e2 refer to the north and east at the particle itself.
+template <typename Float>
+CUCOUNT_HOST_DEVICE inline void project_spin(const Float *position, const Float *diff, const Float *components, int spin,
+                                             Float *plus_out, Float *cross_out) {
+    Float cos_spin, sin_spin;
+    get_spin_rotation(position, diff, spin, &cos_spin, &sin_spin);
+    *plus_out = -(components[0] * cos_spin + components[1] * sin_spin);
+    *cross_out = components[0] * sin_spin - components[1] * cos_spin;
 }
 
 template <typename Float>
@@ -648,15 +632,19 @@ CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, 
 // itself without spin; (plus, cross) for one spinning catalogue; (plus plus,
 // cross plus, cross cross) for two. spin1 and spin2 are the (e1, e2)
 // components of each particle, null for a catalogue without spin; the
-// positions on the unit sphere are read only with one. Returns the number of
-// channels.
+// positions on the unit sphere are read only with one. Each spin is projected
+// at its own particle, on the direction from particle 1 to particle 2 of the
+// great circle through both. Returns the number of channels.
 template <typename Float>
 CUCOUNT_HOST_DEVICE inline size_t set_spin_weights(double pair_weight, const Float *sposition1, const Float *sposition2,
                                                    const Float *spin1, int spin_order1, const Float *spin2, int spin_order2,
                                                    double *weight) {
     Float splus1 = 0, scross1 = 0, splus2 = 0, scross2 = 0;
-    if (spin1) compute_spin_projection_cartesian(sposition1, sposition2, spin1, spin_order1, &splus1, &scross1);
-    if (spin2) compute_spin_projection_cartesian(sposition1, sposition2, spin2, spin_order2, &splus2, &scross2);
+    if (spin1 || spin2) {
+        const Float diff[3] = {sposition2[0] - sposition1[0], sposition2[1] - sposition1[1], sposition2[2] - sposition1[2]};
+        if (spin1) project_spin(sposition1, diff, spin1, spin_order1, &splus1, &scross1);
+        if (spin2) project_spin(sposition2, diff, spin2, spin_order2, &splus2, &scross2);
+    }
     if (spin1 && spin2) {
         weight[0] = pair_weight * splus1 * splus2;
         weight[1] = pair_weight * scross1 * splus2;

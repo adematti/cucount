@@ -191,47 +191,42 @@ HWY_INLINE hn::Vec<D> AngularFactor(D d, const AngularTable<hn::TFromD<D>>& tabl
     return hn::IfThenElse(tabulated, factor, one);
 }
 
-// The position angle phi of the particles at (sx2, sy2, sz2) on the unit
-// sphere seen from particle 1, as compute_spin_projection_cartesian
-// (include/cmath.h) defines it: its cosine and sine, without the arctangent.
-// Particles at the same position take phi = 0, and a pole gives NaN, as there.
+// project_spin (include/cmath.h) for a vector of particles at (x, y, z) on the
+// unit sphere, with components (e1, e2), on the directions (dx, dy, dz).
 template <class D>
-HWY_INLINE void PositionAngle(D d, const SpinFrame<hn::TFromD<D>>& frame, hn::Vec<D> sx2, hn::Vec<D> sy2, hn::Vec<D> sz2,
-                              hn::Vec<D>& cos_phi, hn::Vec<D>& sin_phi) {
-    const auto rx = hn::Set(d, frame.origin[0]), ry = hn::Set(d, frame.origin[1]), rz = hn::Set(d, frame.origin[2]);
-    const auto dot12 = rx * sx2 + ry * sy2 + rz * sz2;
-    const auto tangent_x = sx2 - dot12 * rx, tangent_y = sy2 - dot12 * ry, tangent_z = sz2 - dot12 * rz;
-    const auto tangent_east = tangent_x * hn::Set(d, frame.east[0]) + tangent_y * hn::Set(d, frame.east[1]) + tangent_z * hn::Set(d, frame.east[2]);
-    const auto tangent_north = tangent_x * hn::Set(d, frame.north[0]) + tangent_y * hn::Set(d, frame.north[1]) + tangent_z * hn::Set(d, frame.north[2]);
-    const auto norm = hn::Sqrt(tangent_east * tangent_east + tangent_north * tangent_north);
-    const auto coincident = hn::Or(hn::Eq(norm, hn::Zero(d)), hn::And(hn::Eq(sx2, rx), hn::And(hn::Eq(sy2, ry), hn::Eq(sz2, rz))));
-    const auto one = hn::Set(d, hn::TFromD<D>(1));
-    const auto inverse_norm = one / hn::IfThenElse(coincident, one, norm);
-    cos_phi = hn::IfThenElse(coincident, one, tangent_north * inverse_norm);
-    sin_phi = hn::IfThenZeroElse(coincident, tangent_east * inverse_norm);
-}
-
-// The components (e1, e2) of a spin on the frame of the pair, from the cosine
-// and sine of its position angle: compute_spin_projection_cartesian (include/cmath.h).
-template <class D>
-HWY_INLINE void ProjectSpin(D d, hn::Vec<D> cos_phi, hn::Vec<D> sin_phi, int spin, hn::Vec<D> e1, hn::Vec<D> e2, hn::Vec<D>& plus, hn::Vec<D>& cross) {
-    // cos(m phi) and sin(m phi), by angle addition.
-    auto cos_m = hn::Set(d, hn::TFromD<D>(1)), sin_m = hn::Zero(d);
-    for (int m = 0; m < std::abs(spin); ++m) {
-        const auto cos_next = cos_m * cos_phi - sin_m * sin_phi;
-        sin_m = sin_m * cos_phi + cos_m * sin_phi;
-        cos_m = cos_next;
+HWY_INLINE void ProjectSpin(D d, hn::Vec<D> x, hn::Vec<D> y, hn::Vec<D> z, hn::Vec<D> dx, hn::Vec<D> dy, hn::Vec<D> dz,
+                            int spin, hn::Vec<D> e1, hn::Vec<D> e2, hn::Vec<D>& plus, hn::Vec<D>& cross) {
+    const auto zero = hn::Zero(d), one = hn::Set(d, hn::TFromD<D>(1));
+    auto cos_spin = one, sin_spin = zero;
+    if (spin) {
+        const auto rho2 = x * x + y * y;
+        const auto east = x * dy - y * dx;
+        const auto north = rho2 * dz - z * (x * dx + y * dy);
+        const auto norm2 = north * north + east * east;
+        // Without position angle: 0.
+        const auto undefined = hn::And(hn::Eq(norm2, zero), hn::Gt(rho2, zero));
+        const bool even = (spin % 2 == 0);
+        const auto inverse_norm = one / hn::IfThenElse(undefined, one, even ? norm2 : hn::Sqrt(norm2));
+        const auto cos_step = hn::IfThenElse(undefined, one, (even ? north * north - east * east : north) * inverse_norm);
+        const auto sin_step = hn::IfThenZeroElse(undefined, (even ? hn::Set(d, hn::TFromD<D>(2)) * north * east : east) * inverse_norm);
+        const int nsteps = even ? spin / 2 : spin;
+        cos_spin = cos_step;
+        sin_spin = sin_step;
+        for (int istep = 1; istep < nsteps; ++istep) {
+            const auto cos_next = cos_spin * cos_step - sin_spin * sin_step;
+            sin_spin = sin_spin * cos_step + cos_spin * sin_step;
+            cos_spin = cos_next;
+        }
     }
-    if (spin < 0) sin_m = hn::Neg(sin_m);
-    plus = hn::Neg(e1 * cos_m + e2 * sin_m);
-    cross = e1 * sin_m - e2 * cos_m;
+    plus = hn::Neg(e1 * cos_spin + e2 * sin_spin);
+    cross = e1 * sin_spin - e2 * cos_spin;
 }
 
-// set_spin_weights (include/cmath.h) for particle i1 of mesh1, whose frame is
-// frame, with the particles of mesh2 from i2: the weights of the channels, of
-// lanes each, one after the other. Returns their number, 1 without spin.
+// set_spin_weights (include/cmath.h) for particle i1 of mesh1 with the
+// particles of mesh2 from i2: the weights of the channels, of lanes each, one
+// after the other. Returns their number, 1 without spin.
 template <bool Partial, class D>
-HWY_INLINE size_t SetSpinWeights(D d, hn::Vec<D> pair_weight, const SpinFrame<hn::TFromD<D>>& frame, const VectorMesh<hn::TFromD<D>>& mesh1, size_t i1, int spin_order1,
+HWY_INLINE size_t SetSpinWeights(D d, hn::Vec<D> pair_weight, const VectorMesh<hn::TFromD<D>>& mesh1, size_t i1, int spin_order1,
                                  const VectorMesh<hn::TFromD<D>>& mesh2, size_t i2, int spin_order2, size_t nactive, hn::TFromD<D>* channels) {
     const size_t lanes = hn::Lanes(d);
     const bool with_spin1 = !mesh1.e1.empty(), with_spin2 = !mesh2.e1.empty();
@@ -239,12 +234,13 @@ HWY_INLINE size_t SetSpinWeights(D d, hn::Vec<D> pair_weight, const SpinFrame<hn
         hn::Store(pair_weight, d, channels);
         return 1;
     }
-    auto cos_phi = hn::Zero(d), sin_phi = hn::Zero(d), plus1 = hn::Zero(d), cross1 = hn::Zero(d), plus2 = hn::Zero(d), cross2 = hn::Zero(d);
-    PositionAngle(d, frame, LoadActive<Partial>(d, &mesh2.sx[i2], nactive), LoadActive<Partial>(d, &mesh2.sy[i2], nactive),
-                  LoadActive<Partial>(d, &mesh2.sz[i2], nactive), cos_phi, sin_phi);
-    if (with_spin1) ProjectSpin(d, cos_phi, sin_phi, spin_order1, hn::Set(d, mesh1.e1[i1]), hn::Set(d, mesh1.e2[i1]), plus1, cross1);
+    auto plus1 = hn::Zero(d), cross1 = hn::Zero(d), plus2 = hn::Zero(d), cross2 = hn::Zero(d);
+    const auto sx1 = hn::Set(d, mesh1.sx[i1]), sy1 = hn::Set(d, mesh1.sy[i1]), sz1 = hn::Set(d, mesh1.sz[i1]);
+    const auto sx2 = LoadActive<Partial>(d, &mesh2.sx[i2], nactive), sy2 = LoadActive<Partial>(d, &mesh2.sy[i2], nactive), sz2 = LoadActive<Partial>(d, &mesh2.sz[i2], nactive);
+    const auto dsx = sx2 - sx1, dsy = sy2 - sy1, dsz = sz2 - sz1;
+    if (with_spin1) ProjectSpin(d, sx1, sy1, sz1, dsx, dsy, dsz, spin_order1, hn::Set(d, mesh1.e1[i1]), hn::Set(d, mesh1.e2[i1]), plus1, cross1);
     if (with_spin2)
-        ProjectSpin(d, cos_phi, sin_phi, spin_order2, LoadActive<Partial>(d, &mesh2.e1[i2], nactive), LoadActive<Partial>(d, &mesh2.e2[i2], nactive), plus2, cross2);
+        ProjectSpin(d, sx2, sy2, sz2, dsx, dsy, dsz, spin_order2, LoadActive<Partial>(d, &mesh2.e1[i2], nactive), LoadActive<Partial>(d, &mesh2.e2[i2], nactive), plus2, cross2);
     if (with_spin1 && with_spin2) {
         hn::Store(pair_weight * plus1 * plus2, d, channels);
         hn::Store(pair_weight * cross1 * plus2, d, channels + lanes);

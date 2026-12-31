@@ -191,7 +191,7 @@ LOS (`z`, `x`, `y`, midpoint, firstpoint, endpoint); periodic and
 non-periodic; `float`/`double`; per-object weights;
 spin/shear (galaxy-shear and shear-shear channels), bitwise (PIP),
 negative and 1D angular weights, a vector of pairs at a time, as the shared
-`compute_spin_projection_cartesian`, `pair_bitwise_weight` and
+`set_spin_weights`, `pair_bitwise_weight` and
 `lookup_angular_weight` compute them. The position angle of a pair of particles
 in the same direction, undefined, is 0. In single
 precision, `cos(theta) - 1` is computed from the distance between the points on

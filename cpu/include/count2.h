@@ -236,24 +236,6 @@ struct AngularTable {
     }
 };
 
-// The frame in which the spins of the pairs of a particle, at origin on the
-// unit sphere, are projected (compute_spin_projection_cartesian, include/cmath.h):
-// the directions of east and north there. Not finite at a pole.
-template <class Float>
-struct SpinFrame {
-    Float origin[3] = {}, east[3] = {}, north[3] = {};
-
-    void set(Float x, Float y, Float z) {
-        origin[0] = x; origin[1] = y; origin[2] = z;
-        const Float inverse_norm = Float(1) / std::sqrt(x * x + y * y);
-        east[0] = -y * inverse_norm;
-        east[1] = x * inverse_norm;
-        north[0] = -z * east[1];
-        north[1] = z * east[0];
-        north[2] = x * east[1] - y * east[0];
-    }
-};
-
 // Everything the entry point needs, in double regardless of the working
 // precision; conversion happens once the Float type has been chosen.
 struct Count2KernelArgs {

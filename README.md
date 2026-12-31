@@ -89,7 +89,8 @@ counts = count2(particles1, particles2, battrs=battrs, backend='cpu')
 and the JAX one alike. For `count2`: every binning variable (s, mu, rp, pi,
 theta, pole, k) in any combination, every line of sight, the cartesian and
 angular meshes, s and theta selections, jackknife and matrix splits, individual
-weights, spin/shear (galaxy-shear and shear-shear channels), and bitwise (PIP),
+weights, spin/shear (galaxy-shear and shear-shear channels, each spin projected at
+the position of its own particle), and bitwise (PIP),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
 theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
 vetoes, matrix splits (`count3` only), and the 3-dimensional angular upweight.

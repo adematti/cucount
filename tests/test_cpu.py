@@ -536,25 +536,24 @@ def _unit_catalog(seed, n=500):
     return p, w, e
 
 
-def _spin_projection(r1, r2, e0, e1, spin):
-    """Vectorized copy of compute_spin_projection_cartesian in cmath.h.
-
-    r1 (n1, 3), r2 (n2, 3): unit vectors. e0, e1: components pre-shaped to
-    broadcast against (n1, n2) from whichever side carries them.
+def _spin_projection(r1, r2, components, spin, particle):
     """
-    east = np.cross(np.array([0., 0., 1.]), r1)
+    The (plus, cross) components, of shape (n1, n2), of the spins of catalogue ``particle`` (1 or 2), of shape (n, 2).
+    By trigonometry, unlike project_spin (include/cmath.h): each spin is rotated by the position angle, at its own
+    particle and from north through east, of the direction from particle 1 to particle 2.
+
+    r1 (n1, 3), r2 (n2, 3): unit vectors.
+    """
+    origin = np.broadcast_to(r1[:, None, :] if particle == 1 else r2[None, :, :], (len(r1), len(r2), 3))
+    components = components[:, None, :] if particle == 1 else components[None, :, :]
+    diff = r2[None, :, :] - r1[:, None, :]
+    east = np.cross(np.array([0., 0., 1.]), origin)
     east /= np.linalg.norm(east, axis=-1, keepdims=True)
-    north = np.cross(r1, east)
-    dot12 = r1 @ r2.T
-    p = r2[None, :, :] - dot12[..., None] * r1[:, None, :]
-    pe = np.einsum('ijk,ik->ij', p, east)
-    pn = np.einsum('ijk,ik->ij', p, north)
+    north = np.cross(origin, east)
     # Particles in the same direction have no position angle: 0
-    phi = np.where((r1[:, None, :] == r2[None, :, :]).all(axis=-1), 0., np.arctan2(pe, pn))
-    c, s = np.cos(spin * phi), np.sin(spin * phi)
-    splus = -(e0 * c + e1 * s)
-    scross = e0 * s - e1 * c
-    return splus, scross
+    phi = np.where((diff == 0.).all(axis=-1), 0., np.arctan2((diff * east).sum(axis=-1), (diff * north).sum(axis=-1)))
+    cos, sin = np.cos(spin * phi), np.sin(spin * phi)
+    return -(components[..., 0] * cos + components[..., 1] * sin), components[..., 0] * sin - components[..., 1] * cos
 
 
 def _brute_multi(pos1, pos2, wmats, sedges, muedges=None, los='z'):
@@ -583,13 +582,13 @@ def _brute_multi(pos1, pos2, wmats, sedges, muedges=None, los='z'):
                         ).reshape(shape) for w in wmats]
 
 
-def _spin_setup(mode, ndim, seeds=(1, 2)):
+def _spin_setup(mode, ndim, seeds=(1, 2), spins=(2, 2)):
     pos1, w1, e1 = _unit_catalog(seeds[0])
     pos2, w2, e2 = _unit_catalog(seeds[1])
     s1, s2 = mode[0] == 's', mode[1] == 's'
     particles = (Particles(pos1, w1, spin_values=e1 if s1 else None),
                  Particles(pos2, w2, spin_values=e2 if s2 else None))
-    wattrs = WeightAttrs(spin=(2 if s1 else 0, 2 if s2 else 0))
+    wattrs = WeightAttrs(spin=(spins[0] if s1 else 0, spins[1] if s2 else 0))
     sedges = np.linspace(0.05, 1.5, 11)
     muedges = np.linspace(-1., 1., 7)
     battrs = (BinAttrs(s=sedges, mu=(muedges, 'z')) if ndim == 2
@@ -599,9 +598,9 @@ def _spin_setup(mode, ndim, seeds=(1, 2)):
     # Reference channels, CUDA add_weight2 formulas (cross*plus included).
     w = w1[:, None] * w2[None, :]
     if s1:
-        p1, x1 = _spin_projection(pos1, pos2, e1[:, None, 0], e1[:, None, 1], 2)
+        p1, x1 = _spin_projection(pos1, pos2, e1, spins[0], 1)
     if s2:
-        p2, x2 = _spin_projection(pos1, pos2, e2[None, :, 0], e2[None, :, 1], 2)
+        p2, x2 = _spin_projection(pos1, pos2, e2, spins[1], 2)
     if s1 and s2:
         names = ['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross']
         wmats = [w * p1 * p2, w * x1 * p2, w * x1 * x2]
@@ -615,10 +614,11 @@ def _spin_setup(mode, ndim, seeds=(1, 2)):
     return particles, kw, names, want
 
 
+@pytest.mark.parametrize('spins', [(2, 2), (1, 3), (4, 2)])
 @pytest.mark.parametrize('ndim', [1, 2])
 @pytest.mark.parametrize('mode', ['gs', 'sg', 'ss'])
-def test_spin_matches_brute_force(mode, ndim):
-    particles, kw, names, want = _spin_setup(mode, ndim)
+def test_spin_matches_brute_force(mode, ndim, spins):
+    particles, kw, names, want = _spin_setup(mode, ndim, spins=spins)
     got = count2(*particles, backend='cpu', **kw)
     assert sorted(got) == sorted(names)
     for name, ref in zip(names, want):
@@ -637,8 +637,8 @@ def test_spin_of_self_pairs(axis, backend):
     edges = 2. * np.sin(np.radians(theta) / 2.)
     battrs = BinAttrs(**({'s': edges} if axis == 's' else {'theta': theta}))
     got = count2(particles, particles, battrs=battrs, wattrs=WeightAttrs(spin=(2, 2)), backend=backend)
-    plus1, cross1 = _spin_projection(positions, positions, spins[:, None, 0], spins[:, None, 1], 2)
-    plus2, cross2 = _spin_projection(positions, positions, spins[None, :, 0], spins[None, :, 1], 2)
+    plus1, cross1 = _spin_projection(positions, positions, spins, 2, 1)
+    plus2, cross2 = _spin_projection(positions, positions, spins, 2, 2)
     pair_weights = weights[:, None] * weights[None, :]
     want = _brute_multi(positions, positions, [pair_weights * plus1 * plus2, pair_weights * cross1 * plus2, pair_weights * cross1 * cross2], edges)
     for name, reference in zip(['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross'], want):
@@ -646,16 +646,16 @@ def test_spin_of_self_pairs(axis, backend):
 
 
 @needs_cuda
+@pytest.mark.parametrize('spins', [(2, 2), (1, 3)])
 @pytest.mark.parametrize('ndim', [1, 2])
 @pytest.mark.parametrize('mode', ['gs', 'ss'])
-def test_spin_matches_cuda(mode, ndim):
-    particles, kw, names, _ = _spin_setup(mode, ndim)
+def test_spin_matches_cuda(mode, ndim, spins):
+    particles, kw, names, _ = _spin_setup(mode, ndim, spins=spins)
     cpu = count2(*particles, backend='cpu', **kw)
     cuda = count2(*particles, backend='cuda', **kw)
     for name in names:
-        # Both sides normalize in full precision, but CUDA's sin/cos/atan2
-        # intrinsics differ from libm by ulps, and near-cancelling bins
-        # amplify that; hence the atol scaled to the channel.
+        # Near-cancelling bins amplify the rounding, which differs between
+        # the two; hence the atol scaled to the channel.
         scale = np.abs(cuda[name]).max()
         np.testing.assert_allclose(cpu[name], cuda[name],
                                    rtol=1e-7, atol=1e-10 * scale,
