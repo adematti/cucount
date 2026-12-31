@@ -90,7 +90,7 @@ and the JAX one alike. For `count2`: every binning variable (s, mu, rp, pi,
 theta, pole, k) in any combination, every line of sight, the cartesian and
 angular meshes, s and theta selections, jackknife and matrix splits, individual
 weights, spin/shear (galaxy-shear and shear-shear channels, each spin projected at
-the position of its own particle), and bitwise (PIP),
+the position of its own particle, next to the pair weights in channel `weight`), and bitwise (PIP),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
 theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
 vetoes, matrix splits (`count3` only), and the 3-dimensional angular upweight.
@@ -102,7 +102,7 @@ in the frontend before a backend is chosen, so every backend refuses the same
 request the same way.
 
 Internally `count2` has two vectorised paths: a kernel for s, (s, mu),
-(s, pole) and (rp, pi) on a cartesian mesh, and a generic one for everything else.
+(s, pole), (rp, pi) and theta, and a generic one for everything else.
 Which one runs is an implementation detail; the result is the same either way,
 and the `tuning` knobs above (`isa`, `scatter`, `float32`) only reach the
 first one.

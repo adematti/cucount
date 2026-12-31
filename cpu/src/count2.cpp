@@ -133,45 +133,91 @@ struct BinLog {
     }
 };
 
-// Branchless comparison ladder against squared edges. O(nbins) per vector of
-// pairs, but fully vectorised and with no data-dependent control flow, which
-// beats a vectorised binary search at the bin counts these codes actually use.
+// Bins along squared edges: a comparison ladder up to kMaxLadder bins, beyond
+// which the cells of the edges are faster.
 struct BinEdges {
     static constexpr bool needs_s = false;
 
     template <class D, class Float>
     static HWY_INLINE Binned<D> Index(D d, hn::VFromD<D> /*s*/, hn::VFromD<D> s2,
                            const BinSpec<Float>& bins) {
-        return Ladder(d, s2, bins, bins.sq.data(), bins.sq_lo, bins.sq_hi);
+        if (bins.nbins <= BinSpec<Float>::kMaxLadder) return Ladder(d, s2, bins, bins.sq.data(), bins.sq_lo, bins.sq_hi);
+        const hn::RebindToSigned<D> di;
+        auto bin = hn::GatherIndex(di, bins.cells.npassed.data(), GetEdgeCell(d, bins.cells, s2));
+        // A true lane is all ones, -1 as an integer.
+        for (size_t iedge = 0; iedge < bins.cells.ncompared; ++iedge)
+            bin = bin - hn::BitCast(di, hn::VecFromMask(d, hn::Ge(s2, hn::GatherIndex(d, bins.sq.data() + 1, bin))));
+        const auto in_bins = hn::And(hn::Ge(s2, hn::Set(d, bins.sq_lo)), hn::Lt(s2, hn::Set(d, bins.sq_hi)));
+        return {ClampIndex(d, hn::ConvertTo(d, bin), bins.last), in_bins};
     }
 
-    // The bins of value between lo and hi, edges being those of bins.
+    // The bins of value between lo and hi, edges being those of bins. From the last edge, a few at a time,
+    // to the first ones that every value has passed: most pairs are in the last bins, and the pairs of a
+    // vector, neighbours of each other, at similar separations.
     template <class D, class Float>
     static HWY_INLINE Binned<D> Ladder(D d, hn::VFromD<D> value, const BinSpec<Float>& bins, const Float* edges, Float lo, Float hi) {
         const auto one = hn::Set(d, Float(1));
-        auto count = hn::Zero(d);
-        for (size_t iedge = 1; iedge < bins.nbins; ++iedge) {
-            count = count + hn::IfThenElseZero(hn::Ge(value, hn::Set(d, edges[iedge])), one);
+        auto count = hn::Set(d, bins.last);
+        for (size_t iedge = static_cast<size_t>(bins.last); iedge > 0;) {
+            auto below = hn::MaskFalse(d);
+            for (const size_t stop = (iedge > 4) ? iedge - 4 : 0; iedge > stop; --iedge) {
+                below = hn::Lt(value, hn::Set(d, edges[iedge]));
+                count = count - hn::IfThenElseZero(below, one);
+            }
+            if (hn::AllFalse(d, below)) break;
         }
         const auto in_bins = hn::And(hn::Ge(value, hn::Set(d, lo)), hn::Lt(value, hn::Set(d, hi)));
         return {ClampIndex(d, count, bins.last), in_bins};
     }
 };
 
-// Pairs in range, waiting to be added to the histograms. The geometry is
-// vectorised and the histograms are not: packing the pairs in between takes
-// the out-of-range lanes (more than half of them) out of the scalar loop. The
-// number of pairs is kept by the kernel, in a register: a member would be
-// reloaded after every store into the buffer, which might have changed it.
-template <class Float, class Index>
+// Pairs in range, waiting to be added to the histograms, with one weight per
+// channel. The geometry is vectorised and the histograms are not: packing the
+// pairs in between takes the out-of-range lanes (more than half of them) out of
+// the scalar loop. The number of pairs is kept by the kernel, in a register: a
+// member would be reloaded after every store into the buffer, which might have
+// changed it.
+template <class Float, class Index, size_t NChannels>
 struct PairBuffer {
-    static constexpr size_t capacity = 2048;
-    HWY_ALIGN Index ibin[capacity + HWY_MAX_LANES_D(hn::ScalableTag<Float>)];
-    HWY_ALIGN Float weight[capacity + HWY_MAX_LANES_D(hn::ScalableTag<Float>)];
+    static constexpr size_t capacity = 2048 / NChannels;
+    // Neighbouring pairs, often in the same bin, are added to different copies of small
+    // histograms: an addition does not wait for the previous one.
+    static constexpr size_t ncopies = 4;
+    static constexpr size_t size_channel = capacity + HWY_MAX_LANES_D(hn::ScalableTag<Float>) + ncopies;
+    HWY_ALIGN Index ibin[size_channel];
+    HWY_ALIGN Float weight[NChannels * size_channel];
 
-    void add_to(double* histogram, size_t size) const {
-        for (size_t ipair = 0; ipair < size; ++ipair)
-            histogram[static_cast<size_t>(ibin[ipair])] += static_cast<double>(weight[ipair]);
+    // Adds the pairs to the copies of the histograms, whose bins hold the NChannels channels.
+    void add_to(double* const (&histograms)[ncopies], size_t size) {
+        // The pairs are added ncopies at a time, those past size with a weight of zero.
+        for (size_t ipair = size; ipair % ncopies; ++ipair) {
+            ibin[ipair] = 0;
+            for (size_t ichannel = 0; ichannel < NChannels; ++ichannel) weight[ichannel * size_channel + ipair] = 0;
+        }
+        if constexpr (NChannels == 1) {
+            for (size_t ipair = 0; ipair < size; ipair += ncopies)
+                for (size_t icopy = 0; icopy < ncopies; ++icopy)
+                    histograms[icopy][static_cast<size_t>(ibin[ipair + icopy])] += static_cast<double>(weight[ipair + icopy]);
+        } else {
+            static_assert(NChannels == 4);
+            const hn::CappedTag<double, NChannels> d;
+            const hn::Rebind<Float, decltype(d)> dweight;
+            const size_t lanes = hn::Lanes(d);
+            HWY_ALIGN Float interleaved[NChannels * HWY_MAX_LANES_D(decltype(d))];
+            for (size_t ipair = 0; ipair < size; ipair += lanes) {
+                const Float* first = weight + ipair;
+                hn::StoreInterleaved4(hn::LoadU(dweight, first), hn::LoadU(dweight, first + size_channel), hn::LoadU(dweight, first + 2 * size_channel),
+                                      hn::LoadU(dweight, first + 3 * size_channel), dweight, interleaved);
+                for (size_t lane = 0; lane < lanes; ++lane) {
+                    double* bin = histograms[(ipair + lane) % ncopies] + NChannels * static_cast<size_t>(ibin[ipair + lane]);
+                    for (size_t ichannel = 0; ichannel < NChannels; ichannel += lanes) {
+                        const auto weights = hn::Load(dweight, interleaved + NChannels * lane + ichannel);
+                        if constexpr (std::is_same_v<Float, double>) hn::Store(hn::Load(d, bin + ichannel) + weights, d, bin + ichannel);
+                        else hn::Store(hn::Load(d, bin + ichannel) + hn::PromoteTo(d, weights), d, bin + ichannel);
+                    }
+                }
+            }
+        }
     }
 };
 
@@ -213,20 +259,19 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
     const LOS_TYPE los = (LOS == LOS_NONE) ? args.config.los : LOS;
     const bool axis_los = (los == LOS_X) || (los == LOS_Y) || (los == LOS_Z);
     const bool swap_flips_mu = axis_los || (los == LOS_MIDPOINT);
-    // With spin, the pairs are visited in both orders.
-    bool symmetric = Buffered && swap_flips_mu && Weighting != PairWeighting::Spin && args.symmetric;
+    // The projections of two spins of the same order are exchanged, up to a sign that their product does not see.
+    const bool swap_exchanges_spins = Weighting != PairWeighting::Spin || (args.spin1 && args.spin2 && args.spin_order1 == args.spin_order2);
+    bool symmetric = Buffered && swap_flips_mu && swap_exchanges_spins && args.symmetric;
     const size_t nsplits = Buffered ? args.nsplits : 0;
     const size_t nhistograms = nsplits ? (args.split_matrix ? nsplits : 3) * nsplits : 1;
 
     // mu is needed for the mu axis and for the multipoles alike.
     constexpr bool NeedMu = ((NDim == 2) && !RpPi) || Poles;
 
-    // Spin channels replace the plain weight, matching the CUDA layout:
-    // (plus, cross) for one spinning side, (plus*plus, cross*plus,
-    // cross*cross) for two, each with its histograms.
-    const bool with_spin1 = !mesh1.e1.empty();
-    const bool with_spin2 = !mesh2.e1.empty();
-    const size_t nweights = 1 + (with_spin1 ? 1 : 0) + (with_spin2 ? 1 : 0);
+    // The channels of the weights in a bin; with spin, one is not used when a single side has one.
+    constexpr size_t NChannels = (Weighting == PairWeighting::Spin) ? MAX_NWEIGHT : 1;
+    static_assert(MAX_NWEIGHT == 4);
+    using Vector = hn::VFromD<decltype(d)>;
 
     // The factors of the pair weight, in the order of get_pair_weight
     // (include/weight2.h): bitwise, angular, then minus the negative weights.
@@ -282,32 +327,42 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
         }
     };
 
-    const long ncells1 = static_cast<long>(mesh_ncells(mattrs));
+    // The cells that hold particles, few of those of an angular mesh when the catalogue covers a patch of the sky.
+    std::vector<size_t> cells1;
+    for (size_t icell = 0; icell < mesh_ncells(mattrs); ++icell)
+        if (mesh1.start[icell] < mesh1.start[icell + 1]) cells1.push_back(icell);
 
-    const size_t local_size = nweights * nhistograms * nbins_total;
+    // The counts of a thread, over (copy, histogram, bin, channel).
+    using Index = hn::TFromD<decltype(di)>;
+    using Pairs = PairBuffer<Float, Index, NChannels>;
+    const size_t local_nbins = nhistograms * nbins_total;
+    const size_t ncopies = (NChannels * local_nbins <= 1024) ? Pairs::ncopies : 1;
+    const size_t local_size = ncopies * local_nbins * NChannels;
     std::vector<double*> locals(nthreads, nullptr);
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads)
 #endif
     {
-        std::vector<double> local(local_size, 0.0);
+        const hwy::AlignedFreeUniquePtr<double[]> local = hwy::AllocateAligned<double>(local_size);
+        std::fill(local.get(), local.get() + local_size, 0.);
 #ifdef _OPENMP
-        locals[omp_get_thread_num()] = local.data();
+        locals[omp_get_thread_num()] = local.get();
 #else
-        locals[0] = local.data();
+        locals[0] = local.get();
 #endif
-        using Index = hn::TFromD<decltype(di)>;
+        double* copies[Pairs::ncopies];
+        for (size_t icopy = 0; icopy < Pairs::ncopies; ++icopy) copies[icopy] = local.get() + (icopy % ncopies) * local_nbins * NChannels;
         // The pairs, and the same swapped: one buffer for both is slower.
-        PairBuffer<Float, Index> forward, swapped;
+        Pairs forward, swapped;
         size_t nforward = 0, nswapped = 0;
         // Adds pairs to a buffer, given their bins over all histograms.
-        [[maybe_unused]] const auto append = [&](PairBuffer<Float, Index>& pairs, size_t& npairs,
-                                                 auto mask, auto index, auto weight) HWY_ATTR {
-            hn::CompressStore(index, IndexMask(d, mask), di, pairs.ibin + npairs);
-            npairs += hn::CompressStore(weight, mask, d, pairs.weight + npairs);
-            if (npairs >= PairBuffer<Float, Index>::capacity) {
-                pairs.add_to(local.data(), npairs);
+        [[maybe_unused]] const auto append = [&](Pairs& pairs, size_t& npairs, auto mask, auto index, const Vector (&weights)[NChannels]) HWY_ATTR {
+            for (size_t ichannel = 0; ichannel < NChannels; ++ichannel)
+                hn::CompressStore(weights[ichannel], mask, d, pairs.weight + ichannel * Pairs::size_channel + npairs);
+            npairs += hn::CompressStore(index, IndexMask(d, mask), di, pairs.ibin + npairs);
+            if (npairs >= Pairs::capacity) {
+                pairs.add_to(copies, npairs);
                 npairs = 0;
             }
         };
@@ -315,19 +370,19 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
         // their labels: that of the two labels with split_matrix; else that
         // of the split they share, or those of (first particle in split1) and
         // (second particle in split2).
-        [[maybe_unused]] const auto append_splits = [&](PairBuffer<Float, Index>& pairs, size_t& npairs,
-                                                        auto mask, auto index, auto weight, auto split1, auto split2) HWY_ATTR {
+        [[maybe_unused]] const auto append_splits = [&](Pairs& pairs, size_t& npairs, auto mask, auto index, const Vector (&weights)[NChannels],
+                                                        auto split1, auto split2) HWY_ATTR {
             const auto size = hn::Set(di, static_cast<Index>(nbins_total));
             if (args.split_matrix) {
-                append(pairs, npairs, mask, index + (split1 * hn::Set(di, static_cast<Index>(nsplits)) + split2) * size, weight);
+                append(pairs, npairs, mask, index + (split1 * hn::Set(di, static_cast<Index>(nsplits)) + split2) * size, weights);
             } else {
                 const auto same = hn::Eq(split1, split2);
                 const auto first = hn::IfThenElse(same, split1, split1 + hn::Set(di, static_cast<Index>(nsplits)));
-                append(pairs, npairs, mask, index + first * size, weight);
+                append(pairs, npairs, mask, index + first * size, weights);
                 // Most pairs share their split when the splits are regions of the sky.
                 const auto across = hn::AndNot(hn::RebindMask(d, same), mask);
                 if (!hn::AllFalse(d, across))
-                    append(pairs, npairs, across, index + (split2 + hn::Set(di, static_cast<Index>(2 * nsplits))) * size, weight);
+                    append(pairs, npairs, across, index + (split2 + hn::Set(di, static_cast<Index>(2 * nsplits))) * size, weights);
             }
         };
         // Replicated per-lane histogram for the BinMajor strategy. A flat
@@ -344,12 +399,11 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
 #endif
-        for (long icell1 = 0; icell1 < ncells1; ++icell1) {
-            if (mesh1.start[icell1] == mesh1.start[icell1 + 1]) continue;
-
+        for (long index1 = 0; index1 < static_cast<long>(cells1.size()); ++index1) {
+            const size_t icell1 = cells1[index1];
             // The cells that can hold a neighbour of a particle of icell1, those of the
             // other CPU paths and of the CUDA kernels.
-            const CellWindow window = get_cell_window(mattrs, static_cast<size_t>(icell1));
+            const CellWindow window = get_cell_window(mattrs, icell1);
 
             for (size_t irun1 = mesh1.start[icell1]; irun1 < mesh1.start[icell1 + 1]; ++irun1) {
                 const auto& run1 = mesh1.runs[irun1];
@@ -358,8 +412,8 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                     // Pairs of cells visited from one side only, and
                     // counted in both orders; within a cell, each pair is
                     // visited in both orders.
-                    if (symmetric && static_cast<long>(icell2) < icell1) continue;
-                    const bool swap = symmetric && static_cast<long>(icell2) != icell1;
+                    if (symmetric && icell2 < icell1) continue;
+                    const bool swap = symmetric && icell2 != icell1;
 
                     for (size_t irun2 = mesh2.start[icell2]; irun2 < mesh2.start[icell2 + 1]; ++irun2) {
                         const auto& run2 = mesh2.runs[irun2];
@@ -385,10 +439,13 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 sz1 = hn::Set(d, mesh1.sz[i]);
                             }
 
+                            [[maybe_unused]] const auto spins1 = SetSpin(d, mesh1, i, args.spin_order1);
+
                             // The pairs of particle i with the vector of particles
                             // from j: the full vectors of the run, then the partial
-                            // last one, which alone needs a mask.
-                            const auto pairs_with = [&](size_t j, auto partial) HWY_ATTR {
+                            // last one, which alone needs a mask. Inlined by force: a
+                            // call per vector would cost as much as the pairs.
+                            const auto pairs_with = [&](size_t j, auto partial) HWY_ATTR __attribute__((always_inline)) {
                                 constexpr bool Partial = decltype(partial)::value;
                                 const size_t nactive = Partial ? end2 - j : lanes;
                                 const auto active = hn::FirstN(d, nactive);
@@ -572,52 +629,61 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
                                 }
 
                                 if constexpr (Buffered) {
-                                    // Without mu, a swapped pair is in the same bins, with
-                                    // (-1)^ell times its weight; and in the same histogram
+                                    // The weights of the pairs, and of the same swapped.
+                                    Vector weights[NChannels], weights_swapped[NChannels];
+                                    if constexpr (Weighting == PairWeighting::Spin) {
+                                        const auto spins2 = LoadSpins<Partial>(d, mesh2, j, args.spin_order2, nactive);
+                                        auto dsx = dx, dsy = dy, dsz = dz;
+                                        if (!args.on_sphere) {
+                                            dsx = load(&mesh2.sx[j]) - hn::Set(d, mesh1.sx[i]);
+                                            dsy = load(&mesh2.sy[j]) - hn::Set(d, mesh1.sy[i]);
+                                            dsz = load(&mesh2.sz[j]) - hn::Set(d, mesh1.sz[i]);
+                                        }
+                                        SetSpinWeights(d, pair_weight, spins1, spins2, dsx, dsy, dsz, weights, weights_swapped);
+                                    } else {
+                                        weights[0] = weights_swapped[0] = pair_weight;
+                                    }
+                                    // Without mu, a swapped pair is in the same bins; and in the same histogram
                                     // without splits, where the two make one pair.
-                                    const bool swap_in_place = swap && NDim == 1 && !nsplits;
-                                    // (2 ell + 1) P_ell(mu) goes into the nells bins that
-                                    // follow the separation bin.
-                                    [[maybe_unused]] HWY_ALIGN Float legendre[Poles ? (MAX_POLE + 1) * HWY_MAX_LANES_D(decltype(d)) : 1];
+                                    const auto add_pairs = [&](auto index, auto index_swapped) HWY_ATTR {
+                                        if (nsplits) {
+                                            append_splits(forward, nforward, in_bins, index, weights, split1, split2);
+                                            if (swap) append_splits(swapped, nswapped, in_bins_swapped, index_swapped, weights_swapped, split2, split1);
+                                            return;
+                                        }
+                                        if constexpr (NDim == 1) {
+                                            if (swap)
+                                                for (size_t ichannel = 0; ichannel < NChannels; ++ichannel) weights[ichannel] = weights[ichannel] + weights_swapped[ichannel];
+                                        }
+                                        append(forward, nforward, in_bins, index, weights);
+                                        if (NDim == 2 && swap) append(swapped, nswapped, in_bins_swapped, index_swapped, weights_swapped);
+                                    };
                                     if constexpr (Poles) {
+                                        // (2 ell + 1) P_ell(mu) goes into the nells bins that
+                                        // follow the separation bin, (-1)^ell times that for a swapped pair.
+                                        HWY_ALIGN Float legendre[(MAX_POLE + 1) * HWY_MAX_LANES_D(decltype(d))];
                                         const auto mu = hn::Load(d, lane_mu);
                                         SetLegendre(d, legendre, ellmin, ellmax, ellstep_legendre, mu, mu * mu);
-                                    }
-                                    // Adds the pairs with this weight, in the bins index of a channel.
-                                    const auto add_pairs = [&](auto weight, auto index, auto index_swapped) HWY_ATTR {
-                                        if constexpr (Poles) {
-                                            const auto first = index * hn::Set(di, static_cast<Index>(nells));
-                                            for (size_t ill = 0; ill < nells; ++ill) {
-                                                const int ell = ells[ill];
-                                                if (swap_in_place && ell % 2) continue;  // the two cancel
-                                                const auto pole_weight = weight * hn::Set(d, static_cast<Float>((swap_in_place ? 2 : 1) * (2 * ell + 1))) *
-                                                                         hn::Load(d, legendre + static_cast<size_t>(ell) * lanes);
-                                                const auto pole_index = first + hn::Set(di, static_cast<Index>(ill));
-                                                if (nsplits) {
-                                                    append_splits(forward, nforward, in_bins, pole_index, pole_weight, split1, split2);
-                                                    if (swap) append_splits(swapped, nswapped, in_bins, pole_index, (ell % 2) ? hn::Neg(pole_weight) : pole_weight, split2, split1);
-                                                } else {
-                                                    append(forward, nforward, in_bins, pole_index, pole_weight);
-                                                }
-                                            }
-                                        } else if (nsplits) {
-                                            append_splits(forward, nforward, in_bins, index, weight, split1, split2);
-                                            if (swap) append_splits(swapped, nswapped, in_bins_swapped, index_swapped, weight, split2, split1);
-                                        } else {
-                                            append(forward, nforward, in_bins, index, swap_in_place ? weight + weight : weight);
-                                            if (NDim == 2 && swap) append(swapped, nswapped, in_bins_swapped, index_swapped, weight);
+                                        Vector pair_weights[NChannels], pair_weights_swapped[NChannels];
+                                        for (size_t ichannel = 0; ichannel < NChannels; ++ichannel) {
+                                            pair_weights[ichannel] = weights[ichannel];
+                                            pair_weights_swapped[ichannel] = weights_swapped[ichannel];
                                         }
-                                    };
-                                    if constexpr (Weighting == PairWeighting::Spin) {
-                                        HWY_ALIGN Float channels[MAX_NWEIGHT * HWY_MAX_LANES_D(decltype(d))];
-                                        const size_t nchannels = SetSpinWeights<Partial>(d, pair_weight, mesh1, i, args.spin_order1, mesh2, j, args.spin_order2, nactive, channels);
-                                        for (size_t ichannel = 0; ichannel < nchannels; ++ichannel) {
-                                            // The bins of a channel follow those of all the histograms of the previous one.
-                                            const auto index = ibin + hn::Set(di, static_cast<Index>(ichannel * nhistograms * nbins_geom));
-                                            add_pairs(hn::Load(d, channels + ichannel * lanes), index, index);
+                                        const auto first = ibin * hn::Set(di, static_cast<Index>(nells));
+                                        for (size_t ill = 0; ill < nells; ++ill) {
+                                            const int ell = ells[ill];
+                                            // The two orders cancel, but for the plus cross channel of two spins.
+                                            if (Weighting != PairWeighting::Spin && swap && !nsplits && ell % 2) continue;
+                                            const auto factor = hn::Set(d, static_cast<Float>(2 * ell + 1)) * hn::Load(d, legendre + static_cast<size_t>(ell) * lanes);
+                                            for (size_t ichannel = 0; ichannel < NChannels; ++ichannel) {
+                                                weights[ichannel] = pair_weights[ichannel] * factor;
+                                                weights_swapped[ichannel] = pair_weights_swapped[ichannel] * ((ell % 2) ? hn::Neg(factor) : factor);
+                                            }
+                                            const auto index = first + hn::Set(di, static_cast<Index>(ill));
+                                            add_pairs(index, index);
                                         }
                                     } else {
-                                        add_pairs(pair_weight, ibin, ibin_swapped);
+                                        add_pairs(ibin, ibin_swapped);
                                     }
                                 } else {
                                     const auto weight = hn::IfThenElseZero(in_bins, pair_weight);
@@ -643,7 +709,7 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
             // is ample before widening into the double accumulator.
             if constexpr (SC == ScatterKind::BinMajor) {
                 for (size_t ibin = 0; ibin < nbins_geom; ++ibin) {
-                    local[ibin] += static_cast<double>(
+                    copies[0][ibin] += static_cast<double>(
                         hn::ReduceSum(d, hn::Load(d, &lane_histogram[ibin * lanes])));
                     hn::Store(hn::Zero(d), d, &lane_histogram[ibin * lanes]);
                 }
@@ -651,21 +717,26 @@ void Count2Impl(const Count2KernelArgs& args, const VectorMesh<Float>& mesh1,
         }
 
         if constexpr (Buffered) {
-            forward.add_to(local.data(), nforward);
-            swapped.add_to(local.data(), nswapped);
+            forward.add_to(copies, nforward);
+            swapped.add_to(copies, nswapped);
         }
 
-        // Sum over the threads, each on its range of bins once all are
+        // Sum over the threads and their copies, each on its range of bins once all are
         // complete: with splits, the histograms are tens of MB per thread.
 #ifdef _OPENMP
 #pragma omp barrier
 #pragma omp for schedule(static)
 #endif
-        for (long block = 0; block < static_cast<long>((local_size + 4095) / 4096); ++block) {
-            const size_t end = std::min(local_size, static_cast<size_t>(block + 1) * 4096);
+        for (long block = 0; block < static_cast<long>((local_nbins + 4095) / 4096); ++block) {
+            const size_t end = std::min(local_nbins, static_cast<size_t>(block + 1) * 4096);
             for (const double* other : locals) {
                 if (!other) continue;
-                for (size_t ibin = static_cast<size_t>(block) * 4096; ibin < end; ++ibin) out[ibin] += other[ibin];
+                for (size_t icopy = 0; icopy < ncopies; ++icopy) {
+                    const double* counts = other + icopy * local_nbins * NChannels;
+                    for (size_t ichannel = 0; ichannel < args.nchannels; ++ichannel)
+                        for (size_t ibin = static_cast<size_t>(block) * 4096; ibin < end; ++ibin)
+                            out[ichannel * local_nbins + ibin] += counts[ibin * NChannels + ichannel];
+                }
             }
         }
     }
@@ -728,6 +799,8 @@ void Count2Part(const Count2KernelArgs& args) {
         sbins.inv_step =
             static_cast<Float>(0.5 / std::log(args.sedges[1] / args.sedges[0]));
         sbins.log_sq_lo = static_cast<Float>(std::log(args.sedges[0] * args.sedges[0]));
+    } else if (args.nsbins > BinSpec<Float>::kMaxLadder) {
+        sbins.set_cells();
     }
 
     if constexpr (kNDim == 2) {
@@ -865,6 +938,7 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
     const V sx1 = hn::Set(d, sposition1[0]), sy1 = hn::Set(d, sposition1[1]), sz1 = hn::Set(d, sposition1[2]);
     const V zero = hn::Zero(d), unset = hn::Set(d, pairmath::kUnsetPairVariable);
     const V weight1 = hn::Set(d, particles1.weight.empty() ? 1. : particles1.weight[i1]);
+    const SpinParticles<D> spins1 = SetSpin(d, particles1, i1, static_cast<int>(wattrs.spin[0]));
     const V negative1 = hn::Set(d, plan.with_negative ? particles1.negative_weight[i1] : 0.);
     const V split1 = hn::Set(d, plan.with_splits ? particles1.split[i1] : 0.);
     const V nsplits = hn::Set(d, static_cast<double>(plan.attrs->spattrs.nsplits));
@@ -994,8 +1068,10 @@ void Count2GenericRow(const GenericPlan& plan, size_t i1, GenericScratch& scratc
             if (plan.with_bitwise) pair_weight = pair_weight * BitwiseFactor<true>(d, plan.bitwise, particles1, i1, particles2, j, nactive);
             if (plan.with_angular) pair_weight = pair_weight * AngularFactor(d, plan.angular, hn::Min(costheta, hn::Set(d, 1.)), binned);
             if (plan.with_negative) pair_weight = pair_weight - negative1 * hn::LoadN(d, &particles2.negative_weight[j], nactive);
-            const size_t nchannels = SetSpinWeights<true>(d, pair_weight, particles1, i1, static_cast<int>(wattrs.spin[0]),
-                                                          particles2, j, static_cast<int>(wattrs.spin[1]), nactive, channels);
+            V weights[MAX_NWEIGHT], weights_swapped[MAX_NWEIGHT];
+            const size_t nchannels = SetSpinWeights(d, pair_weight, spins1, LoadSpins<true>(d, particles2, j, static_cast<int>(wattrs.spin[1]), nactive),
+                                                    sx2 - sx1, sy2 - sy1, sz2 - sz1, weights, weights_swapped);
+            for (size_t ichannel = 0; ichannel < nchannels; ichannel++) hn::Store(weights[ichannel], d, channels + ichannel * lanes);
             if (layout.nells) SetLegendre(d, legendre, ellmin, ellmax, layout.ells_even ? 2 : 1, mu, mu2);
 
             if (layout.tail == Count2Tail::KPole) {
@@ -1168,7 +1244,7 @@ GenericPlan make_generic_plan(const Count2Attrs& attrs, const Mesh& mesh1, const
     plan.with_negative = index_value1.size_negative_weight && index_value2.size_negative_weight;
     plan.with_spin = index_value1.size_spin || index_value2.size_spin;
     plan.with_splits = index_value1.size_split && index_value2.size_split && attrs.spattrs.mode != SPLIT_NONE;
-    const size_t nchannels = 1 + (index_value1.size_spin ? 1 : 0) + (index_value2.size_spin ? 1 : 0);
+    const size_t nchannels = get_count2_weight_names(index_value1, index_value2).size();
     plan.nentries = nchannels * ((plan.with_splits && attrs.spattrs.mode != SPLIT_MATRIX) ? 2 : 1) * std::max(layout.nells, size_t(1));
     if (layout.tail == Count2Tail::KPole) {
         const size_t ik_dim = layout.nbinned;
@@ -1406,6 +1482,22 @@ struct Columns {
     }
 };
 
+// The positions of the particles on the unit sphere. Returns whether all have one, none being at the origin.
+bool set_spositions(const Particles& particles, std::vector<double>& spositions, int nthreads) {
+    spositions.resize(NDIM * particles.size);
+    bool defined = true;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nthreads) schedule(static) reduction(&& : defined)
+#endif
+    for (long i = 0; i < static_cast<long>(particles.size); i++) {
+        const double* position = &particles.positions[NDIM * i];
+        const double norm = std::sqrt(pairmath::dot3(position, position));
+        defined = defined && norm > 0.;
+        for (size_t axis = 0; axis < NDIM; axis++) spositions[NDIM * i + axis] = position[axis] / norm;
+    }
+    return defined;
+}
+
 }  // namespace
 
 void count2(const Count2Args& args, const Count2Tuning& tuning) {
@@ -1428,18 +1520,29 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     }
 
     // The vectorised kernel serves s, (s, mu), (s, pole) and (rp, pi) on a
-    // cartesian mesh. Which second axis: ndim == 2 alone is ambiguous.
+    // cartesian mesh, and theta on an angular one. Which second axis: ndim == 2 alone is ambiguous.
     const bool with_s = (battrs.ndim == 1 && battrs.var[0] == VAR_S);
     const bool with_mu = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_MU);
     const bool with_poles = (battrs.ndim == 2 && battrs.var[0] == VAR_S && battrs.var[1] == VAR_POLE);
     const bool with_rp_pi = (battrs.ndim == 2 && battrs.var[0] == VAR_RP && battrs.var[1] == VAR_PI
                              && battrs.los[0] == battrs.los[1] && battrs.array[0][0] >= 0.);
-    bool vectorized = (mattrs.type == MESH_CARTESIAN) && (with_s || with_mu || with_poles || with_rp_pi);
+    // theta is binned in the distance between the points on the unit sphere, the s of the
+    // kernel then, which leaves none for a selection.
+    bool with_theta = (mattrs.type == MESH_ANGULAR && battrs.ndim == 1 && battrs.var[0] == VAR_THETA
+                       && battrs.array[0][0] >= 0. && battrs.array[0][battrs.shape[0]] <= 180.);
+    for (size_t i = 0; i < sattrs.ndim; i++) with_theta = with_theta && sattrs.var[i] != VAR_S;
+    std::vector<double> chords, spositions1, spositions2;
+    if (with_theta) {
+        for (size_t iedge = 0; iedge <= battrs.shape[0]; iedge++) chords.push_back(2. * std::sin(battrs.array[0][iedge] * DTORAD / 2.));
+        // A particle at the origin, without angle, is left to the generic path.
+        with_theta = set_spositions(particles1, spositions1, args.nthreads) && set_spositions(particles2, spositions2, args.nthreads);
+    }
+    bool vectorized = with_theta || ((mattrs.type == MESH_CARTESIAN) && (with_s || with_mu || with_poles || with_rp_pi));
     // Splits choose the histogram of a pair, from the labels of its two particles.
     if (spattrs.nsplits)
         vectorized = vectorized && spattrs.mode != SPLIT_NONE && particles1.index_value.size_split && particles2.index_value.size_split;
-    // Anything the kernel does not cover (theta or k axes, rp or pi alone,
-    // the angular mesh) goes to the generic path, which is slower but complete;
+    // Anything the kernel does not cover (k axes, theta with another axis or a selection in s,
+    // rp or pi alone) goes to the generic path, which is slower but complete;
     // the tuning has no effect there.
     if (!vectorized) {
         count2_generic(args);
@@ -1447,10 +1550,12 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
     }
 
     Count2KernelArgs kernel_args;
-    kernel_args.positions1 = particles1.positions;
+    kernel_args.positions1 = with_theta ? spositions1.data() : particles1.positions;
     kernel_args.nparticles1 = particles1.size;
-    kernel_args.positions2 = particles2.positions;
+    kernel_args.positions2 = with_theta ? spositions2.data() : particles2.positions;
     kernel_args.nparticles2 = particles2.size;
+    kernel_args.on_sphere = with_theta;
+    kernel_args.nchannels = get_count2_weight_names(particles1.index_value, particles2.index_value).size();
 
     Columns columns1(particles1), columns2(particles2);
     kernel_args.weights1 = columns1.weight.empty() ? nullptr : columns1.weight.data();
@@ -1500,7 +1605,7 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
         kernel_args.angular_sep_is_edges = wattrs.angular.sep_is_edges[0];
     }
 
-    kernel_args.sedges = battrs.array[0];
+    kernel_args.sedges = with_theta ? chords.data() : battrs.array[0];
     kernel_args.nsbins = battrs.shape[0];
     if (with_mu || with_rp_pi) {
         kernel_args.muedges = battrs.array[1];
@@ -1521,8 +1626,11 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
 
     // The s-bin policy from the shared classification: data() marks BIN_LIN
     // via is_linear, but flags BIN_LOG only above 1000 bins; smaller grids are
-    // re-checked here so that they keep the log fast path.
-    if (battrs.bin[0] == BIN_LIN) {
+    // re-checked here so that they keep the log fast path. The distances of
+    // regular bins in theta are not regular.
+    if (with_theta) {
+        kernel_args.config.sbin = BIN_CUSTOM;
+    } else if (battrs.bin[0] == BIN_LIN) {
         kernel_args.config.sbin = BIN_LIN;
     } else if (battrs.bin[0] == BIN_LOG || (battrs.asize[0] > 2 && is_log(battrs.array[0], battrs.asize[0]))) {
         kernel_args.config.sbin = BIN_LOG;
@@ -1541,8 +1649,8 @@ void count2(const Count2Args& args, const Count2Tuning& tuning) {
         kernel_args.split_matrix = (spattrs.mode == SPLIT_MATRIX);
     }
     kernel_args.symmetric = tuning.symmetric;
-    // In single precision, the bins over all histograms, MAX_NWEIGHT channels at most, are numbered in int32.
-    const size_t nhistograms = MAX_NWEIGHT * std::max(kernel_args.split_matrix ? spattrs.nsplits * spattrs.nsplits : 3 * spattrs.nsplits, size_t(1));
+    // In single precision, the bins over all histograms are numbered in int32.
+    const size_t nhistograms = std::max(kernel_args.split_matrix ? spattrs.nsplits * spattrs.nsplits : 3 * spattrs.nsplits, size_t(1));
     const size_t nbins_total = kernel_args.nsbins * std::max(kernel_args.nmubins, size_t(1)) * std::max(kernel_args.nells, size_t(1));
     kernel_args.config.float32 = tuning.float32 && nhistograms * nbins_total <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
     kernel_args.config.scatter = tuning.scatter;

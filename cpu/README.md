@@ -52,7 +52,7 @@ counts = cpu.count2(particles1, particles2, mattrs, battrs,
                          float32=False,
                          scatter='scalar',      # 'scalar' | 'binmajor'
                          symmetric=False)       # True if particles1 and particles2 are the same
-# counts is {'weight': array} -- or the spin channels, named as CUDA names them
+# counts is {'weight': array} -- with the spin channels before it, named as CUDA names them
 ```
 
 Every ordered pair is counted, matching the CUDA backend: an autocorrelation
@@ -60,8 +60,8 @@ counts each pair twice and includes self-pairs. With `symmetric=True`, which
 `cucount.numpy` and `cucount.jax` set when they are given the same `Particles`
 instance twice, the vectorised kernel visits the pairs of particles in different
 cells once and adds them at `mu` and `-mu` (`pi` and `-pi`): same counts, in about half the time.
-It applies to `s`, `(s, mu)`, `(s, pole)` and `(rp, pi)` binning with the midpoint, x, y or
-z line of sight, without spin and with `scatter='scalar'`, and is
+It applies to `s`, `theta`, `(s, mu)`, `(s, pole)` and `(rp, pi)` binning with the midpoint, x, y or
+z line of sight, with spins of the same order or none, and with `scatter='scalar'`, and is
 ignored otherwise.
 
 `cpu.set_target('AVX2')` pins Highway to one ISA (`''` restores automatic
@@ -122,8 +122,9 @@ chosen. Ask for it on `cuda` or `cpu` and you get the same refusal;
 Two paths sit behind that one entry point, both vectorised. The Highway kernel
 serves the shapes worth a kernel of their own: `s`, `(s, mu)`, `(s, pole)` and
 `(rp, pi)` binning on a cartesian mesh, with any weights, spins, splits and
-edges. Everything else — `theta` and `k` axes, `rp` or `pi` in any other
-combination, the angular mesh — goes to the generic path in
+edges, and `theta` binning on an angular mesh, as bins in the distance
+`2 sin(theta / 2)` between the points on the unit sphere. Everything else — `k` axes, `rp`, `pi` or `theta` in any other
+combination, `theta` bins with a selection in `s` — goes to the generic path in
 [src/count2.cpp](src/count2.cpp), whose one sweep bins and weights the pairs
 along any axes. It leaves to the scalar code of the CUDA backend
 (`include/weight2.h`) only the few pairs so close to the edge of a bin that
@@ -186,7 +187,7 @@ and precision axes.
 
 ## Scope
 
-Covered: `s`, `(s, mu)` and `(rp, pi)` binning; linear, log and arbitrary edges; every
+Covered: `s`, `theta`, `(s, mu)` and `(rp, pi)` binning; linear, log and arbitrary edges; every
 LOS (`z`, `x`, `y`, midpoint, firstpoint, endpoint); periodic and
 non-periodic; `float`/`double`; per-object weights;
 spin/shear (galaxy-shear and shear-shear channels), bitwise (PIP),
@@ -203,10 +204,9 @@ through the `set_legendre` shared with CUDA. Pair selections on `s` and
 `theta` are masks on the vector of pairs.
 
 Covered by the generic path: every remaining
-binning variable (`theta`, `rp`, `pi`, `k`) in any combination and order the
+binning variable (`theta` with another one, `rp`, `pi`, `k`) in any combination and order the
 `BinAttrs` constructor accepts, including `(k, pole)`, with the Bessel functions
-of the shared `get_bessel`; the angular mesh, whose `(cos theta, phi)`
-candidate window is a port of `set_angular_bounds`; and the weights, spins and
+of the shared `get_bessel`; and the weights, spins and
 splits of these requests, the splits adding the leading `3 * nsplits` (or
 `nsplits * nsplits`) output axis. The mesh it walks is the
 CUDA one — same cell index, same `meshsize` from `MeshAttrs`, and the same

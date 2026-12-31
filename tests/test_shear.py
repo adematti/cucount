@@ -83,7 +83,7 @@ def test(backend='numpy', write=False):
 
     # gg
     particles = [create_cucount_particles(catalog, with_spin=False) for catalog in catalogs]
-    counts_ref = counts = count2(*particles, battrs=battrs)['weight']
+    counts_ref = counts = counts_gg = count2(*particles, battrs=battrs)['weight']
     fn = dirname / 'counts_gg.txt'
     if write: np.savetxt(fn, counts)
     else: counts_ref = np.loadtxt(fn)
@@ -94,6 +94,8 @@ def test(backend='numpy', write=False):
                 create_cucount_particles(catalogs[1], with_spin=True)]
     wattrs = WeightAttrs(spin=(0, 2))
     counts = count2(*particles, battrs=battrs, wattrs=wattrs)
+    # The pair weights, those of the counts without spin
+    assert np.allclose(counts.pop('weight'), counts_gg)
     counts_ref = counts = np.column_stack(list(counts.values()))
     fn = dirname / 'counts_gs.txt'
     if write: np.savetxt(fn, counts)
@@ -106,6 +108,7 @@ def test(backend='numpy', write=False):
     particles = [create_cucount_particles(catalog, with_spin=True) for catalog in catalogs]
     wattrs = WeightAttrs(spin=(2, 2))
     counts = count2(*particles, battrs=battrs, wattrs=wattrs)
+    assert np.allclose(counts.pop('weight'), counts_gg)
     counts_ref = counts = np.column_stack(list(counts.values()))
     fn = dirname / 'counts_ss.txt'
     if write: np.savetxt(fn, counts)
@@ -145,6 +148,7 @@ def test_treecorr(dec):
     counts = count2(particles[0], particles_with_spin[1], battrs=battrs, wattrs=WeightAttrs(spin=(0, 2)))
     check(counts['weight_plus'], ng.xi * ng.weight, ng.weight)
     check(counts['weight_cross'], ng.xi_im * ng.weight, ng.weight)
+    check(counts['weight'], ng.weight, ng.weight)
 
     gg = treecorr.GGCorrelation(**config)
     gg.process(*treecorr_catalogs)
@@ -153,6 +157,7 @@ def test_treecorr(dec):
     # cross of particle 1 times plus of particle 2
     check(counts['weight_plus_cross'], (gg.xip_im + gg.xim_im) / 2. * gg.weight, gg.weight)
     check(counts['weight_cross_cross'], (gg.xip - gg.xim) / 2. * gg.weight, gg.weight)
+    check(counts['weight'], gg.weight, gg.weight)
 
 
 if __name__ == '__main__':

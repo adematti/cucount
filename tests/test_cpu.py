@@ -602,12 +602,12 @@ def _spin_setup(mode, ndim, seeds=(1, 2), spins=(2, 2)):
     if s2:
         p2, x2 = _spin_projection(pos1, pos2, e2, spins[1], 2)
     if s1 and s2:
-        names = ['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross']
-        wmats = [w * p1 * p2, w * x1 * p2, w * x1 * x2]
+        names = ['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross', 'weight']
+        wmats = [w * p1 * p2, w * x1 * p2, w * x1 * x2, w]
     elif s1:
-        names, wmats = ['weight_plus', 'weight_cross'], [w * p1, w * x1]
+        names, wmats = ['weight_plus', 'weight_cross', 'weight'], [w * p1, w * x1, w]
     else:
-        names, wmats = ['weight_plus', 'weight_cross'], [w * p2, w * x2]
+        names, wmats = ['weight_plus', 'weight_cross', 'weight'], [w * p2, w * x2, w]
     want = _brute_multi(pos1, pos2, wmats, sedges,
                         muedges if ndim == 2 else None)
     kw = dict(battrs=battrs, mattrs=mattrs, wattrs=wattrs)
@@ -629,7 +629,7 @@ def test_spin_matches_brute_force(mode, ndim, spins):
 @pytest.mark.parametrize('backend', ['cpu', pytest.param('cuda', marks=needs_cuda)])
 @pytest.mark.parametrize('axis', ['s', 'theta'])
 def test_spin_of_self_pairs(axis, backend):
-    """The pairs of a particle with itself have a position angle of 0: on the CPU, in the kernel (s) and the generic path (theta)."""
+    """The pairs of a particle with itself have a position angle of 0."""
     positions, weights, spins = _unit_catalog(3)
     particles = Particles(positions, weights, spin_values=spins)
     # On the sphere, s = 2 sin(theta / 2)
@@ -640,9 +640,32 @@ def test_spin_of_self_pairs(axis, backend):
     plus1, cross1 = _spin_projection(positions, positions, spins, 2, 1)
     plus2, cross2 = _spin_projection(positions, positions, spins, 2, 2)
     pair_weights = weights[:, None] * weights[None, :]
-    want = _brute_multi(positions, positions, [pair_weights * plus1 * plus2, pair_weights * cross1 * plus2, pair_weights * cross1 * cross2], edges)
-    for name, reference in zip(['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross'], want):
+    want = _brute_multi(positions, positions, [pair_weights * plus1 * plus2, pair_weights * cross1 * plus2, pair_weights * cross1 * cross2, pair_weights], edges)
+    for name, reference in zip(['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross', 'weight'], want):
         assert np.allclose(got[name], reference, rtol=1e-9, atol=1e-12 * np.abs(want[0]).max()), name
+
+
+@pytest.mark.parametrize('float32', [False, True])
+@pytest.mark.parametrize('spin', [2, 1])
+@pytest.mark.parametrize('axes', ['s', 'theta', 'smu', 'spole', 'rppi'])
+@pytest.mark.parametrize('splits', [None, 'jackknife', 'matrix'])
+def test_spin_auto_visits_pairs_once(axes, splits, spin, float32):
+    """The same catalogue twice, whose pairs are visited once, gives the counts of two equal catalogues."""
+    positions, weights, spins = _unit_catalog(4)
+    nsplits = 3
+    kwargs = dict(splits=np.arange(weights.size) % nsplits) if splits else {}
+    particles = Particles(positions, weights, spin_values=spins, **kwargs)
+    s, mu = np.linspace(0., 1.5, 11), np.linspace(-1., 1., 6)
+    battrs = {'s': dict(s=s), 'theta': dict(theta=np.linspace(0., 80., 11)), 'smu': dict(s=s, mu=(mu, 'z')),
+              'spole': dict(s=s, pole=(np.arange(5), 'z')), 'rppi': dict(rp=(s, 'z'), pi=(1.5 * mu, 'z'))}[axes]
+    kwargs = dict(battrs=BinAttrs(**battrs), wattrs=WeightAttrs(spin=(spin, spin)), backend='cpu', tuning=dict(float32=float32))
+    if splits: kwargs.update(spattrs=SplitAttrs(mode=splits, nsplits=nsplits))
+    got = count2(particles, particles, **kwargs)
+    want = count2(particles, particles.clone(), **kwargs)
+    assert list(got) == ['weight_plus_plus', 'weight_plus_cross', 'weight_cross_cross', 'weight']
+    for name in got:
+        assert np.any(want[name])
+        np.testing.assert_allclose(got[name], want[name], rtol=0., atol=(1e-4 if float32 else 1e-11) * np.abs(want['weight']).max(), err_msg=name)
 
 
 @needs_cuda
@@ -1138,6 +1161,34 @@ def test_theta_binning_matches_brute_force(los):
     assert np.allclose(got, want, rtol=1e-9, atol=0)
 
 
+@pytest.mark.parametrize('float32', [False, True])
+@pytest.mark.parametrize('nbins', [1, 5, 32, 33, 300])
+@pytest.mark.parametrize('axis', ['s', 'theta'])
+def test_number_of_edges(axis, nbins, float32):
+    """Irregular bins are found by comparing to all their edges, or for many bins by the cells of these edges."""
+    rng = np.random.default_rng(42)
+    positions1, positions2 = (rng.normal(size=(size, 3)) for size in (300, 400))
+    edges = {'s': 3., 'theta': 170.}[axis] * np.sort(np.append(rng.uniform(0., 1., nbins)**2, 0.))
+    if axis == 'theta': values = np.degrees(np.arccos((positions1 / np.linalg.norm(positions1, axis=-1)[:, None]) @ (positions2 / np.linalg.norm(positions2, axis=-1)[:, None]).T))
+    else: values = np.linalg.norm(positions1[:, None] - positions2, axis=-1)
+    got = count2(Particles(positions1), Particles(positions2), battrs=BinAttrs(**{axis: edges}), backend='cpu', tuning=dict(float32=float32))['weight']
+    want = np.histogram(values, bins=edges)[0]
+    assert want.sum() > 1000
+    # In single precision, a pair can be on the other side of an edge
+    assert np.abs(got - want).sum() <= (10 if float32 else 0)
+
+
+def test_theta_of_particle_at_origin():
+    """A particle at the origin has no angle: it is in no bin, and the other particles stay in theirs."""
+    positions = _unit_catalog(3)[0]
+    battrs = BinAttrs(theta=np.linspace(0., 180., 7))
+    # The default mesh is not defined with such a particle
+    kwargs = dict(battrs=battrs, mattrs=MeshAttrs(Particles(positions), battrs=battrs, backend='cpu'), backend='cpu')
+    want = count2(Particles(positions), Particles(positions), **kwargs)['weight']
+    got = count2(Particles(np.append(positions, np.zeros((1, 3)), axis=0)), Particles(positions), **kwargs)['weight']
+    np.testing.assert_array_equal(got, want)
+
+
 def test_auto_counts_from_theta_zero():
     """cucount.types.count2 on one catalogue counts it against itself, then
     subtracts the self pairs from the bin holding theta = 0. That needs every
@@ -1231,7 +1282,7 @@ def test_kernel_weights_match_generic_path(weighting, los, same):
 
 @pytest.mark.parametrize('weighting', ['pip', 'angular', 'negative', 'spin', 'jackknife', 'matrix', 'everything'])
 def test_theta_bins_match_kernel_theta_selections(weighting):
-    """The counts of the generic path in bins of theta are those of the (s, ) kernel with a selection of each bin, summed over s."""
+    """The counts in bins of theta are those of the (s, ) kernel on a cartesian mesh with a selection of each bin, summed over s."""
     rng = np.random.default_rng(47)
     size, nsplits = 600, 3
     everything = weighting == 'everything'

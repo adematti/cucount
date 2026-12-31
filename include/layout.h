@@ -16,13 +16,13 @@
 #include "common.h"
 
 
-// The named weight channels of a pair count: one without spin, (plus, cross)
-// with one spinning catalogue, (plus plus, plus cross, cross cross) with two.
+// The named weight channels of a pair count: (plus, cross) with one spinning catalogue,
+// (plus plus, plus cross, cross cross) with two, then in all cases the weight without spin.
 inline std::vector<std::string> get_count2_weight_names(const IndexValue& index_value1,
                                                         const IndexValue& index_value2) {
     const bool with_spin1 = index_value1.size_spin > 0, with_spin2 = index_value2.size_spin > 0;
-    if (with_spin1 && with_spin2) return {"weight_plus_plus", "weight_plus_cross", "weight_cross_cross"};
-    if (with_spin1 || with_spin2) return {"weight_plus", "weight_cross"};
+    if (with_spin1 && with_spin2) return {"weight_plus_plus", "weight_plus_cross", "weight_cross_cross", "weight"};
+    if (with_spin1 || with_spin2) return {"weight_plus", "weight_cross", "weight"};
     return {"weight"};
 }
 

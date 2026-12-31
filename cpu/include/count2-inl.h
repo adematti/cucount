@@ -168,88 +168,127 @@ HWY_INLINE hn::Vec<D> BitwiseFactor(D d, const BitwiseTable<hn::TFromD<D>>& tabl
                           factor * hn::GatherIndex(d, inverse_correction, LoadActive<Partial>(di, &mesh2.nbits[i2], nactive)));
 }
 
+// The cells of EdgeCells (cpu/include/count2.h) of a vector of x.
+template <class D>
+HWY_INLINE hn::Vec<hn::RebindToSigned<D>> GetEdgeCell(D d, const EdgeCells<hn::TFromD<D>>& cells, hn::Vec<D> x) {
+    const hn::RebindToUnsigned<D> du;
+    const hn::RebindToSigned<D> di;
+    const auto bits = hn::BitCast(du, hn::Max(x, hn::Set(d, cells.x_min)));
+    return hn::Min(hn::BitCast(di, hn::ShiftRightSame(bits - hn::Set(du, cells.bits_min), cells.shift)),
+                   hn::Set(di, static_cast<hn::TFromD<decltype(di)>>(cells.npassed.size() - 1)));
+}
+
 // lookup_angular_weight (include/cmath.h) at costheta, less kCosThetaOrigin,
 // for the lanes of counted: 1 for the others, and outside the table.
 template <class D>
 HWY_INLINE hn::Vec<D> AngularFactor(D d, const AngularTable<hn::TFromD<D>>& table, hn::Vec<D> costheta, hn::Mask<D> counted) {
     using Float = hn::TFromD<D>;
-    const hn::RebindToUnsigned<D> du;
     const hn::RebindToSigned<D> di;
-    using SignedIndex = hn::TFromD<decltype(di)>;
     const auto one = hn::Set(d, Float(1));
     const auto tabulated = hn::And(counted, hn::And(hn::Ge(costheta, hn::Set(d, table.lo)), hn::Le(costheta, hn::Set(d, table.hi))));
     if (hn::AllFalse(d, tabulated)) return one;
-    const auto x = hn::Max(hn::Set(d, AngularTable<Float>::x_origin) - costheta, hn::Set(d, table.x_min));
-    const auto cell = hn::Min(hn::BitCast(di, hn::ShiftRightSame(hn::BitCast(du, x) - hn::Set(du, table.bits_min), table.shift)),
-                              hn::Set(di, static_cast<SignedIndex>(table.first_bin.size() - 1)));
-    auto bin = hn::GatherIndex(di, table.first_bin.data(), cell);
+    auto bin = hn::GatherIndex(di, table.cells.npassed.data(), GetEdgeCell(d, table.cells, hn::Set(d, AngularTable<Float>::x_origin) - costheta));
     // A true lane is all ones, -1 as an integer.
-    for (size_t iedge = 0; iedge < table.ncompared; ++iedge)
+    for (size_t iedge = 0; iedge < table.cells.ncompared; ++iedge)
         bin = bin - hn::BitCast(di, hn::VecFromMask(d, hn::Ge(costheta, hn::GatherIndex(d, table.edges.data() + 1, bin))));
     const auto factor = hn::GatherIndex(d, table.weight.data(), bin)
                         + hn::GatherIndex(d, table.slope.data(), bin) * (costheta - hn::GatherIndex(d, table.edges.data(), bin));
     return hn::IfThenElse(tabulated, factor, one);
 }
 
-// project_spin (include/cmath.h) for a vector of particles at (x, y, z) on the
-// unit sphere, with components (e1, e2), on the directions (dx, dy, dz).
+// The spins of a vector of particles: their positions on the unit sphere, their
+// components, and the order of the spin, 0 for particles without.
 template <class D>
-HWY_INLINE void ProjectSpin(D d, hn::Vec<D> x, hn::Vec<D> y, hn::Vec<D> z, hn::Vec<D> dx, hn::Vec<D> dy, hn::Vec<D> dz,
-                            int spin, hn::Vec<D> e1, hn::Vec<D> e2, hn::Vec<D>& plus, hn::Vec<D>& cross) {
-    const auto zero = hn::Zero(d), one = hn::Set(d, hn::TFromD<D>(1));
-    auto cos_spin = one, sin_spin = zero;
-    if (spin) {
-        const auto rho2 = x * x + y * y;
-        const auto east = x * dy - y * dx;
-        const auto north = rho2 * dz - z * (x * dx + y * dy);
-        const auto norm2 = north * north + east * east;
-        // Without position angle: 0.
-        const auto undefined = hn::And(hn::Eq(norm2, zero), hn::Gt(rho2, zero));
-        const bool even = (spin % 2 == 0);
-        const auto inverse_norm = one / hn::IfThenElse(undefined, one, even ? norm2 : hn::Sqrt(norm2));
-        const auto cos_step = hn::IfThenElse(undefined, one, (even ? north * north - east * east : north) * inverse_norm);
-        const auto sin_step = hn::IfThenZeroElse(undefined, (even ? hn::Set(d, hn::TFromD<D>(2)) * north * east : east) * inverse_norm);
-        const int nsteps = even ? spin / 2 : spin;
-        cos_spin = cos_step;
-        sin_spin = sin_step;
-        for (int istep = 1; istep < nsteps; ++istep) {
+struct SpinParticles {
+    hn::Vec<D> x, y, z, e1, e2;
+    int spin = 0;
+};
+
+// Those of the vector of particles from i, and lanes times that of particle i.
+template <bool Partial, class D>
+HWY_INLINE SpinParticles<D> LoadSpins(D d, const VectorMesh<hn::TFromD<D>>& mesh, size_t i, int spin, size_t nactive) {
+    if (mesh.e1.empty()) return {hn::Zero(d), hn::Zero(d), hn::Zero(d), hn::Zero(d), hn::Zero(d), 0};
+    const auto load = [&](const auto& column) HWY_ATTR { return LoadActive<Partial>(d, &column[i], nactive); };
+    return {load(mesh.sx), load(mesh.sy), load(mesh.sz), load(mesh.e1), load(mesh.e2), spin};
+}
+
+template <class D>
+HWY_INLINE SpinParticles<D> SetSpin(D d, const VectorMesh<hn::TFromD<D>>& mesh, size_t i, int spin) {
+    if (mesh.e1.empty()) return {hn::Zero(d), hn::Zero(d), hn::Zero(d), hn::Zero(d), hn::Zero(d), 0};
+    return {hn::Set(d, mesh.sx[i]), hn::Set(d, mesh.sy[i]), hn::Set(d, mesh.sz[i]), hn::Set(d, mesh.e1[i]), hn::Set(d, mesh.e2[i]), spin};
+}
+
+// project_spin (include/cmath.h) for a vector of particles, on the directions (dx, dy, dz): plus and
+// cross times the norm returned, for one division to serve both particles of a pair.
+template <class D>
+HWY_INLINE hn::Vec<D> ProjectSpin(D d, const SpinParticles<D>& particles, hn::Vec<D> dx, hn::Vec<D> dy, hn::Vec<D> dz, hn::Vec<D>& plus, hn::Vec<D>& cross) {
+    const auto one = hn::Set(d, hn::TFromD<D>(1));
+    const auto rho2 = particles.x * particles.x + particles.y * particles.y;
+    const auto east = particles.x * dy - particles.y * dx;
+    const auto north = rho2 * dz - particles.z * (particles.x * dx + particles.y * dy);
+    const auto north2 = north * north, east2 = east * east;
+    // Without position angle: 0.
+    const auto undefined = hn::And(hn::Eq(north2 + east2, hn::Zero(d)), hn::Gt(rho2, hn::Zero(d)));
+    const auto norm2 = hn::IfThenElse(undefined, one, north2 + east2);
+    // The cosine and sine of twice the angle, times norm2: those of a spin 2, that of shears.
+    auto cos_spin = hn::IfThenElse(undefined, one, north2 - east2);
+    auto sin_spin = (north + north) * east;
+    auto norm = norm2;
+    if (HWY_UNLIKELY(particles.spin != 2)) {
+        const bool even = (particles.spin % 2 == 0);
+        const auto inverse_norm = one / (even ? norm2 : hn::Sqrt(norm2));
+        const auto cos_step = (even ? cos_spin : hn::IfThenElse(undefined, one, north)) * inverse_norm;
+        const auto sin_step = (even ? sin_spin : east) * inverse_norm;
+        cos_spin = norm = one;
+        sin_spin = hn::Zero(d);
+        for (int istep = 0; istep < (even ? particles.spin / 2 : particles.spin); ++istep) {
             const auto cos_next = cos_spin * cos_step - sin_spin * sin_step;
             sin_spin = sin_spin * cos_step + cos_spin * sin_step;
             cos_spin = cos_next;
         }
     }
-    plus = hn::Neg(e1 * cos_spin + e2 * sin_spin);
-    cross = e1 * sin_spin - e2 * cos_spin;
+    plus = hn::Neg(particles.e1 * cos_spin + particles.e2 * sin_spin);
+    cross = particles.e1 * sin_spin - particles.e2 * cos_spin;
+    return norm;
 }
 
-// set_spin_weights (include/cmath.h) for particle i1 of mesh1 with the
-// particles of mesh2 from i2: the weights of the channels, of lanes each, one
-// after the other. Returns their number, 1 without spin.
-template <bool Partial, class D>
-HWY_INLINE size_t SetSpinWeights(D d, hn::Vec<D> pair_weight, const VectorMesh<hn::TFromD<D>>& mesh1, size_t i1, int spin_order1,
-                                 const VectorMesh<hn::TFromD<D>>& mesh2, size_t i2, int spin_order2, size_t nactive, hn::TFromD<D>* channels) {
-    const size_t lanes = hn::Lanes(d);
-    const bool with_spin1 = !mesh1.e1.empty(), with_spin2 = !mesh2.e1.empty();
-    if (!with_spin1 && !with_spin2) {
-        hn::Store(pair_weight, d, channels);
-        return 1;
+// set_spin_weights (include/cmath.h) for a vector of pairs, of directions (dx, dy, dz) on the unit
+// sphere: the weights of the MAX_NWEIGHT channels, zero for those beyond the number of
+// channels, returned. weights_swapped are those of the same pairs with their particles
+// swapped, for two spins of the same order.
+template <class D>
+HWY_INLINE size_t SetSpinWeights(D d, hn::Vec<D> pair_weight, const SpinParticles<D>& particles1, const SpinParticles<D>& particles2,
+                                 hn::Vec<D> dx, hn::Vec<D> dy, hn::Vec<D> dz, hn::Vec<D> (&weights)[MAX_NWEIGHT], hn::Vec<D> (&weights_swapped)[MAX_NWEIGHT]) {
+    size_t nchannels = 1;
+    weights[0] = pair_weight;
+    weights[1] = weights[2] = weights[3] = hn::Zero(d);
+    if (particles1.spin && particles2.spin) {
+        hn::Vec<D> plus1, cross1, plus2, cross2;
+        const auto norm1 = ProjectSpin(d, particles1, dx, dy, dz, plus1, cross1);
+        const auto norm2 = ProjectSpin(d, particles2, dx, dy, dz, plus2, cross2);
+        // In single precision, the product of the norms of the closest pairs could underflow.
+        const auto weight = (sizeof(hn::TFromD<D>) == sizeof(double)) ? pair_weight / (norm1 * norm2) : pair_weight / norm1 / norm2;
+        const auto weighted_cross1 = weight * cross1;
+        weights[0] = weight * plus1 * plus2;
+        weights[1] = weighted_cross1 * plus2;
+        weights[2] = weighted_cross1 * cross2;
+        weights[3] = pair_weight;
+        weights_swapped[0] = weights[0];
+        weights_swapped[1] = weight * plus1 * cross2;
+        weights_swapped[2] = weights[2];
+        weights_swapped[3] = pair_weight;
+        return 4;
     }
-    auto plus1 = hn::Zero(d), cross1 = hn::Zero(d), plus2 = hn::Zero(d), cross2 = hn::Zero(d);
-    const auto sx1 = hn::Set(d, mesh1.sx[i1]), sy1 = hn::Set(d, mesh1.sy[i1]), sz1 = hn::Set(d, mesh1.sz[i1]);
-    const auto sx2 = LoadActive<Partial>(d, &mesh2.sx[i2], nactive), sy2 = LoadActive<Partial>(d, &mesh2.sy[i2], nactive), sz2 = LoadActive<Partial>(d, &mesh2.sz[i2], nactive);
-    const auto dsx = sx2 - sx1, dsy = sy2 - sy1, dsz = sz2 - sz1;
-    if (with_spin1) ProjectSpin(d, sx1, sy1, sz1, dsx, dsy, dsz, spin_order1, hn::Set(d, mesh1.e1[i1]), hn::Set(d, mesh1.e2[i1]), plus1, cross1);
-    if (with_spin2)
-        ProjectSpin(d, sx2, sy2, sz2, dsx, dsy, dsz, spin_order2, LoadActive<Partial>(d, &mesh2.e1[i2], nactive), LoadActive<Partial>(d, &mesh2.e2[i2], nactive), plus2, cross2);
-    if (with_spin1 && with_spin2) {
-        hn::Store(pair_weight * plus1 * plus2, d, channels);
-        hn::Store(pair_weight * cross1 * plus2, d, channels + lanes);
-        hn::Store(pair_weight * cross1 * cross2, d, channels + 2 * lanes);
-        return 3;
+    if (particles1.spin || particles2.spin) {
+        hn::Vec<D> plus, cross;
+        const auto weight = pair_weight / ProjectSpin(d, particles1.spin ? particles1 : particles2, dx, dy, dz, plus, cross);
+        weights[0] = weight * plus;
+        weights[1] = weight * cross;
+        weights[2] = pair_weight;
+        nchannels = 3;
     }
-    hn::Store(pair_weight * (with_spin1 ? plus1 : plus2), d, channels);
-    hn::Store(pair_weight * (with_spin1 ? cross1 : cross2), d, channels + lanes);
-    return 2;
+    for (size_t ichannel = 0; ichannel < MAX_NWEIGHT; ++ichannel) weights_swapped[ichannel] = weights[ichannel];
+    return nchannels;
 }
 
 }  // namespace HWY_NAMESPACE

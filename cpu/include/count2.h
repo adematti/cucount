@@ -4,9 +4,10 @@
 // which the triplet counts take too.
 //
 // count2_kernel is the Highway kernel for the shapes worth a kernel of their
-// own -- s, (s, mu), (s, pole) and (rp, pi) binning on a cartesian mesh.
+// own -- s, (s, mu), (s, pole) and (rp, pi) binning on a cartesian mesh, and theta
+// binning on an angular one, as bins in the distance between the points on the unit sphere.
 // count2_generic is the generic path serving everything else the CUDA backend
-// accepts (the other combinations of the axes, the angular mesh): a vectorised sweep
+// accepts (the other combinations of the axes): a vectorised sweep
 // bins and weights the pairs, and leaves those near the edge of a bin to the scalar
 // code of the CUDA backend (include/weight2.h). count2 says which one a request takes.
 //
@@ -57,7 +58,7 @@ struct Count2Args {
 
     int nthreads = 1;
 
-    // nweights * spattrs.size * battrs.size accumulators, channel-major, the
+    // nchannels * spattrs.size * battrs.size accumulators, channel-major, the
     // layout get_count2_layout describes. Zeroed by the caller.
     double* out = nullptr;
 
@@ -97,6 +98,55 @@ struct Config {
     ScatterKind scatter = ScatterKind::Scalar;
 };
 
+// The number of edges a value has passed, without a search, for x a positive monotonic function
+// of the value. The exponent and leading mantissa bits of x pick a cell: the edges of the cells
+// before it are all passed, and those of the cell, ncompared at most, are left to compare.
+template <class Float>
+struct EdgeCells {
+    using Word = std::conditional_t<sizeof(Float) == sizeof(uint64_t), uint64_t, uint32_t>;
+    using Index = std::make_signed_t<Word>;
+    std::vector<Index> npassed;  // by cell
+    size_t ncompared = 0;
+    Float x_min = 0;  // of the first cell, which takes the values below too
+    Word bits_min = 0;
+    int shift = 0;
+
+    static Word get_bits(Float x) {
+        Word bits;
+        std::memcpy(&bits, &x, sizeof(Float));
+        return bits;
+    }
+
+    // As the kernel computes it from vectors (GetEdgeCell, cpu/include/count2-inl.h).
+    size_t get_cell(Float x) const {
+        return std::min(static_cast<size_t>((get_bits(std::max(x, x_min)) - bits_min) >> shift), npassed.size() - 1);
+    }
+
+    // The cells from x_min to x_max. With descending, the values pass the edges from the largest x to the smallest.
+    void set(const std::vector<Float>& x_edges, Float p_x_min, Float x_max, bool descending) {
+        x_min = p_x_min;
+        bits_min = get_bits(x_min);
+        // The coarsest cells with one edge each, or of 4096 cells at most.
+        for (int nmantissa = 0; nmantissa <= 12; ++nmantissa) {
+            const int finer_shift = std::numeric_limits<Float>::digits - 1 - nmantissa;
+            const size_t ncells = static_cast<size_t>((get_bits(x_max) - bits_min) >> finer_shift) + 1;
+            if (nmantissa && ncells > 4096) break;
+            shift = finer_shift;
+            npassed.assign(ncells, 0);
+            std::vector<size_t> nedges(ncells, 0);
+            for (const Float x : x_edges) ++nedges[get_cell(x)];
+            ncompared = *std::max_element(nedges.begin(), nedges.end());
+            Index total = 0;
+            for (size_t i = 0; i < ncells; ++i) {
+                const size_t icell = descending ? ncells - 1 - i : i;
+                npassed[icell] = total;
+                total += static_cast<Index>(nedges[icell]);
+            }
+            if (ncompared <= 1) break;
+        }
+    }
+};
+
 // Bin edges held in the working precision.
 //
 // Only BIN_LIN needs s itself; BIN_LOG and BIN_CUSTOM are evaluated against
@@ -104,6 +154,9 @@ struct Config {
 // the squared edges for those two, and is left empty for the mu axis.
 template <class Float>
 struct BinSpec {
+    // The most bins found by comparing to the edges one by one: beyond, through cells.
+    static constexpr size_t kMaxLadder = 32;
+    EdgeCells<Float> cells;  // of s^2
     std::vector<Float> sq;
     std::vector<Float> edges;  // of a mu or pi axis that is not linear, else empty
     Float lo = 0, hi = 0;
@@ -127,6 +180,12 @@ struct BinSpec {
             sq_lo = sq.front();
             sq_hi = sq.back();
         }
+    }
+
+    void set_cells() {
+        const Float first = *std::upper_bound(sq.begin(), sq.end(), Float(0));  // the first positive edge
+        cells.set(std::vector<Float>(sq.begin() + 1, sq.end() - 1), first / 2, sq_hi, /*descending=*/false);
+        sq.back() = std::numeric_limits<Float>::infinity();  // the index stops at the last bin
     }
 };
 
@@ -168,35 +227,13 @@ struct BitwiseTable {
 // The 1D angular upweight (lookup_angular_weight, include/cmath.h) against
 // value = cos(theta) - kCosThetaOrigin: in a bin along edges, weight plus slope
 // times the distance to its lower edge.
-//
-// The bin is found without a search. The exponent and leading mantissa bits of
-// 1 - cos(theta), a decreasing function of cos(theta), pick a cell; the edges
-// of the cells after it are all passed, and those of the cell, ncompared at
-// most, are compared to the value.
 template <class Float>
 struct AngularTable {
-    using Word = std::conditional_t<sizeof(Float) == sizeof(uint64_t), uint64_t, uint32_t>;
-    using Index = std::make_signed_t<Word>;
     std::vector<Float> edges, weight, slope;  // the last edge is infinite: the index stops at the last bin
     Float lo = 0, hi = 0;  // the range of the table, bounds included
-    std::vector<Index> first_bin;  // of each cell
-    size_t ncompared = 0;
-    Float x_min = 0;
-    Word bits_min = 0;
-    int shift = 0;
+    EdgeCells<Float> cells;  // of 1 - cos(theta) = x_origin - value
 
     static constexpr Float x_origin = static_cast<Float>(1. - kCosThetaOrigin<Float>);
-
-    static Word get_bits(Float x) {
-        Word bits;
-        std::memcpy(&bits, &x, sizeof(Float));
-        return bits;
-    }
-
-    // As the kernel computes it from vectors.
-    size_t get_cell(Float value) const {
-        return std::min(static_cast<size_t>((get_bits(std::max(x_origin - value, x_min)) - bits_min) >> shift), first_bin.size() - 1);
-    }
 
     // sep: the edges of the size bins, or without sep_is_edges the size points between which the weights are interpolated.
     void set(const double* sep, const double* weights, size_t size, bool sep_is_edges) {
@@ -206,33 +243,18 @@ struct AngularTable {
             weight.push_back(static_cast<Float>(weights[ibin]));
             slope.push_back(static_cast<Float>((sep_is_edges || width == 0.) ? 0. : (weights[ibin + 1] - weights[ibin]) / width));
         }
-        x_min = 2;
+        Float x_min = 2;
+        std::vector<Float> x_edges;
         for (size_t iedge = 0; iedge <= nbins; ++iedge) {
             edges.push_back(static_cast<Float>(sep[iedge] - kCosThetaOrigin<Float>));
             const Float x = x_origin - edges.back();
             if (x > 0) x_min = std::min(x_min, x / 2);
+            if (iedge > 0 && iedge < nbins) x_edges.push_back(x);
         }
         lo = edges.front();
         hi = edges.back();
         edges.back() = std::numeric_limits<Float>::infinity();
-        bits_min = get_bits(x_min);
-        // The coarsest cells with one edge each, or of 4096 cells at most.
-        for (int nmantissa = 0; nmantissa <= 12; ++nmantissa) {
-            const int finer_shift = std::numeric_limits<Float>::digits - 1 - nmantissa;
-            const size_t ncells = static_cast<size_t>((get_bits(Float(2)) - bits_min) >> finer_shift) + 1;
-            if (nmantissa && ncells > 4096) break;
-            shift = finer_shift;
-            first_bin.assign(ncells, 0);
-            std::vector<size_t> nedges(ncells, 0);
-            for (size_t iedge = 1; iedge < nbins; ++iedge) ++nedges[get_cell(edges[iedge])];
-            ncompared = *std::max_element(nedges.begin(), nedges.end());
-            Index npassed = 0;
-            for (size_t icell = ncells; icell-- > 0;) {
-                first_bin[icell] = npassed;
-                npassed += static_cast<Index>(nedges[icell]);
-            }
-            if (ncompared <= 1) break;
-        }
+        cells.set(x_edges, x_min, Float(2), /*descending=*/true);
     }
 };
 
@@ -315,8 +337,12 @@ struct Count2KernelArgs {
     // Whether the pairs (i, j) and (j, i) are both in the request, i.e. the
     // first catalog (summed over the devices) is the second one. Each pair of
     // particles in different cells is then visited once and counted in both
-    // orders. The counts are the same; requests with spin ignore it.
+    // orders. The counts are the same.
     bool symmetric = false;
+
+    // Whether the positions are on the unit sphere (theta bins, sedges being
+    // the distances between the points on the sphere).
+    bool on_sphere = false;
 
     // The mesh, exactly as the CUDA backend receives it: the kernel buckets the
     // particles into its cells and sweeps the window of cells of
@@ -327,10 +353,12 @@ struct Count2KernelArgs {
     Config config;
     int nthreads = 1;
 
-    // nweights * max(3 * nsplits, 1) * nsbins * nmubins accumulators, with
+    // The weight channels, get_count2_weight_names (include/layout.h).
+    size_t nchannels = 1;
+
+    // nchannels * max(3 * nsplits, 1) * nsbins * nmubins accumulators, with
     // nsplits * nsplits in place of 3 * nsplits for split_matrix
-    // (channel-major, matching the CUDA layout; nweights = 1 + one per side
-    // with spin), always double: the
+    // (channel-major, matching the CUDA layout), always double: the
     // point of float32 is twice the lanes through the geometry, not a narrower
     // accumulator.
     double* out = nullptr;

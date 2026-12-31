@@ -20,7 +20,7 @@ Spin counts take the two ellipticity components of each particle, ``Particles(..
 and ``WeightAttrs(spin=(spin1, spin2))``, 0 for a catalogue without spin. Each pair then
 contributes its weight times the components projected onto the frame of the separation,
 in channels named 'weight_plus', 'weight_cross' (one spinning catalogue) or 'weight_plus_plus',
-'weight_plus_cross', 'weight_cross_cross' (two). With (e1, e2) = |e| (cos 2 beta, sin 2 beta),
+'weight_plus_cross', 'weight_cross_cross' (two); 'weight' is that of the pairs. With (e1, e2) = |e| (cos 2 beta, sin 2 beta),
 beta the position angle of the major axis from north through east, a tangential ellipticity
 projects onto +|e|. TreeCorr's (g1, g2) are -(e1, e2).
 
@@ -114,8 +114,6 @@ halos = Particles([halos_ra, halos_dec], positions_type='rd')
 galaxies = Particles([galaxies_ra, galaxies_dec], positions_type='rd')
 randoms = Particles([randoms_ra, randoms_dec], positions_type='rd')
 sources = Particles([sources_ra, sources_dec], spin_values=ellipticities, positions_type='rd')
-# Particles with spin values always give the spin channels: the plain pair counts need them removed
-sources_without_spin = sources.clone(spin_values=None)
 
 theta_edges = np.geomspace(0.01, 0.5, 16)
 battrs = BinAttrs(theta=theta_edges)
@@ -134,12 +132,11 @@ w_theory = bin_average(lambda theta: np.exp(-theta**2 / (4. * sigma**2)) / (dens
 print(f'w(theta) in {time.time() - t0:.2f} s')
 
 t0 = time.time()
-# Galaxy-shear: the spin-(0, 2) channels, divided by the plain pair counts
+# Galaxy-shear: the spin-(0, 2) channels, divided by the pair counts, in channel 'weight'
 shear = {}
 for name, lenses in {'halos': halos, 'randoms': randoms}.items():
     spin_counts = count2(lenses, sources, wattrs=WeightAttrs(spin=(0, 2)), **kwargs)
-    pair_counts = count2(lenses, sources_without_spin, **kwargs)['weight']
-    shear[name] = np.array([spin_counts['weight_plus'], spin_counts['weight_cross']]) / pair_counts
+    shear[name] = np.array([spin_counts['weight_plus'], spin_counts['weight_cross']]) / spin_counts['weight']
 gamma_t, gamma_x = shear['halos'] - shear['randoms']
 gamma_t_theory = bin_average(lambda theta: gamma0 * np.exp(-theta**2 / (2. * theta0**2)), theta_edges, power=1)
 print(f'Galaxy-shear in {time.time() - t0:.2f} s')
@@ -147,9 +144,8 @@ print(f'Galaxy-shear in {time.time() - t0:.2f} s')
 t0 = time.time()
 # Shear-shear: (++, x+, xx) channels; xi_+ = <++> + <xx>, xi_- = <++> - <xx>
 spin_counts = count2(sources, sources, wattrs=WeightAttrs(spin=(2, 2)), **kwargs)
-pair_counts = count2(sources_without_spin, sources_without_spin, **kwargs)['weight']
-xi_plus = (spin_counts['weight_plus_plus'] + spin_counts['weight_cross_cross']) / pair_counts
-xi_minus = (spin_counts['weight_plus_plus'] - spin_counts['weight_cross_cross']) / pair_counts
+xi_plus = (spin_counts['weight_plus_plus'] + spin_counts['weight_cross_cross']) / spin_counts['weight']
+xi_minus = (spin_counts['weight_plus_plus'] - spin_counts['weight_cross_cross']) / spin_counts['weight']
 print(f'Shear-shear in {time.time() - t0:.2f} s')
 
 print(f'\n{"theta":>7} {"w":>8} {"theory":>8} {"gamma_t":>9} {"theory":>9} {"gamma_x":>9} {"xi_+":>10} {"xi_-":>10}')

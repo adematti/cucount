@@ -1243,7 +1243,8 @@ def count2(*particles: Particles, battrs: BinAttrs, wattrs: WeightAttrs=None, sa
     Returns
     -------
     result : dict
-        Output of the native count2 call. A dict of named arrays (e.g. weight, weight_plus, weight_cross, etc.).
+        Output of the native count2 call. A dict of named arrays: weight, preceded for particles with spin by
+        weight_plus, weight_cross (one spinning catalogue) or weight_plus_plus, weight_plus_cross, weight_cross_cross (two).
     """
     assert len(particles) == 2
     if wattrs is None: wattrs = WeightAttrs()

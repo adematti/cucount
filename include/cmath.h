@@ -628,9 +628,9 @@ CUCOUNT_HOST_DEVICE inline void get_leg_direction(const Float diff[3], Float r, 
 }
 
 
-// The weights of a pair, one per spin channel, from its weight before spin:
-// itself without spin; (plus, cross) for one spinning catalogue; (plus plus,
-// cross plus, cross cross) for two. spin1 and spin2 are the (e1, e2)
+// The weights of a pair, one per channel, from its weight before spin:
+// (plus, cross) for one spinning catalogue, (plus plus, cross plus, cross cross)
+// for two, then in all cases the weight before spin. spin1 and spin2 are the (e1, e2)
 // components of each particle, null for a catalogue without spin; the
 // positions on the unit sphere are read only with one. Each spin is projected
 // at its own particle, on the direction from particle 1 to particle 2 of the
@@ -649,17 +649,20 @@ CUCOUNT_HOST_DEVICE inline size_t set_spin_weights(double pair_weight, const Flo
         weight[0] = pair_weight * splus1 * splus2;
         weight[1] = pair_weight * scross1 * splus2;
         weight[2] = pair_weight * scross1 * scross2;
-        return 3;
+        weight[3] = pair_weight;
+        return 4;
     }
     if (spin1) {
         weight[0] = pair_weight * splus1;
         weight[1] = pair_weight * scross1;
-        return 2;
+        weight[2] = pair_weight;
+        return 3;
     }
     if (spin2) {
         weight[0] = pair_weight * splus2;
         weight[1] = pair_weight * scross2;
-        return 2;
+        weight[2] = pair_weight;
+        return 3;
     }
     weight[0] = pair_weight;
     return 1;
