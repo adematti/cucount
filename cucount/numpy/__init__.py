@@ -1312,9 +1312,11 @@ def _count_grouped(count, *particles, gattrs, **kwargs):
             raise ValueError(f'the particles can only be grouped for counts in bins of theta, s or rp, without k, got {list(edges)}')
         # The smallest separations of each bin, and the largest that the selections of the particles to group leave
         separations[leg] = {name: edges[name][:, 0]}
-        for other_leg in ['', '12', '13', '23']:
+        # With a close pair, the two other legs bound the particle outside of it
+        other_legs = [leg] if close_pair is None else [other_leg for other_leg in ['12', '13', '23'] if other_leg != ''.join(map(str, close_pair))]
+        for other_leg in other_legs:
             sattrs = kwargs.get(f'sattrs{other_leg}', None)
-            if sattrs is None or (close_pair is None and other_leg != leg) or other_leg == ''.join(map(str, close_pair or ())): continue
+            if sattrs is None: continue
             for name, limit in zip(sattrs.varnames, sattrs.max):
                 if name in ['theta', 's', 'rp', 'pi'] and limit < (180. if name == 'theta' else np.inf):
                     separations[leg][name] = np.minimum(separations[leg].get(name, np.inf), limit)

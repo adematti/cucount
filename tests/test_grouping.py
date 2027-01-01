@@ -319,6 +319,25 @@ def test_min_size(caplog):
     np.testing.assert_allclose(count2(*particles, **kwargs, gattrs=GroupAttrs(fraction=0.3, min_size=10001))['weight'], exact, rtol=1e-12)
 
 
+def test_selection_bounds_the_cells(caplog):
+    """The upper limit of a selection bounds the side of the cells, as the separations of the bins do."""
+    rng = np.random.default_rng(10)
+    size, distance, fraction, theta_max = 40000, 800., 0.2, 3.
+    particles = Particles(np.column_stack([rng.uniform(distance, distance + 200., size), rng.uniform(-100., 100., (size, 2))]), np.ones(size))
+    kwargs = dict(battrs=BinAttrs(s=np.linspace(100., 150., 3)), backend='cpu')
+    sides = {}
+    for theta in [180., theta_max]:
+        caplog.clear()
+        sattrs = SelectionAttrs(theta=(0., theta))
+        with caplog.at_level(logging.INFO, logger='cucount'):
+            counts = count2(particles, particles, **kwargs, sattrs=sattrs, gattrs=GroupAttrs(fraction=fraction, min_size=1))['weight']
+        assert_grouped(caplog)
+        sides[theta] = max(float(side) for record in caplog.records for side in re.findall(r'groups in cells of ([\d.]+)', record.getMessage()))
+        np.testing.assert_allclose(counts, count2(particles, particles, **kwargs, sattrs=sattrs)['weight'], rtol=0.03)
+    assert sides[180.] == pytest.approx(fraction * 100.)
+    assert sides[theta_max] <= 1.001 * fraction * 2. * np.sin(np.radians(theta_max / 2.)) * distance
+
+
 def test_nothing_to_group():
     """No cell holds enough particles: the counts are exactly those of the particles."""
     particles = [catalog(seed)[::CLUMP] for seed in range(2)]
