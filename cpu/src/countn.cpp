@@ -225,24 +225,14 @@ void countn(const CountNArgs& args) {
     std::vector<Count3Leg> legs;
     for (size_t icatalog = 0; icatalog < ncatalogs; icatalog++) {
         int column[MMAX_SIZE][MMAX_SIZE][2];
+        plan.set_columns(column);
+        for (auto& column_ell : column)
+            for (auto& column_m : column_ell)
+                for (int& entry : column_m)
+                    if (entry >= 0) entry = static_cast<int>((icatalog * plan.nbins * plan.nharmonics() + static_cast<size_t>(entry)) * nprimaries);
         size_t bin_stride[MMAX_SIZE];
         std::fill(bin_stride, bin_stride + MMAX_SIZE, plan.nharmonics() * nprimaries);
-        const size_t first_column = icatalog * plan.nbins * plan.nharmonics();
-        for (int ell = 0; ell < MMAX_SIZE; ell++) {
-            for (int m = 0; m < MMAX_SIZE; m++) {
-                const bool used = plan.used[ell] && m <= ell;
-                column[ell][m][0] = used ? static_cast<int>((first_column + static_cast<size_t>(ell * ell + (m > 0 ? 2 * m - 1 : 0))) * nprimaries) : -1;
-                column[ell][m][1] = (used && m > 0) ? static_cast<int>((first_column + static_cast<size_t>(ell * ell + 2 * m)) * nprimaries) : -1;
-            }
-        }
-        Count3Leg leg = make_leg(args.attrs.mattrs2[icatalog], args.attrs.battrs, args.attrs.sattrs, args.attrs.veto, column, bin_stride, plan.ellmax + 1, plan.ellmax);
-        // From Pbar_ell^m cos(m phi), sin(m phi) to the real harmonics of the plan, normalised.
-        for (int ell = 0; ell < MMAX_SIZE; ell++) {
-            for (int m = 0; m <= ell; m++) {
-                const double norm = std::sqrt(static_cast<double>((m > 0 ? 2 : 1) * (2 * ell + 1))) * (m % 2 == 0 ? 1. : -1.);
-                for (double& coefficient : leg.power_coefficients[ell][m]) coefficient *= norm;
-            }
-        }
+        Count3Leg leg = make_leg(args.attrs.mattrs2[icatalog], args.attrs.battrs, args.attrs.sattrs, args.attrs.veto, column, bin_stride, plan.ellmax + 1, plan.ellmax, make_countn_recursion());
         // A pair at zero separation, such as a particle with itself, has no direction: it is left out.
         leg.s2_min = std::max(leg.s2_min, std::numeric_limits<double>::min());
         leg.mesh = std::make_shared<const VectorMesh<double>>(vector_mesh(meshes2[icatalog], leg.with_theta, args.nthreads));

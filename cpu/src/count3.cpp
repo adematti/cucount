@@ -674,7 +674,8 @@ void count3_gemm(const Count3Product* problems, size_t nproblems, const double* 
 
 
 Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const SelectionAttrs& sattrs, const SelectionAttrs& veto,
-                   const int (*column)[MMAX_SIZE][2], const size_t* bin_stride, int norders, int ellmax, size_t nsplits) {
+                   const int (*column)[MMAX_SIZE][2], const size_t* bin_stride, int norders, int ellmax,
+                   const Count3PbarRecursion& recursion, size_t nsplits) {
     Count3Leg leg;
     if (battrs.ndim == 0) return leg;
     leg.var = battrs.var[0];
@@ -720,7 +721,6 @@ Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const Select
                 leg.slot_stride.push_back(bin_stride[m]);
             }
     // Pbar_ell^m(mu) = rho^m times a polynomial of mu, by the recursion over ell.
-    const Count3PbarRecursion recursion = make_count3_pbar_recursion();
     double diagonal = 1.;
     for (int m = 0; m < MMAX_SIZE; m++) {
         if (m > 0) diagonal *= recursion.diagonal[m];
@@ -809,13 +809,14 @@ void count3(const Count3Args& args) {
         std::vector<double> hist2(nrows * ncols2), hist3(nrows * ncols3);
         std::vector<double> products(plan.size, 0.);
 
+        const Count3PbarRecursion recursion = make_count3_pbar_recursion();
         // The leg (1, 2) is not swept with the same legs.
         Count3Leg leg12;
         if (!batch.same_legs)
             leg12 = make_leg(args.attrs.mattrs2, args.attrs.battrs12, args.attrs.sattrs12, args.attrs.veto12,
-                             batch.column[0], batch.bin_stride[0], batch.norders, layout.ellmax1, nsplits);
+                             batch.column[0], batch.bin_stride[0], batch.norders, layout.ellmax1, recursion, nsplits);
         Count3Leg leg13 = make_leg(args.attrs.mattrs3, args.attrs.battrs13, args.attrs.sattrs13, args.attrs.veto13,
-                                   batch.column[1], batch.bin_stride[1], batch.norders, layout.ellmax2, nsplits);
+                                   batch.column[1], batch.bin_stride[1], batch.norders, layout.ellmax2, recursion, nsplits);
         // The SoA copies of the meshes the legs sweep, one for both on the same
         // mesh, with the positions on the sphere if either sweeps theta.
         const bool swept12 = !leg12.slot_column.empty(), swept13 = !leg13.slot_column.empty();

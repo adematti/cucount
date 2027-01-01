@@ -7,6 +7,7 @@
 #include <exception>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <pybind11/pybind11.h>
 
@@ -30,6 +31,18 @@ inline Particles ffi_particles(F64Buffer positions, F64Buffer values, const Inde
     return particles;
 }
 
+// The catalogues of a handler that takes any number of them, the positions and values of each.
+inline std::vector<Particles> ffi_catalogues(ffi::RemainingArgs args, const std::vector<IndexValue>& index_value) {
+    if (args.size() != 2 * index_value.size()) throw std::invalid_argument("cucount FFI call: each catalogue must have positions and values");
+    std::vector<Particles> particles;
+    for (size_t icatalogue = 0; icatalogue < index_value.size(); icatalogue++) {
+        const auto positions = args.get<F64Buffer>(2 * icatalogue), values = args.get<F64Buffer>(2 * icatalogue + 1);
+        if (!positions.has_value() || !values.has_value()) throw std::invalid_argument("cucount FFI call: the catalogues must be float64 arrays");
+        particles.push_back(ffi_particles(*positions, *values, index_value[icatalogue]));
+    }
+    return particles;
+}
+
 // The arguments of a handler after those binding already holds (the CUDA
 // stream): positions and values of each of ncatalogues catalogues, the counts
 // and the scratch buffer, then the request. The binding methods take rvalues only.
@@ -40,6 +53,12 @@ auto bind_count(Binding binding) {
     } else {
         return bind_count<ncatalogues - 1>(std::move(binding).template Arg<F64Buffer>().template Arg<F64Buffer>());
     }
+}
+
+// The same for any number of catalogues (ffi_catalogues).
+template <typename Binding>
+auto bind_count_catalogues(Binding binding) {
+    return bind_count<0>(std::move(binding).RemainingArgs());
 }
 
 // Decodes the request and runs body(request). An exception becomes an FFI

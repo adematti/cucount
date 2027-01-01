@@ -79,6 +79,15 @@ struct Count3Request {
     TargetName isa{};
 };
 
+// The settings of a countn call, with the layout of particles 1, then those of the catalogues of the legs.
+struct CountNRequest {
+    CountNAttrs attrs;
+    std::vector<IndexValue> index_value;
+    // The tuning keys of the CPU backend, as for the triplets.
+    int nthreads = 1;
+    TargetName isa{};
+};
+
 // The settings of the grouping of particles (CUDA handlers only).
 struct GroupRequest {
     CellAttrs attrs;
@@ -144,6 +153,25 @@ inline void encode_fields(Codec& codec, Count3Request& request) {
 }
 
 template <class Codec>
+inline void encode_fields(Codec& codec, CountNRequest& request) {
+    CountNAttrs& attrs = request.attrs;
+    codec(attrs.n);
+    codec(attrs.mattrs1);
+    codec(attrs.mattrs2);
+    codec(attrs.catalogs);
+    codec(attrs.battrs);
+    codec(attrs.wattrs);
+    codec(attrs.sattrs);
+    codec(attrs.veto);
+    codec(attrs.los);
+    codec(attrs.ells);
+    codec(attrs.bins);
+    codec(request.index_value);
+    codec(request.nthreads);
+    codec(request.isa);
+}
+
+template <class Codec>
 inline void encode_fields(Codec& codec, GroupRequest& request) {
     CellAttrs& attrs = request.attrs;
     // One by one: the bytes that pad the struct are not set
@@ -159,6 +187,7 @@ inline void encode_fields(Codec& codec, GroupRequest& request) {
 template <class Request> constexpr uint64_t request_tag();
 template <> constexpr uint64_t request_tag<Count2Request>() { return 0x6375636f756e7432ULL; }
 template <> constexpr uint64_t request_tag<Count3Request>() { return 0x6375636f756e7433ULL; }
+template <> constexpr uint64_t request_tag<CountNRequest>() { return 0x6375636f756e746eULL; }
 template <> constexpr uint64_t request_tag<GroupRequest>() { return 0x637567726f757073ULL; }
 
 class Encoder {
@@ -182,10 +211,11 @@ public:
         }
     }
 
-    void operator()(const std::vector<std::array<int, 3>>& ells) {
-        const uint64_t size = ells.size();
+    template <class T>
+    void operator()(const std::vector<T>& fields) {
+        const uint64_t size = fields.size();
         append(&size, sizeof(size));
-        append(ells.data(), size * sizeof(ells[0]));
+        for (const T& field : fields) (*this)(field);
     }
 
     void append(const void* data, size_t size) {
@@ -220,12 +250,14 @@ public:
         });
     }
 
-    void operator()(std::vector<std::array<int, 3>>& ells) {
+    template <class T>
+    void operator()(std::vector<T>& fields) {
         uint64_t length = 0;
         read(&length, sizeof(length));
-        if (length > (size - offset) / sizeof(ells[0])) throw std::invalid_argument("cucount FFI request: truncated");
-        ells.resize(length);
-        read(ells.data(), length * sizeof(ells[0]));
+        // Each field takes a byte at least: checked before the allocation
+        if (length > size - offset) throw std::invalid_argument("cucount FFI request: truncated");
+        fields.resize(length);
+        for (T& field : fields) (*this)(field);
     }
 
     void read(void* destination, size_t nbytes) {
@@ -337,6 +369,24 @@ inline py::tuple count3_request_py(MeshAttrs_py mattrs1, MeshAttrs_py mattrs2, M
     return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
 }
 
+// (request, names, shape) of a countn call: index_values is that of particles 1, then those of the catalogues of the legs.
+inline py::tuple countn_request_py(MeshAttrs_py mattrs1, const std::vector<MeshAttrs_py>& mattrs2, BinAttrs_py battrs,
+                                   const std::vector<py::dict>& index_values, const int n,
+                                   const std::vector<std::vector<int>>& ells, const std::vector<std::vector<int>>& bins,
+                                   const std::vector<int>& catalogs, const std::string& los, WeightAttrs_py wattrs,
+                                   const SelectionAttrs_py sattrs, const SelectionAttrs_py veto,
+                                   const int nthreads, const std::string& isa) {
+    if (index_values.size() != mattrs2.size() + 1) throw std::invalid_argument("countn: each catalogue must have a particle layout and a mesh");
+    CountNRequest request;
+    request.attrs = get_countn_attrs(n, mattrs1, mattrs2, catalogs, battrs, wattrs, sattrs, veto, los, ells, bins);
+    for (const py::dict& index_value : index_values) request.index_value.push_back(index_value_from_dict(index_value));
+    request.nthreads = nthreads;
+    request.isa = get_target_name(isa);
+    validate_countn(request.attrs);
+    const CountLayout layout = get_countn_layout(request.attrs);
+    return py::make_tuple(bytes_array(encode_request(request)), layout.names, shape_tuple(layout.shape));
+}
+
 // The pybind definitions of the request builders, the same in both FFI modules.
 inline void register_requests(py::module_& m) {
     m.def("count2_request", &count2_request_py,
@@ -366,6 +416,15 @@ inline void register_requests(py::module_& m) {
           py::arg("nearer") = false,
           py::arg("ells") = std::vector<std::array<int, 3>>{},
           py::arg("symmetric") = false,
+          py::arg("nthreads") = 1,
+          py::arg("isa") = "");
+    m.def("countn_request", &countn_request_py,
+          "(request, names, shape) of a countn call: the request is the FFI call's 'request' attribute.",
+          py::arg("mattrs1"), py::arg("mattrs2"), py::arg("battrs"), py::arg("index_values"),
+          py::arg("n"), py::arg("ells"), py::arg("bins"), py::arg("catalogs"), py::arg("los") = "",
+          py::arg("wattrs") = WeightAttrs_py(),
+          py::arg("sattrs") = SelectionAttrs_py(),
+          py::arg("veto") = SelectionAttrs_py(),
           py::arg("nthreads") = 1,
           py::arg("isa") = "");
 }

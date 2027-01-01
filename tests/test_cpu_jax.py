@@ -26,7 +26,7 @@ jax.config.update('jax_enable_x64', True)
 
 import cucount.numpy  # noqa: E402
 from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs,  # noqa: E402
-                           WeightAttrs, count2, count3, count3close, cpu_available, cpulib)
+                           WeightAttrs, count2, count3, count3close, countn, cpu_available, cpulib)
 
 try:
     import cucount.jax as cj
@@ -335,6 +335,49 @@ def test_count3close_ffi_close_pair_on_default_meshes(close_pair):
         jparticles = [cj.Particles(*c) for c in cats]
         got = cj.count3close(*jparticles, backend='cpu', close_pair=close_pair, **kw)['weight']
     close(got, want)
+
+
+# n, number of catalogs, functions, line of sight
+COUNTN_CASES = [(3, 2, dict(ellmax=5), None), (4, 4, dict(ellmax=2, parity='all'), None), (4, 2, dict(ellmax=2, poles=[0, 2]), 'firstpoint'),
+                (5, 2, dict(ellmax=1, parity='all'), None), (6, 2, dict(ellmax=1), None)]
+
+
+@pytest.mark.parametrize('n, ncatalogs, ells, los', COUNTN_CASES)
+def test_countn_ffi_matches_numpy(n, ncatalogs, ells, los):
+    cats = [catalog(seed, n=500) for seed in range(41, 41 + ncatalogs)]
+    kw = dict(n=n, battrs=BinAttrs(s=np.linspace(10., 400., 7)), ells=ells, los=los, backend='cpu')
+    want = countn(*[Particles(*c) for c in cats], **kw)['weight']
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        close(cj.countn(*jparticles, **kw)['weight'], want)
+
+
+def test_countn_ffi_keeps_its_settings_under_jit():
+    """As for count2: two requests, of different n, traced into one jitted function."""
+    cats = [catalog(seed, n=500) for seed in (45, 46)]
+    settings = [dict(n=3, battrs=BinAttrs(s=np.linspace(10., 400., 7)), ells=dict(ellmax=2), backend='cpu'),
+                dict(n=4, battrs=BinAttrs(s=np.linspace(50., 300., 6)), ells=dict(ellmax=1), gap=20., backend='cpu')]
+    wants = [countn(*[Particles(*c) for c in cats], **kw)['weight'] for kw in settings]
+    with on_cpu():
+        jparticles = [cj.Particles(*c) for c in cats]
+        mattrs = [[cj.MeshAttrs(particle, battrs=kw['battrs']) for particle in jparticles] for kw in settings]
+        both = jax.jit(lambda: tuple(cj.countn(*jparticles, mattrs=mattr, **kw)['weight'] for kw, mattr in zip(settings, mattrs)))()
+    for got, want in zip(both, wants): close(got, want)
+
+
+@pytest.mark.skipif(len(CPU_DEVICES) < 2, reason='jax started before this module, with a single CPU device')
+def test_countn_sharded_matches_numpy():
+    """The first catalog split over the devices, the others replicated."""
+    cats = [catalog(seed, n=100 * len(CPU_DEVICES)) for seed in (47, 48)]
+    kw = dict(n=4, battrs=BinAttrs(s=np.linspace(10., 400., 7)), ells=dict(ellmax=2, parity='all'), backend='cpu')
+    nparticles = [Particles(*c) for c in cats]
+    want = countn(*nparticles, **kw)['weight']
+    sharding_mesh = cpu_mesh()
+    with on_cpu():
+        jparticles = [cj.Particles(place(sharding_mesh, positions, shard=shard), place(sharding_mesh, weights, shard=shard))
+                      for (positions, weights), shard in zip(cats, [True, False])]
+        mattrs = [cj.MeshAttrs(cj.Particles(*c), battrs=kw['battrs']) for c in cats]
+        close(cj.countn(*jparticles, mattrs=mattrs, sharding_mesh=sharding_mesh, **kw)['weight'], want)
 
 
 def test_unknown_backend_is_rejected():

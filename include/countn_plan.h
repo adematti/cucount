@@ -51,9 +51,26 @@
 
 #include "args.h"
 #include "common.h"
+// Count3PbarRecursion.
+#include "count3_batch.h"
 
 
 constexpr int COUNTN_MAX = 6;  // The largest n
+
+
+// The recursion of count3, over the harmonics as normalised here: that of
+// Pbar_ell^m times sqrt(2 ell + 1), and sqrt(2) (-1)^m for m > 0.
+inline Count3PbarRecursion make_countn_recursion() {
+    auto norm = [](int ell, int m) { return std::sqrt(static_cast<double>((m > 0 ? 2 : 1) * (2 * ell + 1))) * (m % 2 == 0 ? 1. : -1.); };
+    Count3PbarRecursion recursion = make_count3_pbar_recursion();
+    for (int m = 0; m < MMAX_SIZE; m++) {
+        if (m > 0) recursion.diagonal[m] *= norm(m, m) / norm(m - 1, m - 1);
+        recursion.first[m] *= norm(m + 1, m) / norm(m, m);
+        for (int ell = m + 2; ell < MMAX_SIZE; ell++)
+            for (int previous = 0; previous < 2; previous++) recursion.up[ell][m][previous] *= norm(ell, m) / norm(ell - 1 - previous, m);
+    }
+    return recursion;
+}
 
 
 // The multipoles of a half of one, two or three legs: (ell1), (ell1, ell2,
@@ -311,6 +328,17 @@ struct CountNPlan {
 
     size_t nharmonics() const { return static_cast<size_t>((ellmax + 1) * (ellmax + 1)); }
     size_t nhistograms() const { return ncatalogs * nbins * nharmonics(); }
+
+    // The entry, in bin 0 of a catalogue, of the cos (0) and sin (1) parts of the order m of each multipole, -1 if it is not used.
+    void set_columns(int (&column)[MMAX_SIZE][MMAX_SIZE][2]) const {
+        for (int ell = 0; ell < MMAX_SIZE; ell++) {
+            for (int m = 0; m < MMAX_SIZE; m++) {
+                const bool in_plan = used[ell] && m <= ell;
+                column[ell][m][0] = in_plan ? ell * ell + (m > 0 ? 2 * m - 1 : 0) : -1;
+                column[ell][m][1] = (in_plan && m > 0) ? ell * ell + 2 * m : -1;
+            }
+        }
+    }
 };
 
 
@@ -462,16 +490,19 @@ inline CountNPlan make_countn_plan(const CountNAttrs& attrs) {
 
 
 // Adds the entries of the products, summed over the primaries, to the counts,
-// of shape (sets of bins, multiplets).
-inline void countn_add_counts(const CountNPlan& plan, const double* values, double* counts) {
+// of shape (sets of bins, multiplets). In the rows and columns of a product, the chains of a set of
+// bins follow each other, or the sets of a chain with consecutive_sets.
+inline void countn_add_counts(const CountNPlan& plan, const double* values, double* counts, bool consecutive_sets = false) {
+    auto get_index = [&](size_t iset, size_t nsets, size_t ichain, size_t nchains) { return consecutive_sets ? ichain * nsets + iset : iset * nchains + ichain; };
     for (const auto& [iblock, iset1, iset2] : plan.places) {
         const CountNBlock& block = plan.blocks[iblock];
         for (const CountNSum& sum : plan.sums) {
             for (const auto& [iproduct, weight] : sum.products) {
                 const CountNProduct& product = plan.products[iproduct];
                 const size_t nchains1 = plan.halves[0].tensors[product.first].chains.size(), nchains2 = plan.halves[1].tensors[product.second].chains.size();
-                const size_t row = (iset1 - block.first_begin) * nchains1 + sum.ichain1, ncols = (block.second_end - block.second_begin) * nchains2;
-                *counts += weight * values[product.offset + block.offset * nchains1 * nchains2 + row * ncols + (iset2 - block.second_begin) * nchains2 + sum.ichain2];
+                const size_t nsets1 = block.first_end - block.first_begin, nsets2 = block.second_end - block.second_begin;
+                const size_t row = get_index(iset1 - block.first_begin, nsets1, sum.ichain1, nchains1), col = get_index(iset2 - block.second_begin, nsets2, sum.ichain2, nchains2);
+                *counts += weight * values[product.offset + block.offset * nchains1 * nchains2 + row * nsets2 * nchains2 + col];
             }
             counts++;
         }

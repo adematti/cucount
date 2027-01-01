@@ -30,5 +30,20 @@ void count3(const Count3Args& args);
 // nparticles1 particles 1 (an upper bound on the primaries).
 size_t count3_scratch_size(const Count3Attrs &attrs, size_t nparticles1);
 
+
+// The particles 1 of nonzero weight, in mesh order, and if asked for their split labels.
+struct Primaries {
+    size_t size = 0;
+    unsigned int *indices = nullptr, *labels = nullptr;
+    unsigned int *chunk_counts = nullptr;
+};
+
+Primaries list_primaries(const Mesh &mesh1, bool with_labels, DeviceMemoryBuffer *buffer, cudaStream_t stream);
+
+// The device memory (bytes) list_primaries takes from a buffer.
+size_t primaries_scratch_size(size_t nparticles1, bool with_labels);
+
+void free_primaries(Primaries *primaries, DeviceMemoryBuffer *buffer);
+
 }  // namespace cuda
 }  // namespace cucount

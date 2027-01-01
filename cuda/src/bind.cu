@@ -1,4 +1,4 @@
-// The CUDA extension, cucountlib.cuda: the pair and triplet counts of numpy
+// The CUDA extension, cucountlib.cuda: the pair, triplet and N-point counts of numpy
 // catalogues, on one or several GPUs.
 
 #include <pybind11/pybind11.h>
@@ -14,6 +14,7 @@
 #include "count2.h"
 #include "count3close.h"
 #include "count3.h"
+#include "countn.h"
 #include "cucount.h"
 #include "group_cuda.h"
 #include "bind.h"
@@ -69,23 +70,19 @@ void count_on_gpus(const Particles* catalogues, const MeshAttrs* mattrs, const s
                 // Without a size, every allocation goes to cudaMalloc, and those still held are freed with membuffer
                 DeviceMemoryBuffer membuffer;
 
-                Particles host_particles[MAX_NMESH] = {}, device_particles[MAX_NMESH] = {};
-                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++) host_particles[icatalogue] = catalogues[icatalogue];
+                std::vector<Particles> host_particles(catalogues, catalogues + ncatalogues), device_particles;
                 Particles& slice = host_particles[0];
                 slice.size = end - start;
                 slice.positions += start * NDIM;
                 if (slice.values != nullptr) slice.values += start * slice.index_value.size;
-                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
-                    device_particles[icatalogue] = copy_particles_to_device(host_particles[icatalogue], &membuffer);
+                for (const Particles& particles : host_particles) device_particles.push_back(copy_particles_to_device(particles, &membuffer));
 
                 // set_mesh and the counts synchronize internally, so the host
                 // clock needs no barrier of its own.
                 const auto mesh_start = Clock::now();
-                Mesh meshes[MAX_NMESH];
-                set_meshes(device_particles, mattrs, ncatalogues, meshes, &membuffer, stream);
+                const std::vector<Mesh> meshes = set_meshes(device_particles.data(), mattrs, ncatalogues, &membuffer, stream);
                 const auto count_start = Clock::now();
-                for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
-                    free_device_particles(&device_particles[icatalogue], &membuffer);
+                for (Particles& particles : device_particles) free_device_particles(&particles, &membuffer);
 
                 FLOAT* device_counts = static_cast<FLOAT *>(my_device_malloc(size * sizeof(FLOAT), &membuffer));
                 CUDA_CHECK(cudaMemsetAsync(device_counts, 0, size * sizeof(FLOAT), stream));
@@ -135,7 +132,7 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
     return run_counts(layout, return_timings, [&](const CountOutput& output) {
         const MeshAttrs list_mattrs[2] = {attrs.mattrs, attrs.mattrs};
         count_on_gpus(particles, list_mattrs, 2, nthreads, output,
-                      [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
+                      [&](FLOAT* device_counts, const std::vector<Mesh>& meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
                           Count2Args args;
                           args.mesh1 = meshes[0];
                           args.mesh2 = meshes[1];
@@ -149,14 +146,14 @@ py::object count2_py(Particles_py& particles1, Particles_py& particles2,
 }
 
 
-// The triplet counts of def_triplet_counts.
+// The triplet counts of def_triplet_counts, and the N-point ones of def_countn.
 struct CudaBackend {
     // Runs count on the GPUs of the call, each with the args of its meshes, buffer, stream and histogram.
     template <typename Count>
     static void run_on_gpus(const Count3Call& call, const CountOutput& output, Count count) {
         const MeshAttrs mattrs[3] = {call.attrs.mattrs1, call.attrs.mattrs2, call.attrs.mattrs3};
         count_on_gpus(call.particles, mattrs, 3, call.nthreads, output,
-                      [&](FLOAT* device_counts, const Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
+                      [&](FLOAT* device_counts, const std::vector<Mesh>& meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
                           Count3Args args;
                           args.mesh1 = meshes[0];
                           args.mesh2 = meshes[1];
@@ -171,6 +168,16 @@ struct CudaBackend {
     }
     static void count3(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3); }
     static void count3close(const Count3Call& call, const CountOutput& output) { run_on_gpus(call, output, cucount::cuda::count3close); }
+    static void countn(const CountNCall& call, const CountOutput& output) {
+        std::vector<Particles> particles = {call.particles1};
+        particles.insert(particles.end(), call.particles2.begin(), call.particles2.end());
+        std::vector<MeshAttrs> mattrs = {call.attrs.mattrs1};
+        mattrs.insert(mattrs.end(), call.attrs.mattrs2.begin(), call.attrs.mattrs2.end());
+        count_on_gpus(particles.data(), mattrs.data(), particles.size(), call.nthreads, output,
+                      [&](FLOAT* device_counts, const std::vector<Mesh>& meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream) {
+                          cucount::cuda::countn({meshes[0], {meshes.begin() + 1, meshes.end()}, call.attrs, membuffer, stream, device_counts});
+                      });
+    }
 };
 
 
@@ -232,4 +239,6 @@ PYBIND11_MODULE(cuda, m) {
         "nthreads means GPUs, and isa, a CPU tuning key, is ignored",
         "Take three particle catalogs, run 3-point close counts on the GPU and return numpy arrays; "
         "nthreads means GPUs, and isa, a CPU tuning key, is ignored");
+
+    def_countn<CudaBackend>(m, "nthreads means GPUs, and isa, a CPU tuning key, is ignored.");
 }

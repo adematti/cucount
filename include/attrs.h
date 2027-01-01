@@ -737,6 +737,26 @@ inline Count3Attrs get_count3_attrs(MeshAttrs_py& mattrs1, MeshAttrs_py& mattrs2
     return attrs;
 }
 
+// The attrs of the N-point counts from those of Python, mattrs2 being the
+// meshes of the catalogues of the legs. They point into the edges of battrs.
+inline CountNAttrs get_countn_attrs(const int n, const MeshAttrs_py& mattrs1, const std::vector<MeshAttrs_py>& mattrs2, const std::vector<int>& catalogs,
+                                    BinAttrs_py& battrs, WeightAttrs_py& wattrs, const SelectionAttrs_py& sattrs, const SelectionAttrs_py& veto,
+                                    const std::string& los, const std::vector<std::vector<int>>& ells, const std::vector<std::vector<int>>& bins) {
+    CountNAttrs attrs;
+    attrs.n = n;
+    attrs.mattrs1 = mattrs1.data();
+    for (const MeshAttrs_py& mattrs : mattrs2) attrs.mattrs2.push_back(mattrs.data());
+    attrs.catalogs = catalogs;
+    attrs.battrs = battrs.data();
+    attrs.wattrs = wattrs.data();
+    attrs.sattrs = sattrs.data();
+    attrs.veto = veto.data();
+    attrs.los = string_to_los_type(los);
+    attrs.ells = ells;
+    attrs.bins = bins;
+    return attrs;
+}
+
 // Expose the Particles struct to Python: the (N, 3) positions plus the
 // packed values, laid out by IndexValue as split labels, spin components,
 // individual weights, bitwise weights and negative weights, in this order.

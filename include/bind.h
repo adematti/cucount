@@ -176,19 +176,22 @@ py::object countn_py(Particles_py& particles1, const std::vector<Particles_py>& 
                      BinAttrs_py battrs, const int n, const std::vector<std::vector<int>>& ells, const std::vector<std::vector<int>>& bins,
                      const std::vector<int>& catalogs, const std::string& los, WeightAttrs_py wattrs, const SelectionAttrs_py sattrs, const SelectionAttrs_py veto,
                      const int nthreads, const std::string& isa, const bool return_timings) {
-    CountNCall call{particles1.data(), {}, {}, nthreads, isa};
+    CountNCall call{particles1.data(), {}, get_countn_attrs(n, mattrs1, mattrs2, catalogs, battrs, wattrs, sattrs, veto, los, ells, bins), nthreads, isa};
     for (const Particles_py& particles : particles2) call.particles2.push_back(particles.data());
-    call.attrs = {n, mattrs1.data(), {}, catalogs, battrs.data(), wattrs.data(), sattrs.data(), veto.data(), string_to_los_type(los), ells, bins};
-    for (const MeshAttrs_py& mattrs : mattrs2) call.attrs.mattrs2.push_back(mattrs.data());
     if (particles2.size() != mattrs2.size()) throw std::invalid_argument("countn: each catalogue must have a mesh");
     validate_countn(call.attrs);
     return run_counts(get_countn_layout(call.attrs), return_timings, [&](const CountOutput& output) { Backend::countn(call, output); });
 }
 
-// Defines countn, with the docstring of the extension.
+// Defines countn, tuning_doc being what the extension does of nthreads and isa.
 template <typename Backend>
-void def_countn(py::module_& m, const char* countn_doc) {
-    m.def("countn", &countn_py<Backend>, countn_doc,
+void def_countn(py::module_& m, const std::string& tuning_doc) {
+    const std::string doc =
+        "N-point counts, n = 3 to 6: of n - 1 particles around each particle 1,\n"
+        "particle i of the catalogue particles2[catalogs[i]], in the sets bins of\n"
+        "n - 1 separation bins, on the functions ells of their directions and of\n"
+        "the line of sight los ('' without). The result has shape (bins, ells).\n" + tuning_doc;
+    m.def("countn", &countn_py<Backend>, doc.c_str(),
           py::arg("particles1"), py::arg("particles2"),
           py::arg("mattrs1"), py::arg("mattrs2"),
           py::arg("battrs"), py::arg("n"), py::arg("ells"), py::arg("bins"),

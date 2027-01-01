@@ -31,7 +31,9 @@ add_library(cucount_cuda_kernels OBJECT
     src/group.cu
     src/count2.cu
     src/count3close.cu
-    src/count3.cu)
+    src/count3.cu
+    src/countn.cu
+    src/gemm.cu)
 target_include_directories(cucount_cuda_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 # As pybind11_add_module sets for the modules the objects end up in
 set_target_properties(cucount_cuda_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON

@@ -113,9 +113,10 @@ struct Count3Leg {
 // the column of bin 0 of the cos (0) and sin (1) parts of the multipole ell,
 // order m < norders, in a primary's histogram row, -1 if not histogrammed, and
 // bin_stride[m] the stride from bin to bin; without multipoles, norders = 1 and
-// ellmax = 0. The leg refers to the edges of battrs.
+// ellmax = 0. The multipoles are those of the recursion. The leg refers to the edges of battrs.
 Count3Leg make_leg(const MeshAttrs& mattrs, const BinAttrs& battrs, const SelectionAttrs& sattrs, const SelectionAttrs& veto,
-                   const int (*column)[MMAX_SIZE][2], const size_t* bin_stride, int norders, int ellmax, size_t nsplits = 1);
+                   const int (*column)[MMAX_SIZE][2], const size_t* bin_stride, int norders, int ellmax,
+                   const Count3PbarRecursion& recursion, size_t nsplits = 1);
 
 // A thread's buffers for the vectorised fill, kept from primary to primary:
 // the pairs in range as swept, then their directions and weights, four values a
@@ -147,8 +148,8 @@ void sweep_leg(const Count3Leg& leg, const double* position1, const double* spos
 // The products of the plan
 // ---------------------------------------------------------------------------
 //
-// The products of the plan (count3_batch.h), as count3_gemm_kernel in
-// cuda/src/count3.cu: each Count3Product C (rows x cols, row-major, at
+// The products of the plan (count3_batch.h), as gemm_kernel in
+// cuda/src/gemm.cu: each Count3Product C (rows x cols, row-major, at
 // c_offset in the products) += A^T B, A the columns a_offset, ...,
 // a_offset + rows - 1 of the histograms of leg (1, 2) of a batch of
 // primaries (one row per primary), B the columns b_offset, ...,

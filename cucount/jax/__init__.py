@@ -29,7 +29,8 @@ try:
 except ImportError:
     ffi_cpulib = None
 # _make_list_weights is not used here: jaxpower imports it from cucount.jax (particle2.convert_particles, particle3).
-from cucount.numpy import BinAttrs, GroupAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values, count2_analytic, setup_logging
+from cucount.numpy import (BinAttrs, GroupAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values,
+                           count2_analytic, countn_bins, countn_ells, setup_logging)
 from cucount import numpy
 
 
@@ -62,7 +63,7 @@ def _resolve_backend(backend=None):
 # The module and the XLA platform of each backend.
 _FFI_BACKENDS = {'cuda': (ffi_cudalib, 'CUDA'), 'cpu': (ffi_cpulib, 'cpu')}
 
-for _name in ('count2', 'count3', 'count3close', 'group'):
+for _name in ('count2', 'count3', 'count3close', 'countn', 'group'):
     for _mode, (_module, _platform) in _FFI_BACKENDS.items():
         # The groups of the CPU backend are made on the host, without jax
         if _module is None or (_name, _mode) == ('group', 'cpu'):
@@ -88,7 +89,7 @@ def _get_ffi_module(mode):
 def _dispatch(backend, name, args, kwargs, tuning, *particles):
     """Run the count ``name`` on ``particles`` with the FFI module of ``backend``, and return its named counts.
 
-    ``args`` and ``kwargs`` go to the request builder of the count (count2_request, else count3_request), with the value
+    ``args`` and ``kwargs`` go to the request builder of the count (that of count3 for count3close), with the value
     layouts of the particles and the keys of ``tuning``, checked as by :mod:`cucount.numpy`.
     """
     mode = _resolve_backend(backend)
@@ -98,7 +99,7 @@ def _dispatch(backend, name, args, kwargs, tuning, *particles):
         raise ValueError("CUDA backend tuning: an FFI call runs on one GPU; shard the particles over several "
                          "with sharding_mesh instead of tuning={'nthreads': ...}")
     # The settings travel with the call, as its 'request' attribute: each call, jitted or not, keeps its own
-    build_request = ffi_module.count2_request if name == 'count2' else ffi_module.count3_request
+    build_request = getattr(ffi_module, f"{name.removesuffix('close')}_request")
     nthreads = (cpu_tuning.get('nthreads') or get_cpu_nthreads()) if mode == 'cpu' else 1
     request, names, shape = build_request(*args, [particle.index_value._to_c() for particle in particles], **kwargs,
                                           **{**cpu_tuning, 'nthreads': nthreads})
@@ -619,3 +620,33 @@ def count3(
     in_specs[shard_particle - 1] = P(sharding_mesh.axis_names)
     return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
                      in_specs=tuple(in_specs), out_specs=P(None))(*particles)
+
+
+@default_sharding_mesh
+def countn(*particles: Particles, n: int, battrs: BinAttrs, ells: list | dict, los: str = None, gap: float = 0., wattrs: WeightAttrs = None,
+           sattrs: SelectionAttrs = None, veto: SelectionAttrs = None, mattrs: list = None, backend=None, tuning: dict = None, sharding_mesh=None):
+    """
+    Perform N-point counts on multipoles, for n = 3 to 6, with the CUDA or CPU FFI backend, following jax's platform.
+
+    The arguments and the functions are those of :func:`cucount.numpy.countn`; ``tuning`` is as for :func:`count2`.
+
+    Parameters
+    ----------
+    sharding_mesh : optional
+        JAX sharding mesh used for distributed execution: the first catalog is split over the devices, the others are
+        whole on each of them.
+
+    Returns
+    -------
+    dict
+        ``{"weight": array}``, of shape (sets of bins of :func:`cucount.numpy.countn_bins`, functions).
+    """
+    assert jax.config.read("jax_enable_x64"), "for cucount you have to enable float64"
+    if wattrs is None: wattrs = WeightAttrs()
+    particles, mattrs, kwargs = numpy._prepare_countn(particles, n, battrs, ells, los, gap, wattrs, sattrs, veto, mattrs, _resolve_backend(backend))
+    count = partial(_dispatch, backend, 'countn', (*mattrs, battrs), kwargs, tuning)
+    if not sharding_mesh.axis_names:
+        return count(*particles)
+    in_specs = (P(sharding_mesh.axis_names),) + (P(None),) * (len(particles) - 1)
+    return shard_map(lambda *particles: jax.lax.psum(count(*particles), sharding_mesh.axis_names), mesh=sharding_mesh,
+                     in_specs=in_specs, out_specs=P(None))(*particles)

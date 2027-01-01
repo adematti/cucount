@@ -1,7 +1,7 @@
 # CPU backend
 
 The CPU backend of cucount: `count2`, `count3` and `count3close` on the same
-attrs and meshes as the CUDA backend, and `countn`, which has no CUDA counterpart yet, built with
+attrs and meshes as the CUDA backend, built with
 [Google Highway](https://github.com/google/highway) multi-ISA compilation and
 runtime dispatch, compile-time binning specialisation, `Float` templating, and
 SIMD traversal.
@@ -243,13 +243,13 @@ at the density of a galaxy survey take 3 s for n = 3, 4 s for n = 4 and 10 s for
 `tests/test_countn.py` compares the counts to sums over the n-tuplets.
 
 JAX: [src/ffi_bind.cpp](src/ffi_bind.cpp) builds `cucountlib.ffi_cpu`, the
-same three FFI entry points the CUDA arm provides, registered on the `cpu`
-platform as `count2_cpu` / `count3_cpu` / `count3close_cpu`. `cucount.jax`
+same FFI entry points the CUDA arm provides, registered on the `cpu`
+platform as `count2_cpu` / `count3_cpu` / `count3close_cpu` / `countn_cpu`. `cucount.jax`
 takes a `backend=` keyword ('cuda' or 'cpu', or `CUCOUNT_BACKEND`, else jax's
 platform) and picks the target; each target carries its backend suffix
 (`count2_cuda`, `count2_cpu`, ...). The handlers take no stream, and the scratch buffer
 the CUDA handlers carve device allocations out of is accepted and ignored. The CUDA module sizes that buffer
-(`count2_scratch_size`, `count3close_scratch_size`, `count3_scratch_size`); the CPU one gives it one value.
+(`count2_scratch_size`, `count3close_scratch_size`, `count3_scratch_size`, `countn_scratch_size`); the CPU one gives it one value.
 
 Multi-device works through the existing `shard_map` path: catalogue 1 is split
 across devices and the counts are `psum`ed, so it is the device count that
@@ -261,7 +261,7 @@ threads occupy N * M cores. Left unset, each call gets what `cucount.numpy.cpu_n
 (`CUCOUNT_CPU_NTHREADS`, else the affinity mask) divided by the number of local
 jax CPU devices, so `srun -n 4 -c 64` runs every rank on its own 64 CPUs.
 
-Not covered: nothing in `count2`, `count3` or `count3close` that the CUDA
+Not covered: nothing in `count2`, `count3`, `count3close` or `countn` that the CUDA
 backend serves, apart from the deliberate limits above (spin needs exactly two
 components; triplet legs bin in s or theta with multipoles up to `ELLMAX` (7)).
 
@@ -284,7 +284,7 @@ What the two backends hold in common lives in `include/`, so neither can drift:
 | multipole layout | `layout.h` — `Count2PoleLayout`, `Count3PoleLayout`, `fill_ells` | both kernels |
 | per-pair math | `cmath.h` | both kernels |
 | pair weighting | `weight2.h` — `add_weight2`: the pair's bins, jackknife split targets, pair weight and spin channels, and the plain, multipole and (k, multipole) accumulations, over an add and a Bessel function each backend passes | CUDA count2, CPU generic count2 near the edges of bins |
-| N-point plan | `countn_plan.h` — the functions, the coupling of the legs, the matrix products to compute and the counts they make | CPU `countn` |
+| N-point plan | `countn_plan.h` — the functions, the coupling of the legs, the matrix products to compute and the counts they make | both `countn` |
 | checks | `validate.h` — what both backends implement, checked by every binding | all bindings |
 | cell meshes | `mesh_math.h` — cell index, `mesh_ncells`, the particles of a `Mesh` (`mesh_position`, `mesh_sposition`, `mesh_value`), the window of cells around a particle and its walk (`get_cell_window`, `for_each_window_cell`, `get_window_cell`), pair geometry | both |
 
@@ -322,9 +322,10 @@ entry point:
 | `cuda/src/common.cu` | `src/common.cpp` | the release of a mesh (`free_device_mesh` / `free_mesh`); on the CPU, the SIMD target queries |
 | `cuda/src/mesh.cu`, `cuda/include/mesh.h` | `src/mesh.cpp`, `include/mesh.h` | `set_mesh`; on the CPU, `VectorMesh` and `set_vector_mesh` |
 | `cuda/src/count2.cu`, `cuda/include/count2.h` | `src/count2.cpp`, `include/count2.h` (+ `include/count2-inl.h`) | `count2`, and the walk over the cells within reach of a particle |
-| `cuda/src/count3.cu`, `cuda/include/count3.h` | `src/count3.cpp`, `include/count3.h` | `count3`; on the CPU, `sweep_leg` and the matrix products |
+| `cuda/src/count3.cu`, `cuda/include/count3.h` | `src/count3.cpp`, `include/count3.h` | `count3` |
 | `cuda/src/count3close.cu`, `cuda/include/count3close.h` | `src/count3close.cpp`, `include/count3close.h` | `count3close` |
-| | `src/countn.cpp`, `include/countn.h` | `countn` |
+| `cuda/src/countn.cu`, `cuda/include/countn.h` | `src/countn.cpp`, `include/countn.h` | `countn` |
+| `cuda/include/sweep.h`, `cuda/src/gemm.cu`, `cuda/include/gemm.h` | `src/count3.cpp`, `include/count3.h` | what `count3` and `countn` share: the histograms around a primary and the matrix products |
 | `cuda/include/cucount.h` | `include/cucount.h` | what the bindings share on top of the kernels |
 
 A source holds both its entry point, compiled once, and its Highway kernels,

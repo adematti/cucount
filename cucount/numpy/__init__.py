@@ -1896,6 +1896,44 @@ def countn_bins(battrs: BinAttrs, n: int, gap: float = 0., catalogs: tuple = Non
     return bins
 
 
+def _prepare_countn(particles, n, battrs, ells, los, gap, wattrs, sattrs, veto, mattrs, backend):
+    """Check a request of N-point counts, and return the particles 1 and the different catalogs of the legs, their meshes, and the other
+    arguments of the extensions of the two backends."""
+    if n not in COUNTN_ORDERS:
+        raise ValueError(f'n must be one of {COUNTN_ORDERS}, got {n}')
+    if len(particles) not in [2, n]:
+        raise ValueError(f'countn takes 2 or n = {n} particles, got {len(particles)}')
+    if list(battrs.varnames) != ['s']:
+        raise ValueError(f'battrs bins in {list(battrs.varnames)}, but the N-point counts bin in s only')
+    if getattr(wattrs.angular, 'weight', None) is not None or getattr(wattrs.bitwise, 'weights', None):
+        raise ValueError('the N-point counts apply neither angular nor bitwise weights')
+    if any(particle.index_value('split') for particle in particles):
+        raise ValueError('the N-point counts take no split labels')
+    wattrs.check(*particles)
+    if isinstance(ells, dict): ells = countn_ells(n, **ells)
+    nells = max(2 * n - 5, 2) if los is None else 2 * n - 3
+    for ell in ells:
+        if len(ell) != nells: raise ValueError(f'with los = {los}, the functions of n = {n} have {nells} multipoles, got {tuple(ell)}')
+    if los is None:
+        # The kernels take the multipole of the second half, that of the first one, and a zero multipole of the line of sight
+        ells = [(*ell, 0) if n == 3 else (*ell, ell[2 * (n // 2) - 2], 0) for ell in ells]
+
+    # An unset selection keeps every pair, an unset veto drops none
+    sattrs, veto = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs, veto)]
+    if mattrs is None: mattrs = [MeshAttrs(particle, sattrs=sattrs, battrs=battrs, backend=backend) for particle in particles]
+    # Each different catalog of the legs, given once
+    legs = particles[1:] if len(particles) == n else particles[1:] * (n - 1)
+    secondaries, mattrs2 = [], []
+    for particle, mattr in zip(particles[1:], mattrs[1:]):
+        if any(particle is other for other in secondaries): continue
+        secondaries.append(particle)
+        mattrs2.append(mattr)
+    catalogs = [next(index for index, other in enumerate(secondaries) if particle is other) for particle in legs]
+    bins = countn_bins(battrs, n, gap=gap, catalogs=catalogs)
+    kwargs = dict(n=n, ells=[list(ell) for ell in ells], bins=bins.tolist(), catalogs=catalogs, los=los or '', wattrs=wattrs._to_c(), sattrs=sattrs, veto=veto)
+    return [particles[0], *secondaries], (mattrs[0]._to_c(), [mattr._to_c() for mattr in mattrs2]), kwargs
+
+
 def countn(*particles: Particles,
            n: int,
            battrs: BinAttrs,
@@ -1909,7 +1947,7 @@ def countn(*particles: Particles,
            backend: str = None,
            tuning: dict = None):
     """
-    Perform N-point counts on multipoles, for n = 3 to 6, with the CPU backend.
+    Perform N-point counts on multipoles, for n = 3 to 6, with the CUDA or CPU backend.
 
     Around each particle of catalog 1, one particle is taken for each of the n - 1 legs, in a separation bin, and the
     product of the weights is accumulated on functions of the n - 1 directions that do not change when they are all rotated
@@ -1967,7 +2005,7 @@ def countn(*particles: Particles,
     mattrs : list of MeshAttrs, optional
         Mesh attributes used for each of ``particles``.
     backend : str, optional
-        As for :func:`count2`, but only 'cpu' is implemented.
+        As for :func:`count2`.
     tuning : dict, optional
         Tuning options for the selected backend, as for :func:`count2` but
         without ``scatter`` and ``float32``.
@@ -1977,46 +2015,12 @@ def countn(*particles: Particles,
     dict
         ``{"weight": array}``, of shape (sets of bins of :func:`countn_bins`, functions).
     """
-    if n not in COUNTN_ORDERS:
-        raise ValueError(f'n must be one of {COUNTN_ORDERS}, got {n}')
-    if len(particles) not in [2, n]:
-        raise ValueError(f'countn takes 2 or n = {n} particles, got {len(particles)}')
-    if list(battrs.varnames) != ['s']:
-        raise ValueError(f'battrs bins in {list(battrs.varnames)}, but the N-point counts bin in s only')
-    if wattrs is None: wattrs = WeightAttrs()
-    if getattr(wattrs.angular, 'weight', None) is not None or getattr(wattrs.bitwise, 'weights', None):
-        raise ValueError('the N-point counts apply neither angular nor bitwise weights')
-    if any(particle.index_value('split') for particle in particles):
-        raise ValueError('the N-point counts take no split labels')
-    wattrs.check(*particles)
-    if isinstance(ells, dict): ells = countn_ells(n, **ells)
-    nells = max(2 * n - 5, 2) if los is None else 2 * n - 3
-    for ell in ells:
-        if len(ell) != nells: raise ValueError(f'with los = {los}, the functions of n = {n} have {nells} multipoles, got {tuple(ell)}')
-    if los is None:
-        # The kernel takes the multipole of the second half, that of the first one, and a zero multipole of the line of sight
-        ells = [(*ell, 0) if n == 3 else (*ell, ell[2 * (n // 2) - 2], 0) for ell in ells]
     mode = _resolve_backend(backend)
-    if mode != 'cpu':
-        raise NotImplementedError("the N-point counts run on the CPU backend only: pass backend='cpu'")
     cuda_tuning, cpu_tuning = _resolve_tuning(mode, tuning, count2=False)
-
-    # An unset selection keeps every pair, an unset veto drops none
-    sattrs, veto = [SelectionAttrs() if attrs is None else attrs for attrs in (sattrs, veto)]
-    if mattrs is None: mattrs = [MeshAttrs(particle, sattrs=sattrs, battrs=battrs, backend=mode) for particle in particles]
-    # Each different catalog of the legs, given once
-    legs = particles[1:] if len(particles) == n else particles[1:] * (n - 1)
-    secondaries, mattrs2 = [], []
-    for particle, mattr in zip(particles[1:], mattrs[1:]):
-        if any(particle is other for other in secondaries): continue
-        secondaries.append(particle)
-        mattrs2.append(mattr)
-    catalogs = [next(index for index, other in enumerate(secondaries) if particle is other) for particle in legs]
-
-    return _dispatch(mode, 'countn', (_to_c_particles(particles[0]), [_to_c_particles(particle) for particle in secondaries], mattrs[0]._to_c(), [mattr._to_c() for mattr in mattrs2], battrs),
-                     dict(n=n, ells=[list(ell) for ell in ells], bins=countn_bins(battrs, n, gap=gap, catalogs=catalogs).tolist(), catalogs=catalogs, los=los or '',
-                          wattrs=wattrs._to_c(), sattrs=sattrs, veto=veto),
-                     cuda_tuning, cpu_tuning)
+    if wattrs is None: wattrs = WeightAttrs()
+    particles, mattrs, kwargs = _prepare_countn(particles, n, battrs, ells, los, gap, wattrs, sattrs, veto, mattrs, mode)
+    particles = [_to_c_particles(particle) for particle in particles]
+    return _dispatch(mode, 'countn', (particles[0], particles[1:], *mattrs, battrs), kwargs, cuda_tuning, cpu_tuning)
 
 
 # Create a lookup table for set bits per byte

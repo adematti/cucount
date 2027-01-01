@@ -1,6 +1,6 @@
 // JAX FFI entry points for the CUDA backend: cucountlib.ffi_cuda. The FFI hands
 // a handler only buffers and attributes, so the settings of a call travel as
-// its "request" attribute, encoded by count2_request / count3_request
+// its "request" attribute, encoded by count2_request / count3_request / countn_request
 // (include/ffi_request.h). Mirrors cpu/src/ffi_bind.cpp.
 
 #include <pybind11/pybind11.h>
@@ -8,10 +8,12 @@
 #include <pybind11/stl.h>
 #include <array>
 #include <string>
+#include <vector>
 
 #include "count2.h"
 #include "count3close.h"
 #include "count3.h"
+#include "countn.h"
 #include "cucount.h"
 #include "group_cuda.h"
 #include "ffi_handler.h"
@@ -54,6 +56,18 @@ size_t count3_scratch_size_py(RequestBytes request_bytes, const std::array<size_
     return (nbytes + sizeof(double) - 1) / sizeof(double);
 }
 
+// The same for the countn handler, with a request from countn_request.
+size_t countn_scratch_size_py(RequestBytes request_bytes, const std::vector<size_t>& nparticles)
+{
+    const DecodedRequest<CountNRequest> decoded(request_bytes.data(), request_bytes.size());
+    const CountNRequest& request = decoded.request;
+    if (nparticles.size() != request.index_value.size()) throw std::invalid_argument("countn: each catalogue must have a number of particles");
+    size_t nbytes = countn_scratch_size(request.attrs, nparticles[0]);
+    for (size_t icatalogue = 0; icatalogue < nparticles.size(); icatalogue++)
+        nbytes += mesh_scratch_size(icatalogue ? request.attrs.mattrs2[icatalogue - 1] : request.attrs.mattrs1, request.index_value[icatalogue], nparticles[icatalogue]);
+    return (nbytes + sizeof(double) - 1) / sizeof(double);
+}
+
 // The device allocations of a handler, carved out of its scratch buffer.
 DeviceMemoryBuffer scratch_buffer(ffi::ResultBuffer<ffi::F64> buffer, const size_t nthreads_per_block)
 {
@@ -84,8 +98,7 @@ ffi::Error count2_handler(
         const MeshAttrs mattrs[2] = {request.attrs.mattrs, request.attrs.mattrs};
         // 16 x 512 threads per block is above every device's limit, so the occupancy choice stands.
         DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK * 16);
-        Mesh meshes[MAX_NMESH];
-        set_meshes(particles, mattrs, 2, meshes, &membuffer, stream);
+        const std::vector<Mesh> meshes = set_meshes(particles, mattrs, 2, &membuffer, stream);
         Count2Args args;
         args.mesh1 = meshes[0];
         args.mesh2 = meshes[1];
@@ -119,8 +132,7 @@ ffi::Error count3_handler(
                                         ffi_particles(positions3, values3, request.index_value[2])};
         const MeshAttrs mattrs[3] = {attrs.mattrs1, attrs.mattrs2, attrs.mattrs3};
         DeviceMemoryBuffer membuffer = scratch_buffer(buffer, close ? MAX_NTHREADS_PER_BLOCK * 16 : MAX_NTHREADS_PER_BLOCK);
-        Mesh meshes[MAX_NMESH];
-        set_meshes(particles, mattrs, 3, meshes, &membuffer, stream);
+        const std::vector<Mesh> meshes = set_meshes(particles, mattrs, 3, &membuffer, stream);
         Count3Args args;
         args.mesh1 = meshes[0];
         args.mesh2 = meshes[1];
@@ -138,6 +150,26 @@ ffi::Error count3_handler(
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<true>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<false>, bind_count<3>(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
+
+ffi::Error countn_handler(
+    cudaStream_t stream,
+    ffi::RemainingArgs catalogues,
+    ffi::ResultBuffer<ffi::F64> counts,
+    ffi::ResultBuffer<ffi::F64> buffer,
+    ffi::Span<const uint8_t> request_bytes)
+{
+    return run_request<CountNRequest>(request_bytes, [&](const CountNRequest& request) {
+        const std::vector<Particles> particles = ffi_catalogues(catalogues, request.index_value);
+        std::vector<MeshAttrs> mattrs = {request.attrs.mattrs1};
+        mattrs.insert(mattrs.end(), request.attrs.mattrs2.begin(), request.attrs.mattrs2.end());
+        DeviceMemoryBuffer membuffer = scratch_buffer(buffer, MAX_NTHREADS_PER_BLOCK);
+        const std::vector<Mesh> meshes = set_meshes(particles.data(), mattrs.data(), particles.size(), &membuffer, stream);
+        countn({meshes[0], {meshes.begin() + 1, meshes.end()}, request.attrs, &membuffer, stream, counts->typed_data()});
+        return cuda_status();
+    });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(countnffi, countn_handler, bind_count_catalogues(ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()));
 
 // The request of the grouping of particles, the "request" attribute of its FFI call.
 py::array_t<uint8_t> group_request_py(const py::dict& index_value, FLOAT cellsize, bool angular, std::array<FLOAT, NDIM> boxsize, int spin, uint64_t seed)
@@ -187,6 +219,7 @@ PYBIND11_MODULE(ffi_cuda, m) {
     m.def("count2", []() { return encapsulate(count2ffi); });
     m.def("count3close", []() { return encapsulate(count3closeffi); });
     m.def("count3", []() { return encapsulate(count3ffi); });
+    m.def("countn", []() { return encapsulate(countnffi); });
     m.def("group", []() { return encapsulate(groupffi); });
     m.def("group_request", &group_request_py,
           "The request of a group call, for particles of layout index_value: the FFI call's 'request' attribute.",
@@ -202,5 +235,8 @@ PYBIND11_MODULE(ffi_cuda, m) {
           py::arg("request"), py::arg("nparticles"));
     m.def("count3_scratch_size", &count3_scratch_size_py<false>,
           "The scratch buffer (float64 values) of a count3 call on catalogues of nparticles particles, with the settings of a request.",
+          py::arg("request"), py::arg("nparticles"));
+    m.def("countn_scratch_size", &countn_scratch_size_py,
+          "The scratch buffer (float64 values) of a countn call on catalogues of nparticles particles, with the settings of a request.",
           py::arg("request"), py::arg("nparticles"));
 }

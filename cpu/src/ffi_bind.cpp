@@ -16,6 +16,7 @@
 // precision of the geometry and the scatter of the histogram.
 
 #include <algorithm>
+#include <vector>
 
 #include "cucount.h"
 
@@ -79,6 +80,21 @@ ffi::Error count3_handler(F64Buffer positions1, F64Buffer values1, F64Buffer pos
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3ffi, count3_handler<count3>, bind_count<3>(ffi::Ffi::Bind()));
 XLA_FFI_DEFINE_HANDLER_SYMBOL(count3closeffi, count3_handler<count3close>, bind_count<3>(ffi::Ffi::Bind()));
 
+ffi::Error countn_handler(ffi::RemainingArgs catalogues, ffi::ResultBuffer<ffi::F64> counts, ffi::ResultBuffer<ffi::F64> buffer,
+                          ffi::Span<const uint8_t> request_bytes) {
+    (void)buffer;
+    return run_request<CountNRequest>(request_bytes, [&](const CountNRequest& request) {
+        const std::vector<Particles> particles = ffi_catalogues(catalogues, request.index_value);
+        const CountLayout layout = get_countn_layout(request.attrs);
+        std::fill_n(counts->typed_data(), layout.size, 0.);
+        const TargetPin pin(request.isa.data());
+        if (layout.size) countn({particles[0], {particles.begin() + 1, particles.end()}, request.attrs, request.nthreads, counts->typed_data()});
+        return ffi::Error::Success();
+    });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(countnffi, countn_handler, bind_count_catalogues(ffi::Ffi::Bind()));
+
 }  // namespace
 
 PYBIND11_MODULE(ffi_cpu, m) {
@@ -90,8 +106,9 @@ PYBIND11_MODULE(ffi_cpu, m) {
     m.def("count2", []() { return encapsulate(count2ffi); });
     m.def("count3close", []() { return encapsulate(count3closeffi); });
     m.def("count3", []() { return encapsulate(count3ffi); });
+    m.def("countn", []() { return encapsulate(countnffi); });
     // The scratch buffer goes unused: it takes one value, whatever the call.
-    for (const char* name : {"count2_scratch_size", "count3close_scratch_size", "count3_scratch_size"})
+    for (const char* name : {"count2_scratch_size", "count3close_scratch_size", "count3_scratch_size", "countn_scratch_size"})
         m.def(name, [](py::object, py::object) { return 1; },
               "The scratch buffer (float64 values) of a call: one value, unused on the CPU.",
               py::arg("request"), py::arg("nparticles"));

@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common.h"
 #include "mesh.h"
 #include "count3close.h"
+#include "countn.h"
 #include "attrs.h"
 #include "layout.h"
 #include "validate.h"
@@ -13,14 +16,14 @@
 namespace cucount {
 namespace cuda {
 
-// One mesh per catalogue, catalogue i with mattrs[i], into meshes, whose other
-// entries up to MAX_NMESH stay empty.
-inline void set_meshes(const Particles* particles, const MeshAttrs* mattrs, const size_t ncatalogues,
-                       Mesh* meshes, DeviceMemoryBuffer* membuffer, cudaStream_t stream)
+// One mesh per catalogue, catalogue i with mattrs[i].
+inline std::vector<Mesh> set_meshes(const Particles* particles, const MeshAttrs* mattrs, const size_t ncatalogues,
+                                    DeviceMemoryBuffer* membuffer, cudaStream_t stream)
 {
-    for (size_t imesh = 0; imesh < MAX_NMESH; imesh++) meshes[imesh] = Mesh{};
+    std::vector<Mesh> meshes;
     for (size_t icatalogue = 0; icatalogue < ncatalogues; icatalogue++)
-        meshes[icatalogue] = set_mesh(particles[icatalogue], mattrs[icatalogue], membuffer, stream);
+        meshes.push_back(set_mesh(particles[icatalogue], mattrs[icatalogue], membuffer, stream));
+    return meshes;
 }
 
 }  // namespace cuda

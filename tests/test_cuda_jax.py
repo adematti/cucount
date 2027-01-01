@@ -1,11 +1,11 @@
-"""The JAX FFI entry points of the CUDA backend for the triplet counts.
+"""The JAX FFI entry points of the CUDA backend for the triplet and N-point counts.
 
 The oracle is the numpy frontend on the CPU backend. Beyond the plumbing that
 test_cpu_jax.py checks on the CPU, the CUDA handlers take device memory from
 a scratch buffer whose size the binding computes beforehand: the cosines of
 the theta edges for count3close, and the list of primaries, the histograms of
-a batch of them and their products for count3. These tests run each with
-inputs that need it, count3 with more primaries than a batch holds.
+a batch of them and their products for count3 and countn. These tests run each with
+inputs that need it, count3 and countn with more primaries than a batch holds.
 
 JAX preallocates most of the device memory unless told not to; the variable is
 set here before jax starts, and must be set in the environment when another
@@ -22,7 +22,7 @@ import pytest
 jax = pytest.importorskip('jax')
 jax.config.update('jax_enable_x64', True)
 
-from cucount.numpy import BinAttrs, MeshAttrs, Particles, count2, count3, count3close, cpu_available  # noqa: E402
+from cucount.numpy import BinAttrs, MeshAttrs, Particles, count2, count3, count3close, countn, cpu_available  # noqa: E402
 
 try:
     import cucount.jax as cj
@@ -127,6 +127,19 @@ def test_count3close_ffi_matches_numpy(case):
                    mattrs3=cj.MeshAttrs(*jparticles, battrs=battrs13))
         got = cj.count3close(*jparticles, battrs12=battrs12, battrs13=battrs13, battrs23=battrs23, backend='cuda', **jkw)['weight']
     assert_matches(got, want, rtol=1e-8)
+
+
+@pytest.mark.parametrize('n, ncatalogs, size, ells, los', [
+    (3, 2, 100000, dict(ellmax=5), None), (4, 4, 400, dict(ellmax=2, parity='all'), None), (4, 2, 20000, dict(ellmax=5, poles=[0, 2]), 'firstpoint'),
+    (5, 2, 6000, dict(ellmax=5), None), (6, 2, 401, dict(ellmax=1, parity='all'), None)])
+def test_countn_ffi_matches_numpy(n, ncatalogs, size, ells, los):
+    """countn, with more primaries than a batch holds, 65536 or 1 GiB of them, and with a catalog for each leg."""
+    cats = [box_catalog(seed, size if seed == 65 or size < 10000 else 5000) for seed in range(65, 65 + ncatalogs)]
+    kw = dict(n=n, battrs=BinAttrs(s=np.linspace(5., 50., 9)), ells=ells, los=los)
+    want = countn(*[Particles(*cat) for cat in cats], backend='cpu', **kw)['weight']
+    with jax.default_device(GPUS[0]):
+        jparticles = [cj.Particles(*cat) for cat in cats]
+        assert_matches(cj.countn(*jparticles, backend='cuda', **kw)['weight'], want)
 
 
 def test_count2_ffi_keeps_its_settings_under_jit():

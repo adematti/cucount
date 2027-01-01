@@ -113,11 +113,6 @@ PYBIND11_MODULE(cpu, m, py::mod_gil_not_used()) {
           "close_pair picks the search strategy, as on CUDA.");
 
     def_countn<CpuBackend>(m,
-          "N-point counts on the CPU, n = 3 to 6: of n - 1 particles around each\n"
-          "particle 1, particle i of the catalogue particles2[catalogs[i]], in the\n"
-          "sets bins of n - 1 separation bins, on the functions ells of their\n"
-          "directions and of the line of sight los ('' without). The result has\n"
-          "shape (bins, ells).\n"
           "nthreads means CPU threads and isa pins a Highway target for the call\n"
           "('' for the automatic one).");
 

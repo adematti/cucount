@@ -121,7 +121,7 @@ Every count of the NumPy and JAX APIs also runs on an experimental CPU backend:
 counts = count2(particles1, particles2, battrs=battrs, backend='cpu')
 ```
 
-`count2`, `count3` and `count3close` are all supported, through the numpy API
+`count2`, `count3`, `count3close` and `countn` are all supported, through the numpy API
 and the JAX one alike. For `count2`: every binning variable (s, mu, rp, pi,
 theta, pole, k) in any combination, every line of sight, the cartesian and
 angular meshes, s and theta selections, jackknife and matrix splits, individual
@@ -130,7 +130,6 @@ the position of its own particle, next to the pair weights in channel `weight`),
 negative and 1D angular weights. For the triplet counts: legs binned in s or
 theta with multipoles to ell = 7, the optional (2, 3) axis, selections and
 vetoes, matrix splits (`count3` only), and the 3-dimensional angular upweight.
-`countn`, the N-point counts, is for now on the CPU backend only, in the numpy API.
 
 The CPU backend declines nothing the CUDA one serves. What neither serves --
 multipoles above the kernels' cache, N-dimensional angular weights in `count2`,
@@ -324,7 +323,7 @@ As above, `cucount.jax` provides the same functions for device arrays.
 n - 1 other points (the *legs*), in bins of its separation to particle 1, projected on functions of the n - 1 directions.
 Its cost grows as the number of pairs, not of n-tuplets, as the counts are obtained from the spherical harmonics of the pairs
 around each particle ([Slepian & Eisenstein 2015](https://arxiv.org/abs/1506.02040),
-[Philcox et al. 2021](https://arxiv.org/abs/2105.08722)). It is implemented in `cucount.numpy`, on the CPU backend.
+[Philcox et al. 2021](https://arxiv.org/abs/2105.08722)). It runs on both backends, through the numpy API and the JAX one.
 
 ```python
 import numpy as np
@@ -335,7 +334,7 @@ battrs = BinAttrs(s=np.linspace(0., 160., 11))
 
 # Isotropic functions of 3 directions, with multipoles (ell1, ell2, ell3) up to 4
 ells = countn_ells(4, ellmax=4, parity='even')
-counts = countn(particles, particles, n=4, battrs=battrs, ells=ells, backend='cpu')['weight']
+counts = countn(particles, particles, n=4, battrs=battrs, ells=ells)['weight']
 # counts[i, j]: bins countn_bins(battrs, 4)[i] of the 3 separations, function ells[j]
 ```
 
