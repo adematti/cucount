@@ -138,7 +138,7 @@ counts = count2(particles, particles, battrs=battrs)['weight']
 
 ### Fibre assignment
 
-Bitwise weights, or pairwise inverse probability (PIP) weights, correct for pairs that are missed by the fibre assignment.
+Bitwise weights, or pairwise inverse probability (PIP) weights, correct for the pairs that the fibre assignment misses, but could have observed.
 Each bit tells whether the particle is observed in one realization of the assignment. Angular weights multiply the pairs as a function of their angle
 on the sky, in degrees, to account for those that are never observed:
 

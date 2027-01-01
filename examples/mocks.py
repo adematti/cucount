@@ -166,11 +166,11 @@ def sky_patches(ra, dec, randoms_ra, randoms_dec, nra=4, ndec=4):
     return labels
 
 
-def fibre_assignment(positions, nrealizations=64, theta_collision=0.05, seed=42):
+def fibre_assignment(positions, nrealizations=64, theta_collision=0.05, min_dec_second_pass=0., seed=42):
     """
     Toy fibre assignment of a survey around the x axis: two objects closer than ``theta_collision`` on the sky (degrees) collide, and of two
-    colliding objects only the one of higher (random) priority is observed in a pass. The northern half (declination > 0) gets a second pass,
-    over the objects not yet observed.
+    colliding objects only the one of higher (random) priority is observed in a pass. The part of the survey of declination above
+    ``min_dec_second_pass`` (degrees; by default, the northern half) gets a second pass, over the objects not yet observed.
 
     Returns
     -------
@@ -191,7 +191,7 @@ def fibre_assignment(positions, nrealizations=64, theta_collision=0.05, seed=42)
 
     def assign():
         observed = np.zeros(size, dtype='?')
-        for eligible in [np.ones(size, dtype='?'), dec > 0.]:
+        for eligible in [np.ones(size, dtype='?'), dec > min_dec_second_pass]:
             candidates = eligible & ~observed
             priority = rng.uniform(size=size)
             # Of two colliding candidates, the one of lower priority loses
