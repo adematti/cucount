@@ -1976,7 +1976,8 @@ def countn(*particles: Particles,
     There is no binning or selection of the separations between the particles of the legs, but ``gap`` bounds them from below.
 
     The correlation function of a survey is obtained from the counts of a single field, the data with the randoms at
-    negative weights, given for all the catalogs, over the counts of the randoms.
+    negative weights, given for all the catalogs, and the counts of the randoms: see :func:`cucount.types.countn`
+    and :class:`lsstypes.CountNCorrelation`, which corrects for the shape of the survey.
 
     Parameters
     ----------
@@ -2216,3 +2217,29 @@ def count3_analytic(battrs12: BinAttrs, battrs13: BinAttrs, mattrs: MeshAttrs=No
             factor[ells.index(ell0)] = 1.
         dv = dv[..., None] * factor
     return dv
+
+
+def countn_analytic(battrs: BinAttrs, n: int, ells: list | dict, gap: float = 0., mattrs: MeshAttrs = None, catalogs: tuple = None):
+    """
+    Perform N-point counts analytically for periodic boxes.
+
+    Parameters
+    ----------
+    battrs, n, ells, gap :
+        As for :func:`countn`.
+    mattrs : MeshAttrs or array, optional
+        Mesh attributes (boxsize).
+    catalogs : tuple, default=None
+        Catalog of each of the n - 1 legs, see :func:`countn_bins`.
+
+    Returns
+    -------
+    counts : array
+        Normalized analytical counts, of shape (sets of bins of :func:`countn_bins`, functions).
+    """
+    boxsize = getattr(mattrs, 'boxsize', mattrs) * np.ones(3, dtype=np.float64)
+    if isinstance(ells, dict): ells = countn_ells(n, **ells)
+    volumes = 4. / 3. * np.pi * np.diff(battrs.edges('s')**3, axis=-1)[..., 0] / boxsize.prod()
+    counts = volumes[countn_bins(battrs, n, gap=gap, catalogs=catalogs)].prod(axis=-1)
+    # Uniform particles have no preferred direction
+    return counts[:, None] * np.array([not any(ell) for ell in ells], dtype=np.float64)

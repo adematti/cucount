@@ -4,12 +4,14 @@ Toy catalogues shared by the examples, with their analytic correlation functions
 The clustered catalogues are Thomas processes: parent points uniform in a periodic box,
 each with a Poisson number of children displaced from it by an isotropic Gaussian, of
 dispersion ``sigma`` along each axis; only the children are kept. With ``density_parents``
-the number density of the parents, the two- and three-point correlation functions are
+the number density of the parents, the two-, three- and (connected) n-point correlation functions are
 
 .. math::
 
     \\xi(r) = \\frac{e^{-r^2 / (4 \\sigma^2)}}{\\bar{n}_p (4 \\pi \\sigma^2)^{3/2}}, \\qquad
     \\zeta(r_{12}, r_{13}, r_{23}) = \\frac{e^{-(r_{12}^2 + r_{13}^2 + r_{23}^2) / (6 \\sigma^2)}}{\\bar{n}_p^2 (2 \\pi \\sigma^2)^3 \\, 3^{3/2}},
+
+    \\zeta_c(\\mathbf{r}_1, \\ldots, \\mathbf{r}_n) = \\frac{e^{-\\sum_{i < j} r_{ij}^2 / (2 n \\sigma^2)}}{\\bar{n}_p^{n - 1} (2 \\pi \\sigma^2)^{3 (n - 1) / 2} \\, n^{3/2}},
 
 so that the examples can compare what cucount measures with what it should measure.
 """
@@ -75,6 +77,42 @@ def thomas_zeta_poles(ells, s_edges, density_parents=4e-5, sigma=8.):
         return function
 
     return np.array([bin_average(zeta_ell(ell), s_edges, s_edges) for ell in ells])
+
+
+def thomas_zetan_poles(n, ells, s_edges, bins, density_parents=4e-5, sigma=8.):
+    """
+    Coefficients of the connected ``n``-point correlation function of :func:`thomas_process` on the isotropic functions ``ells``
+    of the n - 1 directions, as :func:`cucount.numpy.countn` defines them, averaged over the sets ``bins`` of the separation bins ``s_edges``
+    that :func:`cucount.numpy.countn_bins` returns; of shape (len(ells), len(bins)).
+    """
+    from lsstypes.types import wigner_3j
+
+    # The n points are children of a parent at distance c from the first one. Each of the others brings a Gaussian of s - c, which depends
+    # on its direction through exp(x mu) = sum_ell (2 ell + 1) i_ell(x) L_ell(mu), mu being the cosine of its angle with c. Averaged over the
+    # directions of c, the product of the L_ell is the sum of the isotropic functions, times their values for n - 1 directions along c
+    nodes, weights = np.polynomial.legendre.leggauss(64)
+    distances, weights = 4. * sigma * (1. + nodes), 4. * sigma * weights
+
+    def gaussian(distance2):
+        return np.exp(-distance2 / (2. * sigma**2)) / (2. * np.pi * sigma**2)**1.5
+
+    nfirst = 2 * (n // 2) - 1
+    # Averages over the separation bins, of shape (number of bins, number of distances)
+    averages = [np.array([bin_average(lambda s: gaussian(s**2 + distance**2) * special.spherical_in(ell, s * distance / sigma**2), s_edges) for distance in distances]).T
+                for ell in range(max(max(ell) for ell in ells) + 1)]
+    toret = []
+    for ell in ells:
+        # The two halves of the directions, which have the same total multipole
+        chains = [ell[:nfirst], ell[nfirst:] if n == 3 else (*ell[nfirst:], ell[nfirst - 1])]
+        ells_legs = [leg for chain in chains for leg in (chain[0], *chain[1:-1:2])]
+        aligned = (-1)**chains[0][-1] / np.sqrt(2 * chains[0][-1] + 1) * np.prod([np.sqrt(2 * leg + 1) for leg in ells_legs])
+        for chain in chains:
+            for first, second, total in zip(chain[0:-1:2], chain[1::2], chain[2::2]):
+                aligned = aligned * (-1)**total * np.sqrt(2 * total + 1) * wigner_3j(first, second, total, 0, 0, 0)
+        value = 4. * np.pi * weights * distances**2 * gaussian(distances**2)
+        for leg, ell_leg in enumerate(ells_legs): value = value * averages[ell_leg][bins[:, leg]]
+        toret.append(aligned * value.sum(axis=-1) / density_parents**(n - 1))
+    return np.array(toret)
 
 
 def cartesian_to_sky(positions):

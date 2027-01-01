@@ -7,14 +7,15 @@ runs on the CPU backend, and on the CUDA one where it is built and a GPU is visi
 for the oracle.
 """
 
+import itertools
 from math import factorial, sqrt
 
 import numpy as np
 import pytest
-from scipy.special import eval_legendre, lpmv
+from scipy.special import eval_legendre, lpmv, spherical_in
 
 from cucount.numpy import (BinAttrs, MeshAttrs, Particles, SelectionAttrs, SplitAttrs, WeightAttrs,
-                           count2, count3, countn, countn_bins, countn_ells, cpu_available, cpulib)
+                           count2, count3, countn, countn_analytic, countn_bins, countn_ells, cpu_available, cpulib)
 
 from cuda_oracle import needs_cuda
 
@@ -407,3 +408,115 @@ def test_empty_requests(backend):
     particles, battrs = Particles(*catalog(16, 10)), BinAttrs(s=EDGES)
     assert countn(particles, particles, n=4, battrs=battrs, ells=[], backend=backend)['weight'].shape == (10, 0)
     assert countn(particles, particles, n=4, battrs=battrs, ells=[(0, 0, 0)], gap=100., backend=backend)['weight'].shape == (0, 1)
+
+
+def test_analytic(backend):
+    """The mean of the counts of uniform particles in a periodic box."""
+    boxsize, battrs = 100., BinAttrs(s=np.linspace(0., 45., 6))
+    size, nrealizations = 4000, 4
+    mattrs = MeshAttrs(boxsize=boxsize, boxcenter=boxsize / 2., battrs=battrs, periodic=True, backend=backend)
+    for n, gap, catalogs in [(3, 0., (0, 0)), (4, 9., (0, 0, 0)), (4, 0., (0, 1, 0))]:
+        ells = countn_ells(n, 1)
+        got = 0.
+        for seed in range(nrealizations):
+            particles = [Particles(catalog(seed + 100 * index, size, boxsize=boxsize)[0]) for index in range(3)]
+            particles = [particles[0], *[particles[1 + index] for index in catalogs]]
+            got = got + countn(*particles, n=n, battrs=battrs, ells=ells, gap=gap, mattrs=[mattrs] * n, backend=backend)['weight'] / float(size)**n / nrealizations
+        want = countn_analytic(battrs, n, ells, gap=gap, mattrs=mattrs, catalogs=catalogs)
+        assert got.shape == want.shape and np.allclose(want[:, 1:], 0.)
+        assert np.abs(got[:, 0] / want[:, 0] - 1.).max() < 0.01
+        assert (np.abs(got[:, 1:]) / want[:, :1]).max() < 0.03
+
+
+def test_norm():
+    """The sum over the n-tuplets of distinct particles."""
+    pytest.importorskip('lsstypes')
+    from cucount.types import compute_norm3, compute_normn
+
+    particles1, particles2, particles3 = [Particles(*catalog(seed, 7)) for seed in range(3)]
+
+    def sum_distinct(*particles):
+        weights = [particle.get('weights')[0] for particle in particles]
+        return sum(np.prod([weight[index] for weight, index in zip(weights, indices)]) for indices in itertools.product(range(7), repeat=len(particles))
+                   if all(particles[i] is not particles[j] or indices[i] != indices[j] for i in range(len(particles)) for j in range(i)))
+
+    for n in [3, 4, 5]:
+        assert np.allclose(compute_normn(particles1, n=n), sum_distinct(*[particles1] * n))
+        assert np.allclose(compute_normn(particles1, particles2, n=n), sum_distinct(particles1, *[particles2] * (n - 1)))
+        assert np.allclose(compute_normn(particles1, particles1, n=n), sum_distinct(*[particles1] * n))
+    legs = (particles1, particles2, particles3, particles2)
+    assert np.allclose(compute_normn(*legs, n=4), sum_distinct(*legs))
+    assert np.allclose(compute_normn(particles1, n=3), compute_norm3(particles1))
+    assert np.allclose(compute_normn(particles1, n=3, return_sum_weights=True)[1], particles1.get('weights')[0].sum())
+
+
+def test_lsstypes(backend, tmp_path):
+    """The counts in lsstypes format, and the estimator of the correlation function."""
+    types = pytest.importorskip('lsstypes')
+    if not hasattr(types, 'CountNPoles'): pytest.skip('this lsstypes has no N-point counts')
+    from cucount.types import compute_normn, countn as types_countn, countn_analytic as types_countn_analytic
+
+    battrs = BinAttrs(s=EDGES)
+    (data_positions, _), (random_positions, _), (positions3, weights3) = [catalog(seed, size) for seed, size in [(20, 300), (21, 600), (22, 200)]]
+    data, randoms, particles3 = Particles(data_positions), Particles(random_positions), Particles(positions3, weights3)
+    field = Particles.concatenate([Particles(data_positions, np.ones(300)), Particles(random_positions, np.full(600, -0.5))])
+
+    for n, los, gap, particles in [(3, 'z', 5., (data,)), (4, None, 5., (data,)), (4, 'firstpoint', 0., (data, particles3)), (4, None, 5., (data, data, particles3, data)), (5, None, 0., (data,))]:
+        ells = countn_ells(n, 2, poles=None if los is None else [0, 2])
+        counts = types_countn(*particles, n=n, battrs=battrs, ells=ells, los=los, gap=gap, backend=backend)['weight']
+        raw = countn(*(particles * 2 if len(particles) == 1 else particles), n=n, battrs=battrs, ells=ells, los=los, gap=gap, backend=backend)['weight']
+        assert isinstance(counts, types.CountNPoles) and counts.ells == ells
+        for iell in [0, 3, -1]: check(counts.get(ells[iell]).values('counts'), raw[:, iell])
+        assert np.allclose(counts.get(ells[0]).values('norm'), compute_normn(*particles, n=n))
+        bins = countn_bins(battrs, n, gap=gap, catalogs=(0, 1, 0) if len(particles) == n else None)
+        assert np.allclose(counts.edges('s'), np.column_stack([EDGES[:-1], EDGES[1:]])[bins])
+        analytic = types_countn_analytic(battrs, n, ells, gap=gap, mattrs=BOXSIZE, catalogs=(0, 1, 0) if len(particles) == n else None)
+        assert np.allclose(analytic.edges('s'), counts.edges('s')) and analytic.ells == ells
+
+    # The normalisation of data minus randoms is that of the data
+    kwargs = dict(n=4, battrs=battrs, ells=dict(ellmax=2), backend=backend)
+    with pytest.raises(ValueError, match='provide norm'): types_countn(field, **kwargs)
+    FFFF = types_countn(field, norm=compute_normn(data, n=4), **kwargs)['weight']
+    RRRR = types_countn(randoms, **kwargs)['weight']
+    correlation = types.CountNCorrelation(FFFF=FFFF, RRRR=RRRR)
+    correlation.write(tmp_path / 'correlation.h5')
+    poles = types.read(tmp_path / 'correlation.h5').project()
+    assert poles.ells == FFFF.ells and np.allclose(poles.value(), correlation.value().ravel())
+
+
+@pytest.mark.parametrize('n, ellmax, los', [(3, 3, 'z'), (4, 2, 'z'), (3, 3, 'x')])
+def test_edge_correction(n, ellmax, los, backend):
+    """A function of the separations, recovered from particles in a cube that is not much larger than these."""
+    types = pytest.importorskip('lsstypes')
+    if not hasattr(types, 'CountNPoles'): pytest.skip('this lsstypes has no N-point counts')
+    from lsstypes.types import build_product_matrixn
+    from cucount.types import countn as types_countn
+
+    # With these weights, each n-tuplet has that of the randoms times exp(k . (s_1 + ... + s_{n - 1}))
+    positions = catalog(23, 2000)[0]
+    wavenumber = 0.01
+    exponent = wavenumber * positions[:, 'xyz'.index(los)]
+    randoms, legs, primaries = Particles(positions), Particles(positions, np.exp(exponent)), Particles(positions, np.exp(-(n - 1) * exponent))
+    # Thin bins, where this function varies little, between the wide ones
+    battrs = BinAttrs(s=np.array([10., 11., 19., 20., 29., 30.])[:2 * (n - 1)])
+    kwargs = dict(n=n, battrs=battrs, los=los, norm=1., backend=backend)
+    # The products of two functions have multipoles up to the sum of theirs
+    field = types_countn(primaries, legs, ells=dict(ellmax=ellmax, poles=list(range(2 * ellmax + 1))), **kwargs)['weight']
+    random_counts = types_countn(randoms, ells=dict(ellmax=2 * ellmax, poles=list(range(4 * ellmax + 1))), **kwargs)['weight']
+    poles = types.CountNCorrelation(**{'F' * n: field, 'R' * n: random_counts}).project()
+
+    # exp(x mu) = sum_ell (2 ell + 1) i_ell(x) L_ell(mu) for each leg, and L_ell(mu) is (-1)^ell / sqrt(2 ell + 1) times the function of the leg and the line of sight
+    iset = countn_bins(battrs, n).tolist().index([2 * leg for leg in range(n - 1)])
+    separations = poles.get(poles.ells[0]).coords('s')[iset]
+    list_ells = {3: [[(ell, 0, ell) for ell in range(4)], [(0, ell, ell) for ell in range(4)]],
+                 4: [[(ell, 0, ell, 0, ell) for ell in range(4)], [(0, ell, ell, 0, ell) for ell in range(4)], [(0, 0, 0, ell, ell) for ell in range(4)]]}[n]
+    coefficients = [np.array([(-1)**ell * np.sqrt(2. * ell + 1.) * spherical_in(ell, wavenumber * separation) for ell in range(4)]) for separation in separations]
+    ells = countn_ells(n, 3, poles=list(range(7)))
+    product = np.einsum('kij,i,j->k', build_product_matrixn(n, ells, *list_ells[:2]), *coefficients[:2])
+    if n == 4: product = np.einsum('kij,i,j->k', build_product_matrixn(n, ells, ells, list_ells[2]), product, coefficients[2])
+    want = np.array([product[ells.index(ell)] for ell in poles.ells])
+    got = np.array([poles.get(ell).value()[iset] for ell in poles.ells])
+    assert np.abs(got - want).max() < 2e-3
+    # The shape of the cube matters: without the correction, the difference is 20 times larger
+    raw = np.array([field.get(ell).value()[iset] for ell in poles.ells]) / random_counts.get(random_counts.ells[0]).value()[iset]
+    assert np.abs(raw - want).max() > 4e-2

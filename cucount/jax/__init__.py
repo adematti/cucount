@@ -30,7 +30,7 @@ except ImportError:
     ffi_cpulib = None
 # _make_list_weights is not used here: jaxpower imports it from cucount.jax (particle2.convert_particles, particle3).
 from cucount.numpy import (BinAttrs, GroupAttrs, SelectionAttrs, SplitAttrs, _format_positions, _format_values, _make_list_weights, _stack_values,
-                           count2_analytic, countn_bins, countn_ells, setup_logging)
+                           count2_analytic, countn_analytic, countn_bins, countn_ells, setup_logging)
 from cucount import numpy
 
 

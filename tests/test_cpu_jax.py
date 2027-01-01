@@ -380,6 +380,21 @@ def test_countn_sharded_matches_numpy():
         close(cj.countn(*jparticles, mattrs=mattrs, sharding_mesh=sharding_mesh, **kw)['weight'], want)
 
 
+def test_countn_lsstypes_matches_numpy():
+    """The counts in lsstypes format, from particles of jax and numpy."""
+    types = pytest.importorskip('lsstypes')
+    if not hasattr(types, 'CountNPoles'): pytest.skip('this lsstypes has no N-point counts')
+    from cucount.types import countn as types_countn
+
+    cats = [catalog(seed, n=500) for seed in (49, 50)]
+    kw = dict(n=4, battrs=BinAttrs(s=np.linspace(10., 400., 7)), ells=dict(ellmax=2, poles=[0, 2]), los='firstpoint', backend='cpu')
+    want = types_countn(*[Particles(*c) for c in cats], **kw)['weight']
+    with on_cpu(): got = types_countn(*[cj.Particles(*c) for c in cats], **kw)['weight']
+    assert isinstance(got, types.CountNPoles) and got.ells == want.ells
+    for ell in want.ells[:4]:
+        for name in ['counts', 'norm']: close(np.asarray(got.get(ell).values(name)), want.get(ell).values(name))
+
+
 def test_unknown_backend_is_rejected():
     pos, w = catalog(17, n=100)
     battrs = BinAttrs(s=SEDGES)

@@ -347,8 +347,31 @@ counts = countn(particles, particles, n=4, battrs=battrs, ells=ells)['weight']
 - **Cross-correlations.** With n catalogs, `countn(particles1, particles2, particles3, particles4, n=4, ...)`, each leg has its own.
 - **Bins.** The bins of the legs of a same catalog are different, and increasing. This avoids counting a particle twice in a same
   n-tuplet. `gap` further imposes a minimum distance between the bins, hence between the particles of the legs.
-- **Survey geometry.** The counts of the data minus the randoms are those of a single catalog, of both with negative weights
-  for the randoms. The correction for the shape of the survey (the mixing of the multipoles) is not provided yet.
+- **Periodic boxes.** `countn_analytic(battrs, n, ells, mattrs=mattrs)` gives the analytic (random) counts.
+
+From counts to the correlation function of a survey, [lsstypes](https://github.com/cosmodesi/lsstypes) corrects for its shape, which mixes the functions.
+`cucount.types.countn` returns its containers, see [below](#-lsstypes-wrapper). Data and randoms make a single field, the randoms with negative weights:
+
+```python
+from cucount.types import compute_normn, countn
+import lsstypes as types
+
+data, randoms = Particles(data_positions, data_weights), Particles(random_positions, random_weights)
+alpha = data_weights.sum() / random_weights.sum()
+field = Particles.concatenate([data, randoms.clone(weights=-alpha * random_weights)])
+
+# The field, of zero total weight, is normalized as the data. Large multipoles of the randoms mix small ones of the field
+FFFF = countn(field, n=4, battrs=battrs, ells=dict(ellmax=5), norm=compute_normn(data, n=4))['weight']
+RRRR = countn(randoms, n=4, battrs=battrs, ells=dict(ellmax=7))['weight']
+correlation = types.CountNCorrelation(FFFF=FFFF, RRRR=RRRR)
+# The largest multipoles of the field, mixed with larger ones, are less accurate: keep those up to 4
+zeta = correlation.project(ells=countn_ells(4, ellmax=4))
+zeta.get((1, 1, 0)).value()  # for each set of bins zeta.get((1, 1, 0)).edges('s')
+```
+
+These functions contain products of lower-order ones: two 2-point functions for n = 4, a 2-point and a 3-point one for n = 5.
+`lsstypes.types.compute_disconnectedn` computes them, for n = 4 to 6, from the correlation functions of 2 to n - 2 points, measured with
+the same code around the data and around random positions: see [examples/n_point.py](examples/n_point.py).
 
 The number of functions increases steeply with n and `ellmax`: for `ellmax=5`, there are 6, 69, 1406 even ones for n = 3, 4, 5.
 

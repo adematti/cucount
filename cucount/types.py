@@ -4,7 +4,7 @@ import sys
 import numpy as np
 from scipy import special
 
-from cucount.numpy import Particles, BinAttrs, WeightAttrs, MeshAttrs, symmetrize_poles, _get_ells
+from cucount.numpy import Particles, BinAttrs, WeightAttrs, MeshAttrs, countn_bins, countn_ells, symmetrize_poles, _get_ells
 
 
 def _use_jax(particles):
@@ -402,3 +402,139 @@ def count3_analytic(battrs12: BinAttrs, battrs13: BinAttrs, mattrs: MeshAttrs=No
     from cucount.numpy import count3_analytic
 
     return _count3_to_lsstypes(count3_analytic(battrs12=battrs12, battrs13=battrs13, mattrs=mattrs), norm=1., battrs12=battrs12, battrs13=battrs13, attrs={})
+
+
+def _countn_to_lsstypes(counts: np.ndarray, norm: np.ndarray, bins: np.ndarray, battrs: BinAttrs, ells: list, attrs: dict=None):
+    import lsstypes as types
+    kw = dict(s=battrs.coords('s')[bins], s_edges=battrs.edges('s')[bins], coords=['s'], attrs=attrs)
+    norm = norm * np.ones(counts.shape[0])
+    return types.CountNPoles([types.CountNPole(counts=counts[..., ill], norm=norm, **kw, ell=ell) for ill, ell in enumerate(ells)], ells=[tuple(ell) for ell in ells])
+
+
+def compute_normn(*particles: Particles, n: int, wattrs: WeightAttrs=None, return_sum_weights=False):
+    """
+    Compute the N-point normalization: the sum over the n-tuplets of distinct particles of the product of their weights.
+
+    Parameters
+    ----------
+    *particles : Particles
+        One instance for an auto-correlation, two with the second one for all the legs, or ``n``.
+        The same instance given several times is a same catalog.
+    n : int
+        Number of points.
+    wattrs : WeightAttrs, optional
+        Weight attributes. If ``None``, a default :class:`WeightAttrs` is used.
+    return_sum_weights : bool, default=False
+        If ``True``, also return the sum of the weights of each of ``particles``.
+
+    Returns
+    -------
+    norm : float
+    """
+    if wattrs is None: wattrs = WeightAttrs()
+    if len(particles) not in [1, 2, n]:
+        raise ValueError(f'provide 1, 2 or n = {n} particles, got {len(particles)}')
+    points = {1: particles * n, 2: particles[:1] + particles[1:] * (n - 1)}.get(len(particles), particles)
+    norm = 1.
+    for index in {id(particle): index for index, particle in enumerate(points)}.values():
+        npoints = sum(particle is points[index] for particle in points)
+        weights = wattrs(points[index])
+        # Sums over 1, 2, ... distinct particles, with the identities of Newton
+        sums = [1.]
+        for size in range(1, npoints + 1):
+            sums.append(sum((-1)**(power - 1) * math.perm(size - 1, power - 1) * sums[size - power] * (weights**power).sum() for power in range(1, size + 1)))
+        norm = norm * sums[-1]
+    if return_sum_weights:
+        return norm, [wattrs(particle).sum() for particle in particles]
+    return norm
+
+
+def countn(*particles: Particles,
+           n: int,
+           battrs: BinAttrs,
+           ells: list | dict,
+           los: str=None,
+           gap: float=0.,
+           wattrs: WeightAttrs=None,
+           norm=None,
+           **kwargs):
+    """
+    Perform N-point counts on multipoles using the native cucount library, exporting to :mod:`lsstypes` format.
+
+    Parameters
+    ----------
+    *particles : Particles
+        One instance for an auto-correlation, two with the second one for all the legs, or ``n`` of them, the first one then one for each leg.
+        If from :mod:`cucount.jax`, use corresponding :func:`cucount.jax.countn`.
+    n : int
+        Number of points, from 3 to 6.
+    battrs : BinAttrs
+        Binning in ``s`` of the separations to particle 1.
+    ells : list of tuples, dict
+        Functions, as returned by :func:`cucount.numpy.countn_ells`, or a dictionary of its arguments.
+    los : str, default=None
+        Line of sight, see :func:`cucount.numpy.countn`.
+    gap : float, default=0.
+        Smallest separation between the bins of a set, see :func:`cucount.numpy.countn_bins`.
+    wattrs : WeightAttrs, optional
+        Weight attributes. If ``None``, a default :class:`WeightAttrs` is used.
+    norm : float, optional
+        Normalization. By default, that of the n-tuplets of distinct particles, see :func:`compute_normn`.
+        It must be given for data minus randoms, of zero total weight: ``compute_normn(data, n=n)``.
+    **kwargs
+        Optional arguments forwarded to :func:`cucount.numpy.countn` or :func:`cucount.jax.countn`.
+
+    Returns
+    -------
+    result : dict of CountNPoles
+        N-point counts in :mod:`lsstypes` format.
+    """
+    if wattrs is None: wattrs = WeightAttrs()
+    use_jax = _use_jax(particles[0])
+    if use_jax:
+        import jax
+        from cucount.jax import countn
+    else:
+        from cucount.numpy import countn
+    if isinstance(ells, dict): ells = countn_ells(n, **ells)
+
+    input_norm = norm
+    norm, sum_weights1 = compute_normn(*particles, n=n, wattrs=wattrs, return_sum_weights=True)
+    if input_norm is not None:
+        norm = input_norm
+    elif not any(use_jax and isinstance(sum_weights, jax.core.Tracer) for sum_weights in sum_weights1):
+        for particle, sum_weights in zip(particles, sum_weights1):
+            if abs(sum_weights) < 1e-3 * abs(wattrs(particle)).sum():
+                raise ValueError('the weights sum to about zero: provide norm, e.g. compute_normn(data, n=n) for data minus randoms')
+
+    if len(particles) == 1: particles = particles * 2
+    raw_counts = countn(*particles, n=n, battrs=battrs, ells=ells, los=los, gap=gap, wattrs=wattrs, **kwargs)
+    legs = particles[1:] if len(particles) == n else particles[1:] * (n - 1)
+    bins = countn_bins(battrs, n, gap=gap, catalogs=[id(leg) for leg in legs])
+    attrs = dict(wsum=sum_weights1)
+    if los is not None: attrs['los'] = los
+    return {key: _countn_to_lsstypes(counts=counts, norm=norm, bins=bins, battrs=battrs, ells=ells, attrs=attrs) for key, counts in raw_counts.items()}
+
+
+def countn_analytic(battrs: BinAttrs, n: int, ells: list | dict, gap: float=0., mattrs: MeshAttrs=None, catalogs: tuple=None):
+    """
+    Perform N-point counts analytically for periodic boxes.
+
+    Parameters
+    ----------
+    battrs, n, ells, gap :
+        As for :func:`countn`.
+    mattrs : MeshAttrs or array, optional
+        Mesh attributes (boxsize).
+    catalogs : tuple, default=None
+        Catalog of each of the n - 1 legs, see :func:`cucount.numpy.countn_bins`.
+
+    Returns
+    -------
+    counts : CountNPoles
+        N-point counts in :mod:`lsstypes` format.
+    """
+    from cucount.numpy import countn_analytic
+    if isinstance(ells, dict): ells = countn_ells(n, **ells)
+    counts = countn_analytic(battrs, n, ells, gap=gap, mattrs=mattrs, catalogs=catalogs)
+    return _countn_to_lsstypes(counts, norm=1., bins=countn_bins(battrs, n, gap=gap, catalogs=catalogs), battrs=battrs, ells=ells, attrs={})
