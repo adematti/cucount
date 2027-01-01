@@ -395,6 +395,29 @@ def test_countn_lsstypes_matches_numpy():
         for name in ['counts', 'norm']: close(np.asarray(got.get(ell).values(name)), want.get(ell).values(name))
 
 
+@pytest.mark.parametrize('sharded', [False, pytest.param(True, marks=pytest.mark.skipif(len(CPU_DEVICES) < 2, reason='a single CPU device'))])
+def test_count2_lsstypes_self_pairs(sharded):
+    """The auto-counts in lsstypes format leave out the self pairs as with the particles of numpy, over several devices too."""
+    pytest.importorskip('lsstypes')
+    from cucount.types import count2 as types_count2
+    positions, weights = catalog(51, n=100 * len(CPU_DEVICES))
+    battrs = BinAttrs(s=np.linspace(0., SMAX, 5), mu=(np.linspace(-1., 1., 101), 'midpoint'))
+    kwargs = dict(battrs=battrs, mattrs=MeshAttrs(Particles(positions, weights), battrs=battrs), backend='cpu')
+    want = types_count2(Particles(positions, weights), **kwargs)['weight'].values('counts')
+    assert np.all(want >= -1e-9 * weights.sum())
+
+    with on_cpu():
+        kwargs.update(mattrs=cj.MeshAttrs(cj.Particles(positions, weights), battrs=battrs, backend='cpu'))
+        if sharded:
+            # As cj.create_sharding_mesh, over the CPU devices
+            sharding_mesh = jax.make_mesh((len(CPU_DEVICES),), ('x',), devices=CPU_DEVICES, axis_types=(jax.sharding.AxisType.Auto,))
+            particles = cj.Particles(*[place(sharding_mesh, array) for array in (positions, weights)])
+            with sharding_mesh: got = types_count2(particles, **kwargs)['weight'].values('counts')
+        else:
+            got = types_count2(cj.Particles(positions, weights), **kwargs)['weight'].values('counts')
+    close(got, want)
+
+
 def test_unknown_backend_is_rejected():
     pos, w = catalog(17, n=100)
     battrs = BinAttrs(s=SEDGES)

@@ -1213,6 +1213,50 @@ def test_auto_counts_from_theta_zero():
     assert np.allclose(got, want, rtol=1e-9, atol=1e-9 * want.max())
 
 
+@pytest.mark.parametrize('backend', ['cpu', pytest.param('cuda', marks=needs_cuda)])
+@pytest.mark.parametrize('splits', [False, True])
+@pytest.mark.parametrize('case', ['mu40', 'mu100', 'mu200', 'mu240', 'mu_float32', 'mu_box', 'rppi', 'rppi_rounded', 'poles', 'selection', 'selection_mesh', 'spin_theta', 'spin_mu'])
+def test_types_self_pairs(case, splits, backend):
+    """cucount.types.count2 on one catalogue leaves out the self pairs: it gives the sum of the counts of each particle with the others.
+
+    The self pairs have mu = pi = 0, the edge of two bins, which the kernels choose by rounding.
+    """
+    pytest.importorskip('lsstypes')
+    from cucount.types import count2 as types_count2
+    if case == 'mu_float32' and backend == 'cuda': pytest.skip('float32 is an option of the CPU backend')
+    size, nsplits = 48, 4
+    rng = np.random.default_rng(46)
+    positions = rng.uniform(0., 1., (size, 3)) + ([-0.5, -0.5, -0.5] if case == 'mu_box' else [2., 0., 0.])
+    particles = Particles(positions, rng.uniform(0.5, 1.5, size), spin_values=rng.normal(0., 0.2, (size, 2)) if 'spin' in case else None,
+                          splits=np.arange(size) % nsplits if splits else None)
+    s, kwargs = np.linspace(0., 1.2, 4), dict(backend=backend)
+    if 'rppi' in case:
+        # 0 among the edges, or 1e-16 instead
+        pi = np.linspace(-0.7, 0.7, 15) if case == 'rppi_rounded' else np.linspace(-1., 1., 41)
+        battrs = BinAttrs(rp=(s, 'midpoint'), pi=(pi, 'midpoint'))
+    elif case == 'poles': battrs = BinAttrs(s=s, pole=([0, 2, 4], 'midpoint'))
+    elif case == 'spin_theta': battrs = BinAttrs(theta=np.linspace(0., 20., 4))
+    else: battrs = BinAttrs(s=s, mu=(np.linspace(-1., 1., {'mu40': 41, 'mu200': 201, 'mu240': 241}.get(case, 101)), 'z' if case == 'mu_box' else 'midpoint'))
+    if case == 'mu_float32': kwargs.update(tuning=dict(float32=True))
+    if case == 'mu_box': kwargs.update(mattrs=MeshAttrs(particles, boxsize=1., boxcenter=0., battrs=battrs, periodic=True))
+    if case == 'selection_mesh': kwargs.update(mattrs=MeshAttrs(particles, battrs=battrs))
+    if 'selection' in case: kwargs.update(sattrs=SelectionAttrs(theta=(4., 180.)))
+    if 'spin' in case: kwargs.update(wattrs=WeightAttrs(spin=(2, 2)))
+    got = types_count2(particles, battrs=battrs, **kwargs, **(dict(spattrs=SplitAttrs(mode='jackknife', nsplits=nsplits)) if splits else {}))
+
+    particles = Particles(positions, particles.get('individual_weight')[0], spin_values=particles.get('spin') or None)
+    others = ~np.eye(size, dtype=bool)
+    want = [count2(particles[~mask], particles[mask], battrs=battrs, **kwargs) for mask in others]
+    assert list(got) == list(want[0])
+    scale = max(np.abs(want_one['weight']).max() for want_one in want)
+    for name, counts in got.items():
+        if splits: counts = counts.value(return_type=None)
+        reference = sum(want_one[name] for want_one in want)
+        assert np.any(reference)
+        counts = np.moveaxis([counts.get(ell).values('counts') for ell in counts.ells], 0, -1) if case == 'poles' else counts.values('counts')
+        np.testing.assert_allclose(counts, reference, rtol=1e-9, atol=(1e-5 if case == 'mu_float32' else 1e-12) * scale, err_msg=name)
+
+
 @pytest.mark.parametrize('los', ['z', 'x', 'firstpoint', 'endpoint', 'midpoint'])
 def test_rp_pi_binning_matches_brute_force(los):
     pos1, w1 = sky_catalog(23)

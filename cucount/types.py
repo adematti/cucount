@@ -2,7 +2,6 @@ import math
 import sys
 
 import numpy as np
-from scipy import special
 
 from cucount.numpy import Particles, BinAttrs, WeightAttrs, MeshAttrs, countn_bins, countn_ells, symmetrize_poles, _get_ells
 
@@ -100,26 +99,26 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
         from cucount.jax import count2
     else:
         from cucount.numpy import count2
+    if 'k' in battrs.varnames: raise NotImplementedError('k not supported')
     raw_counts = count2(*(particles * 2 if autocorr else particles), battrs=battrs, wattrs=wattrs, **kwargs)
-    # Weights of the self pairs, which an auto-correlation removes
-    if autocorr: weights2 = wattrs(*(particles[:1] * 2))
     # input_norm, just in case norm happens to be 0
     input_norm = norm
 
-    # Preparation to remove self pairs (in a jax and numpy-friendly way)
-    coord_names, zero_masks = [], []
-    for name, edges in battrs.edges().items():
-        if name == 'pole':
-            mask = np.array([(2 * ell + 1) * special.legendre(ell)(0.) for ell in edges])
-            zero_masks.append(mask)
-        elif name == 'k':
-            raise NotImplementedError(f'{name} not supported')
-        else:
-            mask = (0 >= edges[:, 0]) & (0 < edges[:, 1])
-            zero_masks.append(mask)
-            coord_names.append(name)
-
-    zero = math.prod(np.meshgrid(*zero_masks, indexing='ij'))
+    if autocorr:
+        # Weights of the self pairs, which an auto-correlation removes
+        weights2 = wattrs(*(particles[:1] * 2))
+        # Their bins: those of a particle of weight 1 counted with itself. 0 can be the edge of a bin, e.g. in mu, and the kernels
+        # then choose the bin by rounding; the selection can also exclude these pairs.
+        single_kwargs = {name: kwargs[name] for name in ['sattrs', 'mattrs', 'backend', 'tuning'] if name in kwargs}
+        # The second particle, of weight 0, gives an extent to the default mesh
+        positions = np.array([[1., 0., 0.], [0., 1., 1.]])
+        mattrs = kwargs.get('mattrs', None)
+        # In the box, and away from its center, which can be the origin, without direction
+        if mattrs is not None and mattrs.type == 'cartesian': positions = mattrs.boxcenter + mattrs.boxsize * positions / 4.
+        # On this process only
+        if use_jax: single_kwargs['sharding_mesh'] = jax.sharding.Mesh(np.empty((), dtype=object), ())
+        single = type(particles[0])(positions, np.array([1., 0.]))
+        zero = np.asarray(count2(single, single, battrs=battrs, **single_kwargs)['weight'])
 
     with_jackknife = bool(particles[0].index_value('split'))
 
@@ -138,6 +137,10 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
 
     result = {}
     for key, counts in raw_counts.items():
+        if autocorr:
+            # The position angle of a self pair is 0: the plus and cross components of its spins are the opposite of the input ones
+            spins = [-particles[0].get('spin')[['plus', 'cross'].index(component)] for component in key.split('_')[1:]]
+            self_weights = math.prod(spins, start=weights2)
         if with_jackknife:
             nsplits = kwargs['spattrs'].nsplits
             if use_jax and not isinstance(counts, jax.core.Tracer):
@@ -150,23 +153,23 @@ def count2(*particles: Particles, battrs: BinAttrs=None, wattrs: WeightAttrs=Non
             if autocorr:
                 # Correct auto-pairs, which share their split
                 sum_weights2 = sum_per_split(weights2, splits[0], nsplits)
-                counts = counts - np.concatenate([sum_weights2, np.zeros(2 * nsplits)])[(Ellipsis,) + (None,) * zero.ndim] * zero
+                counts = counts - np.concatenate([sum_per_split(self_weights, splits[0], nsplits), np.zeros(2 * nsplits)])[(Ellipsis,) + (None,) * zero.ndim] * zero
             else:
                 sum_weights2 = 0.
             # First particle in the split and second one in the others, then the reverse
             sum_others1 = [sum_weights.sum() - sum_weights for sum_weights in sum_weights1]
             sums = [(sum_weights1[0], sum_weights1[1]), (sum_weights1[0], sum_others1[1]), (sum_others1[0], sum_weights1[1])]
             norms = [sums[0][0] * sums[0][1] - sum_weights2, sums[1][0] * sums[1][1], sums[2][0] * sums[2][1]]
-            result[key] = types.Count2Jackknife(*[{isplit: _to_lsstypes(counts=counts[icross * nsplits + isplit], norm=norms[icross][isplit],
-                                                                        attrs=dict(wsum=[sum_weights[isplit] for sum_weights in sums[icross]]))
-                                                   for isplit in range(nsplits)} for icross in range(3)])
+            jackknife_type = types.Count2PolesJackknife if 'pole' in battrs.varnames else types.Count2Jackknife
+            result[key] = jackknife_type(*[{isplit: _to_lsstypes(counts=counts[icross * nsplits + isplit], norm=norms[icross][isplit],
+                                                                 attrs=dict(wsum=[sum_weights[isplit] for sum_weights in sums[icross]]))
+                                            for isplit in range(nsplits)} for icross in range(3)])
 
         else:
             norm, sum_weights1 = compute_norm2(*particles, wattrs=wattrs, return_sum_weights=True)
             if autocorr:
-                sum_weights2 = weights2.sum()
                 # Correct auto-pairs
-                counts = counts - sum_weights2 * zero
+                counts = counts - self_weights.sum() * zero
 
             result[key] = _to_lsstypes(counts=counts, norm=norm, attrs=dict(wsum=sum_weights1))
 
