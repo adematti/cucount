@@ -16,7 +16,7 @@ the number density of the parents, the two-, three- and (connected) n-point corr
 so that the examples can compare what cucount measures with what it should measure.
 """
 import numpy as np
-from scipy import special
+from scipy import spatial, special
 
 
 def thomas_process(boxsize=500., density_parents=4e-5, nchildren=8., sigma=8., boxcenter=0., seed=42):
@@ -164,3 +164,108 @@ def sky_patches(ra, dec, randoms_ra, randoms_dec, nra=4, ndec=4):
         dec_index = np.clip(np.searchsorted(dec_edges, dec[mask], side='right') - 1, 0, ndec - 1)
         labels[mask] = ira * ndec + dec_index
     return labels
+
+
+def fibre_assignment(positions, nrealizations=64, theta_collision=0.05, seed=42):
+    """
+    Toy fibre assignment of a survey around the x axis: two objects closer than ``theta_collision`` on the sky (degrees) collide, and of two
+    colliding objects only the one of higher (random) priority is observed in a pass. The northern half (declination > 0) gets a second pass,
+    over the objects not yet observed.
+
+    Returns
+    -------
+    observed : array
+        Whether each object is observed.
+    bitwise_weights : array
+        64-bit integer of each object, whose bit r is set if it is observed in the realization r, of ``nrealizations`` <= 64 others.
+    pairs : array
+        Indices of the colliding pairs, of shape (number of pairs, 2).
+    """
+    rng = np.random.default_rng(seed)
+    size = len(positions)
+    _, dec, distance = cartesian_to_sky(positions)
+    # All colliding pairs, from the angle between the directions
+    chord = 2. * np.sin(np.radians(theta_collision) / 2.)
+    pairs = spatial.cKDTree(positions / distance[:, None]).query_pairs(r=chord, output_type='ndarray')
+    index1, index2 = pairs.T
+
+    def assign():
+        observed = np.zeros(size, dtype='?')
+        for eligible in [np.ones(size, dtype='?'), dec > 0.]:
+            candidates = eligible & ~observed
+            priority = rng.uniform(size=size)
+            # Of two colliding candidates, the one of lower priority loses
+            conflict = candidates[index1] & candidates[index2]
+            first_loses = conflict & (priority[index1] < priority[index2])
+            loses = np.zeros(size, dtype='?')
+            loses[index1[first_loses]] = True
+            loses[index2[conflict & ~first_loses]] = True
+            observed |= candidates & ~loses
+        return observed
+
+    observed = assign()
+    bitwise_weights = np.zeros(size, dtype='u8')
+    for irealization in range(nrealizations):
+        bitwise_weights |= assign().astype('u8') << np.uint64(irealization)
+    return observed, bitwise_weights, pairs
+
+
+def shear_catalogs(radius=5., density_halos=30., nchildren=10., sigma=0.05, density_sources=1000., gamma0=0.05, theta0=0.05, sigma_e=0.25,
+                   randoms_factor=5, seed=42):
+    """
+    Toy sky, in the cap of ``radius`` (degrees) around the x axis: uniform halos, galaxies offset from them by a Gaussian of dispersion ``sigma``
+    (degrees) in each direction, randoms, and uniform sources. The ellipticities of the sources are a Gaussian noise of dispersion ``sigma_e``,
+    plus the tangential shear ``gamma0 * exp(-theta**2 / (2 * theta0**2))`` of each halo at angle theta. Densities are per square degree.
+
+    Returns
+    -------
+    catalogs : dict
+        Right ascension and declination (degrees) of the 'halos', 'galaxies', 'randoms' and 'sources'.
+    ellipticities : array
+        Ellipticities (e1, e2) of the sources, of shape (number of sources, 2).
+    """
+    from cucount.numpy import sky_to_cartesian
+
+    rng = np.random.default_rng(seed)
+
+    def cap_area(radius):
+        return 2. * np.pi * (1. - np.cos(np.radians(radius))) * (180. / np.pi)**2
+
+    def uniform_cap(size, radius):
+        # Uniform on the sphere around the x axis, within the cap
+        cos_angle = rng.uniform(np.cos(np.radians(radius)), 1., size)
+        azimuth = rng.uniform(0., 2. * np.pi, size)
+        sin_angle = np.sqrt(1. - cos_angle**2)
+        x, y, z = cos_angle, sin_angle * np.cos(azimuth), sin_angle * np.sin(azimuth)
+        return np.degrees(np.arctan2(y, x)), np.degrees(np.arcsin(z))
+
+    def directions(ra, dec):
+        return np.column_stack(sky_to_cartesian([ra, dec, np.ones_like(ra)]))
+
+    # The halos fill a wider cap, so that the galaxies and the shear near the edge of the cap have their full share of halos
+    halos_radius = radius + 0.5
+    halos_ra, halos_dec = uniform_cap(rng.poisson(density_halos * cap_area(halos_radius)), halos_radius)
+    counts = rng.poisson(nchildren, halos_ra.size)
+    offsets = rng.normal(0., sigma, (counts.sum(), 2))
+    galaxies_dec = np.repeat(halos_dec, counts) + offsets[:, 1]
+    galaxies_ra = np.repeat(halos_ra, counts) + offsets[:, 0] / np.cos(np.radians(galaxies_dec))
+    mask = np.degrees(np.arccos(np.clip(directions(galaxies_ra, galaxies_dec)[:, 0], -1., 1.))) < radius
+    galaxies_ra, galaxies_dec = galaxies_ra[mask], galaxies_dec[mask]
+    randoms = uniform_cap(randoms_factor * galaxies_ra.size, radius)
+
+    # Sources, each sheared by the halos within 5 theta0
+    sources_ra, sources_dec = uniform_cap(rng.poisson(density_sources * cap_area(radius)), radius)
+    ellipticities = rng.normal(0., sigma_e, (sources_ra.size, 2))
+    chord = 2. * np.sin(np.radians(5. * theta0) / 2.)
+    for ihalo, isources in enumerate(spatial.cKDTree(directions(sources_ra, sources_dec)).query_ball_point(directions(halos_ra, halos_dec), r=chord)):
+        isources = np.array(isources, dtype='i8')
+        # Offsets of the halo from the sources, to the east and to the north, for small angles
+        east = ((halos_ra[ihalo] - sources_ra[isources] + 180.) % 360. - 180.) * np.cos(np.radians(sources_dec[isources]))
+        north = halos_dec[ihalo] - sources_dec[isources]
+        # Position angle of the halo seen from the source, from north through east
+        angle = np.arctan2(east, north)
+        gamma_t = gamma0 * np.exp(-(east**2 + north**2) / (2. * theta0**2))
+        # Tangential: the major axis is perpendicular to the direction of the halo, beta = angle + pi / 2
+        ellipticities[isources] -= gamma_t[:, None] * np.column_stack([np.cos(2. * angle), np.sin(2. * angle)])
+    catalogs = {'halos': (halos_ra, halos_dec), 'galaxies': (galaxies_ra, galaxies_dec), 'randoms': randoms, 'sources': (sources_ra, sources_dec)}
+    return catalogs, ellipticities

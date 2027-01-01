@@ -1,6 +1,6 @@
 # Examples
 
-Each script runs on its own, on toy catalogues it generates (`mocks.py`), and compares what
+The notebooks of [nb/](../nb/) explain most of these measurements step by step. Each script here runs on its own, on toy catalogues it generates (`mocks.py`), and compares what
 cucount measures with the analytic value where there is one. They run on the CUDA backend if a
 GPU is visible, else on the CPU backend; `--backend cpu` or `--backend cuda` picks one, and
 `--plot <file>` saves a figure. Run them from the repository root or from this directory:
@@ -20,10 +20,10 @@ python examples/box_correlation.py --plot box_correlation.png
 | [grouping.py](grouping.py) | Pair and triplet counts of the randoms of a survey with groups of particles (`GroupAttrs`): time and error against the exact counts |
 | [jax_counts.py](jax_counts.py) | The JAX API: jitted counts on one device, and sharded over several |
 
-All but `jax_counts.py` use [lsstypes](https://github.com/cosmodesi/lsstypes) to form the
+All but `jax_counts.py` use [lsstypes](https://github.com/adematti/lsstypes) to form the
 estimators, through `cucount.types`; `--plot` needs matplotlib, `angular_shear.py --treecorr`
 needs TreeCorr.
 
-The toy catalogues are Thomas processes: parents uniform in a box, each with a Poisson number of
+The toy catalogues, in `mocks.py`, are Thomas processes: parents uniform in a box, each with a Poisson number of
 children offset by a Gaussian; only the children are kept. Their two-, three- and four-point correlation
-functions are analytic, see `mocks.py`.
+functions are analytic.

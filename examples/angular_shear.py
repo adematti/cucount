@@ -34,11 +34,10 @@ import argparse
 import time
 
 import numpy as np
-from scipy import spatial
 
-from cucount.numpy import BinAttrs, Particles, WeightAttrs, count2, sky_to_cartesian
+from cucount.numpy import BinAttrs, Particles, WeightAttrs, count2
 
-from mocks import bin_average
+from mocks import bin_average, shear_catalogs
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -47,73 +46,14 @@ parser.add_argument('--treecorr', action='store_true', help='compare with TreeCo
 parser.add_argument('--plot', default=None, help='file to save the figure to')
 args = parser.parse_args()
 
-rng = np.random.default_rng(42)
-radius = 5.  # radius of the cap, in degrees
-
-
-def cap_area(radius):
-    """Area, in square degrees, of a cap of ``radius`` degrees."""
-    return 2. * np.pi * (1. - np.cos(np.radians(radius))) * (180. / np.pi)**2
-
-
-area = cap_area(radius)
-
-
-def uniform_cap(size, radius=radius):
-    """Right ascension and declination of ``size`` points uniform in the cap of ``radius`` (degrees) around (0, 0)."""
-    # Uniform on the sphere around the x axis, within the cap
-    cos_angle = rng.uniform(np.cos(np.radians(radius)), 1., size)
-    azimuth = rng.uniform(0., 2. * np.pi, size)
-    sin_angle = np.sqrt(1. - cos_angle**2)
-    x, y, z = cos_angle, sin_angle * np.cos(azimuth), sin_angle * np.sin(azimuth)
-    return np.degrees(np.arctan2(y, x)), np.degrees(np.arcsin(z))
-
-
-def in_cap(ra, dec):
-    x, y, z = sky_to_cartesian([ra, dec, np.ones_like(ra)])
-    return np.degrees(np.arccos(np.clip(x, -1., 1.))) < radius
-
-
-def tangent_offsets(ra, dec, ra_center, dec_center):
-    """East and north offsets (degrees) of (ra, dec) from (ra_center, dec_center), in the small-angle limit."""
-    return ((ra - ra_center + 180.) % 360. - 180.) * np.cos(np.radians(dec_center)), dec - dec_center
-
-
-# Halos, and galaxies offset from them by a Gaussian of dispersion sigma in each direction. The halos fill a wider cap,
-# so that the galaxies and the shear near the edge of the cap have their full share of halos.
-density_halos, nchildren, sigma = 30., 10., 0.05  # per square degree, per halo, degrees
-halos_radius = radius + 0.5
-halos_ra, halos_dec = uniform_cap(rng.poisson(density_halos * cap_area(halos_radius)), radius=halos_radius)
-counts = rng.poisson(nchildren, halos_ra.size)
-offsets = rng.normal(0., sigma, (counts.sum(), 2))
-galaxies_dec = np.repeat(halos_dec, counts) + offsets[:, 1]
-galaxies_ra = np.repeat(halos_ra, counts) + offsets[:, 0] / np.cos(np.radians(galaxies_dec))
-mask = in_cap(galaxies_ra, galaxies_dec)
-galaxies_ra, galaxies_dec = galaxies_ra[mask], galaxies_dec[mask]
-randoms_ra, randoms_dec = uniform_cap(5 * galaxies_ra.size)
-
-# Sources, each sheared by the halos within 5 theta0
-density_sources, gamma0, theta0, sigma_e = 1000., 0.05, 0.05, 0.25
-sources_ra, sources_dec = uniform_cap(rng.poisson(density_sources * area))
-ellipticities = rng.normal(0., sigma_e, (sources_ra.size, 2))
-sources_xyz = np.column_stack(sky_to_cartesian([sources_ra, sources_dec, np.ones_like(sources_ra)]))
-halos_xyz = np.column_stack(sky_to_cartesian([halos_ra, halos_dec, np.ones_like(halos_ra)]))
-chord = 2. * np.sin(np.radians(5. * theta0) / 2.)
-for ihalo, isources in enumerate(spatial.cKDTree(sources_xyz).query_ball_point(halos_xyz, r=chord)):
-    isources = np.array(isources, dtype='i8')
-    east, north = tangent_offsets(halos_ra[ihalo], halos_dec[ihalo], sources_ra[isources], sources_dec[isources])
-    # Position angle of the halo seen from the source, from north through east
-    angle = np.arctan2(east, north)
-    gamma_t = gamma0 * np.exp(-(east**2 + north**2) / (2. * theta0**2))
-    # Tangential: the major axis is perpendicular to the direction of the halo, beta = angle + pi / 2
-    ellipticities[isources] -= gamma_t[:, None] * np.column_stack([np.cos(2. * angle), np.sin(2. * angle)])
-print(f'{halos_ra.size:d} halos, {galaxies_ra.size:d} galaxies, {randoms_ra.size:d} randoms, {sources_ra.size:d} sources over {area:.0f} deg^2')
+# Densities per square degree, angles in degrees
+density_halos, sigma, gamma0, theta0, sigma_e = 30., 0.05, 0.05, 0.05, 0.25
+catalogs, ellipticities = shear_catalogs(density_halos=density_halos, sigma=sigma, gamma0=gamma0, theta0=theta0, sigma_e=sigma_e)
+print(', '.join(f'{len(ra):d} {name}' for name, (ra, _) in catalogs.items()))
 
 # positions_type='rd' takes (ra, dec) in degrees, and places them on the unit sphere
-halos = Particles([halos_ra, halos_dec], positions_type='rd')
-galaxies = Particles([galaxies_ra, galaxies_dec], positions_type='rd')
-randoms = Particles([randoms_ra, randoms_dec], positions_type='rd')
-sources = Particles([sources_ra, sources_dec], spin_values=ellipticities, positions_type='rd')
+halos, galaxies, randoms = [Particles(catalogs[name], positions_type='rd') for name in ['halos', 'galaxies', 'randoms']]
+sources = Particles(catalogs['sources'], spin_values=ellipticities, positions_type='rd')
 
 theta_edges = np.geomspace(0.01, 0.5, 16)
 battrs = BinAttrs(theta=theta_edges)
@@ -162,18 +102,18 @@ if args.treecorr:
 
     config = dict(min_sep=theta_edges[0], max_sep=theta_edges[-1], nbins=len(theta), sep_units='deg', bin_slop=0.)
     nn = treecorr.NNCorrelation(**config)
-    nn.process(catalog(galaxies_ra, galaxies_dec))
+    nn.process(catalog(*catalogs['galaxies']))
     # TreeCorr's auto-correlation counts each pair once
     print(f'\nTreeCorr: galaxy pair counts, max relative difference {np.max(np.abs(2. * nn.npairs / (DD * norm["DD"]) - 1.)):.2e}')
     # Differences in units of the shape noise of each bin: sigma_e / sqrt(pairs) for the shear,
     # sqrt(2) sigma_e^2 / sqrt(distinct pairs) for xi_+ and xi_-
     ng = treecorr.NGCorrelation(**config)
-    ng.process(catalog(halos_ra, halos_dec), catalog(sources_ra, sources_dec, ellipticities))
+    ng.process(catalog(*catalogs['halos']), catalog(*catalogs['sources'], ellipticities))
     noise = sigma_e / np.sqrt(ng.npairs)
     print(f'TreeCorr: shear around halos, max difference over noise {np.max(np.abs(ng.xi - shear["halos"][0]) / noise):.2e} (tangential), '
           f'{np.max(np.abs(ng.xi_im - shear["halos"][1]) / noise):.2e} (cross)')
     gg = treecorr.GGCorrelation(**config)
-    gg.process(catalog(sources_ra, sources_dec, ellipticities))
+    gg.process(catalog(*catalogs['sources'], ellipticities))
     noise = np.sqrt(2.) * sigma_e**2 / np.sqrt(gg.npairs)
     print(f'TreeCorr: max difference over noise {np.max(np.abs(gg.xip - xi_plus) / noise):.2e} (xi_+), {np.max(np.abs(gg.xim - xi_minus) / noise):.2e} (xi_-)')
 

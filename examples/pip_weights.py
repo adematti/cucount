@@ -34,12 +34,11 @@ import time
 
 import numpy as np
 import lsstypes as types
-from scipy import spatial
 
 from cucount.numpy import BinAttrs, Particles, WeightAttrs, count2
 from cucount import types as cucount_types
 
-from mocks import cartesian_to_sky, survey_catalogs
+from mocks import cartesian_to_sky, fibre_assignment, survey_catalogs
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -48,43 +47,13 @@ parser.add_argument('--plot', default=None, help='file to save the figure to')
 args = parser.parse_args()
 
 parent_positions, randoms_positions = survey_catalogs(radius=20.)
-size = len(parent_positions)
-ra, dec, _ = cartesian_to_sky(parent_positions)
-
-# All colliding pairs (i, j), from the angle between the directions
-theta_collision = 0.05  # degrees
-directions = parent_positions / np.linalg.norm(parent_positions, axis=-1)[:, None]
-pairs = spatial.cKDTree(directions).query_pairs(r=2. * np.sin(np.radians(theta_collision) / 2.), output_type='ndarray')
-index1, index2 = pairs.T
-print(f'{size:d} parent objects, {len(pairs):d} colliding pairs')
-
-rng = np.random.default_rng(42)
-
-
-def assign():
-    """Return whether each parent object is observed in one run of the toy fibre assignment."""
-    observed = np.zeros(size, dtype='?')
-    for eligible in [np.ones(size, dtype='?'), dec > 0.]:
-        candidates = eligible & ~observed
-        priority = rng.uniform(size=size)
-        # Of two colliding candidates, the one of lower priority loses
-        conflict = candidates[index1] & candidates[index2]
-        first_loses = conflict & (priority[index1] < priority[index2])
-        loses = np.zeros(size, dtype='?')
-        loses[index1[first_loses]] = True
-        loses[index2[conflict & ~first_loses]] = True
-        observed |= candidates & ~loses
-    return observed
-
-
-observed = assign()
-bitweights = np.zeros(size, dtype='u8')
-for irun in range(64):
-    bitweights |= assign().astype('u8') << np.uint64(irun)
-print(f'{observed.sum():d} observed objects ({observed.mean():.1%}, {observed[dec > 0.].mean():.1%} in the north)')
+observed, bitwise_weights, pairs = fibre_assignment(parent_positions)
+print(f'{len(parent_positions):d} parent objects, {len(pairs):d} colliding pairs')
+north = cartesian_to_sky(parent_positions)[1] > 0.
+print(f'{observed.sum():d} observed objects ({observed.mean():.1%}, {observed[north].mean():.1%} in the north)')
 
 # Integer weights are bitwise weights; WeightAttrs(bitwise=...) turns them into PIP weights
-data = Particles(parent_positions[observed], weights=bitweights[observed])
+data = Particles(parent_positions[observed], weights=bitwise_weights[observed])
 bitwise = dict(weights=data.get('bitwise_weight'))
 # The IIP weights are those of the objects on their own
 data_iip = Particles(parent_positions[observed], weights=WeightAttrs(bitwise=bitwise)(data))

@@ -1,6 +1,6 @@
 # CPU backend
 
-The CPU backend of cucount: `count2`, `count3` and `count3close` on the same
+The CPU backend of cucount: `count2`, `count3`, `count3close` and `countn` on the same
 attrs and meshes as the CUDA backend, built with
 [Google Highway](https://github.com/google/highway) multi-ISA compilation and
 runtime dispatch, compile-time binning specialisation, `Float` templating, and
@@ -161,6 +161,28 @@ the number `c` of cells per `smax`:
 Each particle is compared with the box that bounds the particles of a cell, and
 skips the cell if all of it is beyond `smax`, so finer cells save more than the
 window alone. The angular value is untested and keeps the CUDA one.
+
+## Grouping
+
+With `GroupAttrs`, `count2`, `count3` and `count3close` count groups of particles at large separations.
+The separation bins are counted by ranges, each with the largest cells they allow, down to the
+particles themselves for the first bins and wherever the cells do not hold enough of them. The
+cells stop growing with the separation before a catalog has fewer than `min_size` groups, 10000 by
+default: a few hundred groups would be too few for the counts at the size of the survey. A group has the total weight of
+its particles, at the position of one of them, drawn in proportion to its weight. Particles with
+different split labels are never in the same group. Spin values are averaged, once carried along great
+circles to the position of the group. On 16 cores:
+
+| Counts | exact | grouped | rms difference |
+|---|---|---|---|
+| randoms x randoms, 3.6e6 each, multipoles to 8, s < 200 | 261 s | 18 s with `fraction=0.2` | 1e-4 of RR for the monopole, 2e-4 and 7e-4 for ell = 2 and 4 |
+| randoms, triplets, 3.6e5 each, multipoles to 2, s < 500 | 121 s | 20 s with `fraction=0.2` | 2e-4 of RRR |
+| shear x shear, 4e5 sources at 18.5 per arcmin^2, 0.5 to 80 arcmin | 21 s | 1.5 s with `fraction=0.05` | 0.4 of the shape noise |
+
+`Particles.group` returns the groups for a given size of the cells, in space (`s=`) or on the sky (`theta=`, in degrees).
+The backend of the counts makes the groups, the same ones on the GPU as on the CPU. For a catalog that the
+memory of the GPU cannot hold, `GroupAttrs(..., backend='cpu')` leaves this to the CPU. In the JAX API, grouping has to
+be called outside of jitted functions, as the number of groups depends on the positions.
 
 ## Verify
 
